@@ -74,7 +74,7 @@ mod imp {
     pub unsafe fn file_icon_rgba(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
         let wide: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
         let mut info = SHFILEINFOW::default();
-        let r = SHGetFileInfoW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_NORMAL,
+        let r = SHGetFileInfoW(PCWSTR(wide.as_ptr()), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
             Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON);
         if r == 0 || info.hIcon.is_invalid() { return None; }
@@ -159,7 +159,7 @@ mod imp {
             if is_desktop(hwnd) {
                 let now = m.time;
                 let (lt, lx, ly) = LAST_CLICK;
-                if now.wrapping_sub(lt) < GetDoubleClickTime()
+                if now.wrapping_sub(lt) < 500
                     && (m.pt.x - lx).abs() < 8 && (m.pt.y - ly).abs() < 8 {
                     LAST_CLICK = (0, 0, 0);
                     if let Some(tx) = &TX { let _ = tx.send(()); }
@@ -192,8 +192,8 @@ mod imp {
 pub fn key_down(vk: i32) -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY};
-        GetAsyncKeyState(VIRTUAL_KEY(vk as u16)) as u16 & 0x8000 != 0
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        GetAsyncKeyState(vk) as u16 & 0x8000 != 0
     }
     #[cfg(not(windows))]
     { let _ = vk; false }
