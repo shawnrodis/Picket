@@ -92,10 +92,9 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
         fences.push(fence);
     }
     if fences.is_empty() {
-        notes.push("No fences recognised in that backup. Pick a DailySnapshot XML from \
-                    %APPDATA%\\Stardock\\Fences\\Backups.".into());
+        notes.push("No pickets recognised in that backup file.".into());
     } else {
-        notes.push(format!("Imported {} fence(s) from Fences backup.", fences.len()));
+        notes.push(format!("Imported {} picket(s) from backup file.", fences.len()));
     }
     ImportReport { fences, notes }
 }
@@ -112,7 +111,7 @@ pub fn import_latest_backup() -> ImportReport {
     match xmls.last().and_then(|p| std::fs::read_to_string(p).ok()) {
         Some(xml) => import_fences_xml(&xml),
         None => ImportReport { fences: vec![], notes: vec![format!(
-            "No Fences backup found in {}.", dir.display())] },
+            "No backup file found in {}.", dir.display())] },
     }
 }
 
@@ -163,9 +162,9 @@ fn esc(s: &str) -> String {
 /// Picket's own backup: readable XML, same shape family as the
 /// layout it can import (groups + icon membership).
 pub fn export_xml(cfg: &Config) -> String {
-    let mut s = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<PicketBackup version=\"1\">\n  <Fences>\n");
+    let mut s = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<PicketBackup version=\"1\">\n  <Pickets>\n");
     for f in &cfg.fences {
-        s += &format!("    <Fence title=\"{}\" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\" page=\"{}\" rolledUp=\"{}\">\n",
+        s += &format!("    <Picket title=\"{}\" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\" page=\"{}\" rolledUp=\"{}\">\n",
             esc(&f.title), f.x, f.y, f.w, f.h, f.page, f.rolled_up);
         for tab in &f.tabs {
             match &tab.kind {
@@ -183,9 +182,9 @@ pub fn export_xml(cfg: &Config) -> String {
                 }
             }
         }
-        s += "    </Fence>\n";
+        s += "    </Picket>\n";
     }
-    s += "  </Fences>\n</PicketBackup>\n";
+    s += "  </Pickets>\n</PicketBackup>\n";
     s
 }
 
@@ -204,11 +203,12 @@ pub fn import_any_xml(xml: &str) -> ImportReport {
     }
     let mut fences = Vec::new();
     let mut rest = xml;
-    while let Some(a) = rest.find("<Fence ") {
+    while let Some(a) = rest.find("<Picket ").or_else(|| rest.find("<Fence ")) {
         let after = &rest[a..];
         let Some(tag_end) = after.find('>') else { break };
         let tag = &after[..tag_end];
-        let body_end = after.find("</Fence>").unwrap_or(after.len());
+        let body_end = after.find("</Picket>")
+            .or_else(|| after.find("</Fence>")).unwrap_or(after.len());
         let body = &after[tag_end..body_end];
         let title = attr(tag, "title");
         let num = |n: &str| attr(tag, n).parse::<f32>().unwrap_or(0.0);
@@ -253,9 +253,9 @@ pub fn import_any_xml(xml: &str) -> ImportReport {
         rest = &after[body_end..];
     }
     let notes = if fences.is_empty() {
-        vec!["No fences recognised in that backup file.".into()]
+        vec!["No pickets recognised in that backup file.".into()]
     } else {
-        vec![format!("Imported {} fence(s) from backup file.", fences.len())]
+        vec![format!("Imported {} picket(s) from backup file.", fences.len())]
     };
     ImportReport { fences, notes }
 }

@@ -455,7 +455,7 @@ impl eframe::App for App {
                 && self.resizing_fence.is_none() {
                 self.last_pin = Instant::now();
                 for f in &self.cfg.fences {
-                    win::pin_to_desktop(&format!("Picket fence {}", f.id));
+                    win::pin_to_desktop(&format!("Picket picket {}", f.id));
                 }
             }
             if self.cfg.hide_desktop_icons
@@ -498,7 +498,7 @@ impl App {
         else { ctx.request_repaint(); }
         let height = *cur;
         let mut builder = egui::ViewportBuilder::default()
-            .with_title(format!("Picket fence {}", fence.id));
+            .with_title(format!("Picket picket {}", fence.id));
         if self.dragging_fence != Some(fence.id) {
             builder = builder.with_position([fence.x, fence.y]);
         }
@@ -533,7 +533,7 @@ impl App {
         let panel = egui::Color32::from_rgba_unmultiplied(
             tint[0], tint[1], tint[2], (opacity * 255.0) as u8);
         let rect = ui.max_rect();
-        // Rolled-up fences expand on hover, collapse after the
+        // Rolled-up pickets expand on hover, collapse after the
         // pointer leaves (small grace so it doesn't flicker).
         // Resize drag owns the picket: never hover-collapse
         // mid-resize (pointer can leave the rect while pulling
@@ -1476,11 +1476,11 @@ impl App {
         ui.add_space(8.0);
         ui.strong("Getting started");
         ui.label("• Draw a rectangle on your desktop holding left + right \
-                  mouse to create a fence.");
+                  mouse to create a picket.");
         ui.label("• Mouse over a picket title and click to rename it.");
-        ui.label("• Drag a fence by its titlebar; drag any edge or corner \
+        ui.label("• Drag a picket by its titlebar; drag any edge or corner \
                   to resize.");
-        ui.label("• Right-click a fence title for Rename, View, Sort by, \
+        ui.label("• Right-click a picket title for Rename, View, Sort by, \
                   and Configure.");
         ui.label("• Drag icons between pickets, or out to the desktop.");
         ui.add_space(8.0);
@@ -1505,9 +1505,9 @@ impl App {
         if import::has_backup() {
             ui.add_space(8.0);
             ui.strong("Backup file found");
-            ui.label("Import a layout from a backup file - fence \
+            ui.label("Import a layout from a backup file - picket \
                       positions, titles, and which icons go where. \
-                      This replaces the current fences.");
+                      This replaces the current pickets.");
             if ui.button("Import from a backup file").clicked() {
                 let notes = import::apply_import(&mut self.cfg,
                     import::import_latest_backup());
@@ -1648,12 +1648,12 @@ impl App {
     }
 
     fn tab_peek(&mut self, ui: &mut egui::Ui) {
-        ui.label("Peek brings your fence groups to the top instantly, \
+        ui.label("Peek brings your pickets to the top instantly, \
                   using hotkeys.");
         ui.add_space(8.0);
         ui.strong("Taskbar icon");
         Self::check(ui, &mut self.cfg.peek_taskbar_icon, &mut self.dirty,
-            "Add \"Show fences\" icon to my taskbar");
+            "Add \"Show pickets\" icon to my taskbar");
         ui.add_space(8.0);
         ui.strong("Hot corner");
         Self::check(ui, &mut self.cfg.peek_hot_corner, &mut self.dirty,
@@ -1675,8 +1675,8 @@ impl App {
     }
 
     fn tab_rollup(&mut self, ui: &mut egui::Ui) {
-        ui.label("Collapse a fence into its titlebar to keep your icons \
-                  tucked away. Rolled-up fences expand on mouseover.");
+        ui.label("Collapse a picket into its titlebar to keep your icons \
+                  tucked away. Rolled-up pickets expand on mouseover.");
         ui.add_space(8.0);
         ui.label("• Double-click a picket titlebar to roll it up");
         ui.label("• Pickets at the top edge of the screen start rolled up");
