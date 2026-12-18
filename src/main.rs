@@ -131,6 +131,7 @@ struct App {
     dirty: bool,
     last_frame: Instant,
     last_pin: Instant,
+    last_update_check: Instant,
     last_icon_hide: Instant,
     peek_key_was_down: bool,
     hover_expanded: HashSet<u64>,
@@ -211,6 +212,7 @@ impl App {
             dirty: false,
             last_frame: Instant::now(),
             last_pin: Instant::now(),
+            last_update_check: Instant::now(),
             last_icon_hide: Instant::now(),
             peek_key_was_down: false,
             hover_expanded: HashSet::new(),
@@ -363,6 +365,13 @@ impl eframe::App for App {
                 self.update = u;
                 self.update_rx = None;
             }
+        }
+        // Picket runs in the tray for days: re-check periodically so
+        // patched builds are noticed without a restart.
+        if self.update_rx.is_none()
+            && self.last_update_check.elapsed() > Duration::from_secs(600) {
+            self.last_update_check = Instant::now();
+            self.update_rx = Some(updater::check_async());
         }
         if self.last_scan.elapsed() > Duration::from_secs(2) {
             self.desktop_items = model::desktop_items();
@@ -1441,6 +1450,23 @@ impl App {
                 if let Some((_, _, desc)) = TABS.iter().find(|t| t.0 == self.settings_tab) {
                     ui.label(egui::RichText::new(*desc)
                         .color(egui::Color32::from_rgb(160, 160, 175)));
+                }
+                if let Some(u) = self.update.clone().filter(|u| u.offer) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(if u.is_newer {
+                            format!("Update available: {}", u.tag)
+                        } else { "Patched build available".into() })
+                            .color(egui::Color32::from_rgb(140, 220, 160)));
+                        if ui.button("Update now").clicked() {
+                            match updater::download_and_install(&u) {
+                                Ok(()) => { self.quitting = true;
+                                    ui.ctx().send_viewport_cmd(
+                                        egui::ViewportCommand::Close); }
+                                Err(e) => self.status = e,
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
                 }
                 ui.add_space(6.0);
                 preview_mockup(ui, self.settings_tab);
