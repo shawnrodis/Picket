@@ -166,6 +166,20 @@ impl App {
                 .replace('&', " & ")
                 .split_whitespace().collect::<Vec<_>>().join(" ");
         }
+        // Existing layouts may already overlap (or sit partly
+        // off-screen, clipping titles): push pickets apart to
+        // adjacent edges, titlebar height when rolled.
+        {
+            let (sw, sh) = win::screen_size();
+            let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for f in &mut cfg.fences {
+                let vh = if f.rolled_up { 34.0 } else { f.h };
+                let (nx, ny) = resolve_overlap(f.x, f.y, f.w, vh,
+                    sw as f32, sh as f32, &placed);
+                f.x = nx; f.y = ny;
+                placed.push((f.x, f.y, f.w, vh));
+            }
+        }
         cfg.daily_backup();
         if cfg.hide_desktop_icons {
             win::set_desktop_icons_visible(false);
@@ -576,7 +590,10 @@ impl App {
                 self.editing_title = None;
             }
         } else if self.cfg.show_titles {
-            ui.painter().text(rect.min + egui::vec2(36.0, 15.0),
+            ui.painter().with_clip_rect(egui::Rect::from_min_max(
+                rect.min + egui::vec2(34.0, 0.0),
+                egui::pos2(rect.max.x - 30.0, rect.min.y + 30.0)))
+                .text(rect.min + egui::vec2(40.0, 15.0),
                 egui::Align2::LEFT_CENTER, &fence.title,
                 egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(220));
         }
@@ -634,11 +651,6 @@ impl App {
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(170.0);
-                        if ui.button("Rename picket").clicked() {
-                            self.editing_title = Some(fence.id);
-                            self.edit_text = fence.title.clone();
-                            self.menu_open = None;
-                        }
                         if ui.button(if fence.rolled_up { "Unroll" }
                                      else { "Roll up" }).clicked() {
                             act.toggle_rollup = true;
@@ -709,11 +721,9 @@ impl App {
             if fence.rolled_up { self.hover_expanded.insert(fence.id); }
         } else if title_resp.double_clicked() && self.cfg.rollup_double_click {
             act.toggle_rollup = true;
-        } else if title_resp.clicked() {
-            // Click the title to rename, like Fences.
-            self.editing_title = Some(fence.id);
-            self.edit_text = fence.title.clone();
         }
+        // Left-click title = drag only. Rename lives in the
+        // right-click menu so it never fights dragging.
         title_resp.context_menu(|ui| {
             if ui.button("Rename picket").clicked() {
                 self.editing_title = Some(fence.id);
@@ -1177,7 +1187,11 @@ impl App {
             return;
         }
         let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter().enumerate()
-            .filter(|(i, _)| *i != idx).map(|(_, f)| (f.x, f.y, f.w, f.h)).collect();
+            .filter(|(i, _)| *i != idx)
+            .map(|(_, f)| (f.x, f.y, f.w,
+                if f.rolled_up && !self.hover_expanded.contains(&f.id)
+                    { 34.0 } else { f.h }))
+            .collect();
         let f = &mut self.cfg.fences[idx];
         if act.toggle_rollup { f.rolled_up = !f.rolled_up; self.dirty = true; }
         if act.toggle_lock { f.locked = !f.locked; self.dirty = true; }
@@ -1211,14 +1225,21 @@ impl App {
         if act.snap {
             // Snap on release (OS drag owns the window live):
             // screen edges/corners + adjacent picket edges,
-            // 12 px threshold, Shift disables.
+            // 12 px threshold, Shift disables snapping.
+            // Overlap resolution always applies: a picket stops
+            // at its neighbour's edge, titlebars never overlap,
+            // and it is clamped back on-screen (a picket partly
+            // off the left edge clipped its title).
+            let (sw, sh) = win::screen_size();
+            let cur_h = if f.rolled_up { 34.0 } else { f.h };
             if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
-                let (sw, sh) = win::screen_size();
-                let cur_h = if f.rolled_up { 34.0 } else { f.h };
                 let (nx, ny) = snap_pos(f.x, f.y, f.w, cur_h,
                     sw as f32, sh as f32, &others);
                 f.x = nx; f.y = ny;
             }
+            let (nx, ny) = resolve_overlap(f.x, f.y, f.w, cur_h,
+                sw as f32, sh as f32, &others);
+            f.x = nx; f.y = ny;
             self.dirty = true;
         }
         if let Some((dx, dy, d)) = act.resize_edge {
@@ -1235,6 +1256,33 @@ impl App {
                 f.h = nh;
             } else if dy > 0 {
                 f.h = (f.h + d.y).max(120.0);
+            }
+            // Growing into a neighbour stops at its edge
+            // instead of overlapping it.
+            let (sw, sh) = win::screen_size();
+            f.w = f.w.min((sw as f32 - f.x).max(220.0));
+            f.h = f.h.min((sh as f32 - f.y).max(120.0));
+            for (ox, oy, ow, oh) in &others {
+                let x_overlap = f.x < ox + ow && f.x + f.w > *ox;
+                let y_overlap = f.y < oy + oh && f.y + f.h > *oy;
+                if x_overlap && y_overlap {
+                    if dx > 0 && *ox >= f.x {
+                        f.w = (ox - f.x).max(220.0);
+                    }
+                    if dy > 0 && *oy >= f.y {
+                        f.h = (oy - f.y).max(120.0);
+                    }
+                    if dx < 0 && ox + ow <= f.x + f.w {
+                        let right = f.x + f.w;
+                        f.x = (ox + ow).min(right - 220.0);
+                        f.w = right - f.x;
+                    }
+                    if dy < 0 && oy + oh <= f.y + f.h {
+                        let bottom = f.y + f.h;
+                        f.y = (oy + oh).min(bottom - 120.0);
+                        f.h = bottom - f.y;
+                    }
+                }
             }
             self.dirty = true;
         }
@@ -1981,9 +2029,36 @@ fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
     (snap(x, &xs), snap(y, &ys))
 }
 
+/// Push a rect out of any overlap with `others` along the
+/// smallest penetration axis (stops at the adjacent edge),
+/// then clamp fully on-screen. Iterates for chains.
+fn resolve_overlap(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
+                   others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    let (mut x, mut y) = (x, y);
+    for _ in 0..8 {
+        let mut moved = false;
+        for (ox, oy, ow, oh) in others {
+            let pen_x = (x + w).min(ox + ow) - x.max(*ox);
+            let pen_y = (y + h).min(oy + oh) - y.max(*oy);
+            if pen_x > 0.0 && pen_y > 0.0 {
+                moved = true;
+                if pen_x < pen_y {
+                    x = if x + w / 2.0 < ox + ow / 2.0 { ox - w } else { ox + ow };
+                } else {
+                    y = if y + h / 2.0 < oy + oh / 2.0 { oy - h } else { oy + oh };
+                }
+            }
+        }
+        x = x.clamp(0.0, (sw - w).max(0.0));
+        y = y.clamp(0.0, (sh - h).max(0.0));
+        if !moved { break; }
+    }
+    (x, y)
+}
+
 #[cfg(test)]
 mod grid_tests {
-    use super::{grid_cell, hover_should_collapse, snap_pos};
+    use super::{grid_cell, hover_should_collapse, resolve_overlap, snap_pos};
     use std::time::Duration;
 
     #[test]
@@ -1999,6 +2074,21 @@ mod grid_tests {
         // out of range: unchanged
         assert_eq!(snap_pos(100.0, 100.0, 300.0, 200.0, 2560.0, 1440.0, &[]),
                    (100.0, 100.0));
+    }
+    #[test]
+    fn overlap_pushed_to_adjacent_edge_and_onscreen() {
+        // Files & Documents dropped over Programs titlebar:
+        // pushed below it, no overlap.
+        let others = [(0.0, 0.0, 760.0, 34.0)];
+        let (x, y) = resolve_overlap(700.0, 10.0, 520.0, 34.0,
+                                     2560.0, 1440.0, &others);
+        assert!(y >= 34.0 || x >= 760.0, "still overlapping: {x},{y}");
+        // Partly off left edge (clipped title) clamps on-screen.
+        assert_eq!(resolve_overlap(-30.0, 5.0, 300.0, 34.0,
+                                   2560.0, 1440.0, &[]), (0.0, 5.0));
+        // No overlap: unchanged.
+        assert_eq!(resolve_overlap(800.0, 100.0, 300.0, 34.0,
+                                   2560.0, 1440.0, &others), (800.0, 100.0));
     }
     #[test]
     fn resize_drag_never_hover_collapses() {
