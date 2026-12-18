@@ -47,15 +47,31 @@ pub fn pin_to_desktop(title: &str) {
     let _ = title;
 }
 
-/// Start watching for double-clicks on the desktop itself.
-/// Returns a receiver that fires on each desktop double-click.
-pub fn desktop_double_clicks() -> std::sync::mpsc::Receiver<()> {
+pub enum DesktopEvent {
+    DoubleClick,
+    /// Left+right mouse drag on the desktop: draw a fence.
+    CreateRect(f32, f32, f32, f32),
+}
+
+/// Watch the desktop: double-clicks, and left+right drag to draw
+/// a new fence rectangle (Fences' create gesture).
+pub fn desktop_events() -> std::sync::mpsc::Receiver<DesktopEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(windows)]
     std::thread::spawn(move || unsafe { imp::mouse_hook(tx) });
     #[cfg(not(windows))]
     drop(tx);
     rx
+}
+
+/// Show/hide Explorer's desktop icon layer (SysListView32 under
+/// SHELLDLL_DefView). Icons then live in fences only, like Fences.
+/// Restored on exit.
+pub fn set_desktop_icons_visible(visible: bool) {
+    #[cfg(windows)]
+    unsafe { imp::set_desktop_icons_visible(visible) }
+    #[cfg(not(windows))]
+    let _ = visible;
 }
 
 pub fn downloads_dir() -> std::path::PathBuf {
@@ -123,6 +139,36 @@ mod imp {
         let _ = DestroyIcon(icon);
     }
 
+    pub unsafe fn set_desktop_icons_visible(visible: bool) {
+        let show = if visible { SW_SHOW } else { SW_HIDE };
+        // Progman, plus every WorkerW (wallpaper slideshow spawns them).
+        let mut parents: Vec<HWND> = Vec::new();
+        let progman: Vec<u16> = "Progman".encode_utf16().chain([0]).collect();
+        if let Ok(h) = FindWindowW(PCWSTR(progman.as_ptr()), None) {
+            if !h.is_invalid() { parents.push(h); }
+        }
+        let workerw: Vec<u16> = "WorkerW".encode_utf16().chain([0]).collect();
+        let mut after: Option<HWND> = None;
+        loop {
+            match FindWindowExW(None, after, PCWSTR(workerw.as_ptr()), None) {
+                Ok(h) if !h.is_invalid() => { parents.push(h); after = Some(h); }
+                _ => break,
+            }
+        }
+        let defview: Vec<u16> = "SHELLDLL_DefView".encode_utf16().chain([0]).collect();
+        let listview: Vec<u16> = "SysListView32".encode_utf16().chain([0]).collect();
+        for parent in parents {
+            if let Ok(dv) = FindWindowExW(Some(parent), None, PCWSTR(defview.as_ptr()), None) {
+                if dv.is_invalid() { continue; }
+                if let Ok(lv) = FindWindowExW(Some(dv), None, PCWSTR(listview.as_ptr()), None) {
+                    if !lv.is_invalid() {
+                        let _ = ShowWindow(lv, show);
+                    }
+                }
+            }
+        }
+    }
+
     pub unsafe fn pin_to_desktop(title: &str) {
         let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
         let hwnd = match FindWindowW(None, PCWSTR(wide.as_ptr())) {
@@ -136,10 +182,12 @@ mod imp {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
-    static mut TX: Option<std::sync::mpsc::Sender<()>> = None;
+    static mut TX: Option<std::sync::mpsc::Sender<super::DesktopEvent>> = None;
     static mut LAST_CLICK: (u32, i32, i32) = (0, 0, 0);
+    static mut BTNS: (bool, bool) = (false, false);
+    static mut DRAW_START: Option<(i32, i32)> = None;
 
-    pub unsafe fn mouse_hook(tx: std::sync::mpsc::Sender<()>) {
+    pub unsafe fn mouse_hook(tx: std::sync::mpsc::Sender<super::DesktopEvent>) {
         TX = Some(tx);
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0);
         if hook.is_err() { return; }
@@ -151,20 +199,51 @@ mod imp {
     }
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code >= 0 && wparam.0 as u32 == WM_LBUTTONDOWN {
+        if code >= 0 {
             let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            // What is under the cursor? Desktop = Progman / WorkerW /
-            // SHELLDLL_DefView / SysListView32 under those.
-            let hwnd = WindowFromPoint(m.pt);
-            if is_desktop(hwnd) {
-                let now = m.time;
-                let (lt, lx, ly) = LAST_CLICK;
-                if now.wrapping_sub(lt) < 500
-                    && (m.pt.x - lx).abs() < 8 && (m.pt.y - ly).abs() < 8 {
-                    LAST_CLICK = (0, 0, 0);
-                    if let Some(tx) = &TX { let _ = tx.send(()); }
-                } else {
-                    LAST_CLICK = (now, m.pt.x, m.pt.y);
+            let msg = wparam.0 as u32;
+            let (mut l, mut r) = BTNS;
+            match msg {
+                WM_LBUTTONDOWN => l = true,
+                WM_LBUTTONUP => l = false,
+                WM_RBUTTONDOWN => r = true,
+                WM_RBUTTONUP => r = false,
+                _ => {}
+            }
+            // Draw-a-fence: both buttons down on the desktop, drag,
+            // release either button.
+            if l && r && DRAW_START.is_none() && is_desktop(WindowFromPoint(m.pt)) {
+                DRAW_START = Some((m.pt.x, m.pt.y));
+            }
+            if !(l && r) {
+                if let Some((sx, sy)) = DRAW_START.take() {
+                    let (x, y) = (sx.min(m.pt.x), sy.min(m.pt.y));
+                    let (w, h) = ((m.pt.x - sx).abs(), (m.pt.y - sy).abs());
+                    if w > 80 && h > 60 {
+                        if let Some(tx) = &TX {
+                            let _ = tx.send(super::DesktopEvent::CreateRect(
+                                x as f32, y as f32, w as f32, h as f32));
+                        }
+                    }
+                }
+            }
+            BTNS = (l, r);
+            if msg == WM_LBUTTONDOWN && !r {
+                // What is under the cursor? Desktop = Progman / WorkerW /
+                // SHELLDLL_DefView / SysListView32 under those.
+                let hwnd = WindowFromPoint(m.pt);
+                if is_desktop(hwnd) {
+                    let now = m.time;
+                    let (lt, lx, ly) = LAST_CLICK;
+                    if now.wrapping_sub(lt) < 500
+                        && (m.pt.x - lx).abs() < 8 && (m.pt.y - ly).abs() < 8 {
+                        LAST_CLICK = (0, 0, 0);
+                        if let Some(tx) = &TX {
+                            let _ = tx.send(super::DesktopEvent::DoubleClick);
+                        }
+                    } else {
+                        LAST_CLICK = (now, m.pt.x, m.pt.y);
+                    }
                 }
             }
         }
@@ -202,3 +281,64 @@ pub const VK_SPACE: i32 = 0x20;
 pub const VK_LWIN: i32 = 0x5B;
 pub const VK_RWIN: i32 = 0x5C;
 pub const VK_CONTROL: i32 = 0x11;
+
+pub fn cursor_pos() -> (f32, f32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        (pt.x as f32, pt.y as f32)
+    }
+    #[cfg(not(windows))]
+    (0.0, 0.0)
+}
+pub const VK_LBUTTON: i32 = 0x01;
+
+pub const VK_SHIFT: i32 = 0x10;
+pub const VK_MENU: i32 = 0x12;
+pub const VK_LEFT: i32 = 0x25;
+pub const VK_RIGHT: i32 = 0x27;
+
+/// Hide/show shortcut arrows via the shell overlay registry value.
+/// Takes effect after Explorer restarts.
+pub fn set_shortcut_arrows_hidden(hidden: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::*;
+        let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Icons"
+            .encode_utf16().chain([0]).collect();
+        let mut key = HKEY::default();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), None, None,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).is_ok() {
+            let name: Vec<u16> = "29".encode_utf16().chain([0]).collect();
+            if hidden {
+                // Blank icon resource in imageres.dll.
+                let val: Vec<u16> = "%windir%\\System32\\imageres.dll,-17"
+                    .encode_utf16().chain([0]).collect();
+                let bytes = std::slice::from_raw_parts(
+                    val.as_ptr() as *const u8, val.len() * 2);
+                let _ = RegSetValueExW(key, PCWSTR(name.as_ptr()), None,
+                    REG_EXPAND_SZ, Some(bytes));
+            } else {
+                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hidden;
+}
+
+pub const VK_D: i32 = 0x44;
+pub fn screen_size() -> (i32, i32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
+        (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    }
+    #[cfg(not(windows))]
+    (0, 0)
+}

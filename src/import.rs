@@ -79,6 +79,8 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
             fence
         };
         fence.title = title;
+        // Edge-docked fences start rolled up, expand on hover.
+        if fence.y <= 8.0 { fence.rolled_up = true; }
         fences.push(fence);
     }
     if fences.is_empty() {

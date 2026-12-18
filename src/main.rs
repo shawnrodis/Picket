@@ -5,9 +5,9 @@ mod scroll;
 mod updater;
 mod win;
 
-use model::{Config, Fence, FenceKind, Rule, RuleKind, Tab};
+use model::{Config, Fence, FenceKind, Rule, RuleKind, SortMode, Tab};
 use scroll::SmoothScroll;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Picket")
-            .with_inner_size([760.0, 620.0]),
+            .with_inner_size([980.0, 680.0]),
         ..Default::default()
     };
     eframe::run_native("Picket", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -27,7 +27,7 @@ struct App {
     icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
     desktop_items: Vec<PathBuf>,
     last_scan: Instant,
-    dblclick_rx: std::sync::mpsc::Receiver<()>,
+    dblclick_rx: std::sync::mpsc::Receiver<win::DesktopEvent>,
     update_rx: Option<std::sync::mpsc::Receiver<Option<updater::UpdateInfo>>>,
     update: Option<updater::UpdateInfo>,
     status: String,
@@ -43,20 +43,40 @@ struct App {
     last_frame: Instant,
     pin_counter: u32,
     peek_key_was_down: bool,
+    hover_expanded: HashSet<u64>,
+    hover_seen: HashMap<u64, Instant>,
+    settings_tab: &'static str,
+    selected: Option<PathBuf>,
+    editing_title: Option<u64>,
+    edit_text: String,
+    drag_item: Option<(u64, PathBuf)>,
+    pending_fences: Vec<Fence>,
+    dragging_fence: Option<u64>,
+    first_launch: bool,
+    page_key_was_down: bool,
+    portal_nav: HashMap<u64, PathBuf>,
+    portal_filter: HashMap<u64, String>,
+    last_screen: String,
+    win_d_was_down: bool,
 }
 
 impl App {
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let first_launch = !model::config_path().exists();
         let mut cfg = Config::load();
+        migrate(&mut cfg);
         cfg.daily_backup();
+        if cfg.hide_desktop_icons {
+            win::set_desktop_icons_visible(false);
+        }
         let (tray, tray_rx) = make_tray();
         Self {
             cfg,
             scrolls: HashMap::new(),
             icons: HashMap::new(),
-            desktop_items: model::list_dir(&model::desktop_dir()),
+            desktop_items: model::desktop_items(),
             last_scan: Instant::now(),
-            dblclick_rx: win::desktop_double_clicks(),
+            dblclick_rx: win::desktop_events(),
             update_rx: Some(updater::check_async()),
             update: None,
             status: String::new(),
@@ -72,10 +92,26 @@ impl App {
             last_frame: Instant::now(),
             pin_counter: 0,
             peek_key_was_down: false,
+            hover_expanded: HashSet::new(),
+            hover_seen: HashMap::new(),
+            settings_tab: "Welcome",
+            selected: None,
+            editing_title: None,
+            edit_text: String::new(),
+            drag_item: None,
+            pending_fences: Vec::new(),
+            dragging_fence: None,
+            first_launch,
+            page_key_was_down: false,
+            portal_nav: HashMap::new(),
+            portal_filter: HashMap::new(),
+            last_screen: String::new(),
+            win_d_was_down: false,
         }
     }
     fn save(&mut self) {
         if self.dirty {
+            win::set_desktop_icons_visible(!self.cfg.hide_desktop_icons);
             self.cfg.save();
             self.dirty = false;
         }
@@ -117,6 +153,9 @@ mod tray_icon {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        win::set_desktop_icons_visible(true);
+    }
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -124,11 +163,40 @@ impl eframe::App for App {
         let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0001, 0.1);
         self.last_frame = Instant::now();
 
-        // Desktop double-click toggles fences.
-        while self.dblclick_rx.try_recv().is_ok() {
-            if self.cfg.quick_hide_enabled {
-                self.cfg.hidden = !self.cfg.hidden;
-                self.dirty = true;
+        // Desktop double-click toggles fences; left+right drag
+        // draws a new fence.
+        while let Ok(ev) = self.dblclick_rx.try_recv() {
+            match ev {
+                win::DesktopEvent::DoubleClick => {
+                    if self.cfg.quick_hide_enabled {
+                        self.cfg.hidden = !self.cfg.hidden;
+                        self.dirty = true;
+                    }
+                }
+                win::DesktopEvent::CreateRect(x, y, w, h) => {
+                    if self.cfg.create_gesture {
+                        let mut f = Fence::group("New fence", x, y, w, h);
+                        f.page = self.cfg.page;
+                        self.editing_title = Some(f.id);
+                        self.edit_text = f.title.clone();
+                        self.cfg.fences.push(f);
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+        // Icon drag between fences / to desktop completes on release.
+        if self.drag_item.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+            if !win::key_down(win::VK_LBUTTON) {
+                let (src_id, path) = self.drag_item.take().unwrap();
+                let (cx, cy) = win::cursor_pos();
+                let target = self.cfg.fences.iter().find(|f| {
+                    let h = if f.rolled_up
+                        && !self.hover_expanded.contains(&f.id) { 34.0 } else { f.h };
+                    cx >= f.x && cx <= f.x + f.w && cy >= f.y && cy <= f.y + h
+                }).map(|f| f.id);
+                self.drop_item(src_id, target, path);
             }
         }
         // Peek hotkeys: Win+Space toggles peek, Win+Ctrl+Space holds.
@@ -166,10 +234,75 @@ impl eframe::App for App {
             }
         }
         if self.last_scan.elapsed() > Duration::from_secs(2) {
-            self.desktop_items = model::list_dir(&model::desktop_dir());
+            self.desktop_items = model::desktop_items();
             self.last_scan = Instant::now();
         }
 
+        if !self.pending_fences.is_empty() {
+            let pending = std::mem::take(&mut self.pending_fences);
+            self.cfg.fences.extend(pending);
+        }
+        // Drag a fence onto another to combine as tabs.
+        if self.dragging_fence.is_some()
+            && !win::key_down(win::VK_LBUTTON) {
+            let src_id = self.dragging_fence.take().unwrap();
+            if self.cfg.tabs_enabled {
+                let (cx, cy) = win::cursor_pos();
+                let target = self.cfg.fences.iter()
+                    .find(|f| f.id != src_id
+                        && cx >= f.x && cx <= f.x + f.w
+                        && cy >= f.y && cy <= f.y + 34.0)
+                    .map(|f| f.id);
+                if let Some(tid) = target {
+                    if let Some(pos) = self.cfg.fences.iter()
+                        .position(|f| f.id == src_id) {
+                        let src = self.cfg.fences.remove(pos);
+                        if let Some(dst) = self.cfg.fences.iter_mut()
+                            .find(|f| f.id == tid) {
+                            dst.tabs.extend(src.tabs);
+                            dst.active_tab = dst.tabs.len() - 1;
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+        // Pages: Alt+Left / Alt+Right.
+        if self.cfg.pages_enabled {
+            let alt = win::key_down(win::VK_MENU);
+            let left = alt && win::key_down(win::VK_LEFT);
+            let right = alt && win::key_down(win::VK_RIGHT);
+            if (left || right) && !self.page_key_was_down {
+                self.cfg.page = if right { 1 } else { 0 };
+                self.dirty = true;
+            }
+            self.page_key_was_down = left || right;
+        }
+        if self.cfg.win_d_hide {
+            let win_key = win::key_down(win::VK_LWIN) || win::key_down(win::VK_RWIN);
+            let d = win_key && win::key_down(win::VK_D);
+            if d && !self.win_d_was_down {
+                self.cfg.hidden = !self.cfg.hidden;
+                self.dirty = true;
+            }
+            self.win_d_was_down = d;
+        }
+        // Per-resolution layout memory.
+        let (sw, sh) = win::screen_size();
+        if sw > 0 {
+            let key = format!("{sw}x{sh}");
+            if self.last_screen.is_empty() {
+                self.last_screen = key;
+            } else if key != self.last_screen {
+                self.cfg.layouts.insert(self.last_screen.clone(),
+                    self.cfg.fences.clone());
+                if let Some(saved) = self.cfg.layouts.get(&key).cloned() {
+                    self.cfg.fences = saved;
+                }
+                self.last_screen = key;
+                self.dirty = true;
+            }
+        }
         let peeking = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
         if peeking { ctx.request_repaint(); }
 
@@ -188,6 +321,9 @@ impl eframe::App for App {
                 for f in &self.cfg.fences {
                     win::pin_to_desktop(&format!("Picket fence {}", f.id));
                 }
+                if self.cfg.hide_desktop_icons {
+                    win::set_desktop_icons_visible(false);
+                }
             }
         }
 
@@ -205,7 +341,9 @@ impl App {
     fn show_fence(&mut self, ctx: &egui::Context, id: u64, dt: f32, peeking: bool) {
         let Some(idx) = self.cfg.fences.iter().position(|f| f.id == id) else { return };
         let fence = self.cfg.fences[idx].clone();
-        let height = if fence.rolled_up { 34.0 } else { fence.h };
+        let expanded = !fence.rolled_up || !self.cfg.rollup_enabled
+            || self.hover_expanded.contains(&fence.id);
+        let height = if expanded { fence.h } else { 34.0 };
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("Picket fence {}", fence.id))
             .with_position([fence.x, fence.y])
@@ -223,20 +361,43 @@ impl App {
         let vid = egui::ViewportId::from_hash_of(("fence", fence.id));
         let mut action = FenceAction::default();
         ctx.show_viewport_immediate(vid, builder, |ui, _class| {
-            action = self.fence_ui(ui, &fence, dt);
+            action = self.fence_ui(ui, &fence, dt, expanded);
         });
         self.apply_fence_action(idx, action);
     }
 
-    fn fence_ui(&mut self, ui: &mut egui::Ui, fence: &Fence, dt: f32) -> FenceAction {
+    fn fence_ui(&mut self, ui: &mut egui::Ui, fence: &Fence, dt: f32, expanded: bool) -> FenceAction {
         let mut act = FenceAction::default();
-        let opacity = self.cfg.opacity;
-        let tint = self.cfg.tint;
+        let mut opacity = fence.opacity.unwrap_or(self.cfg.opacity);
+        if self.cfg.fade_until_mouseover
+            && !ui.rect_contains_pointer(ui.max_rect()) {
+            opacity *= 0.3;
+        }
+        let tint = fence.tint.unwrap_or(self.cfg.tint);
         let panel = egui::Color32::from_rgba_unmultiplied(
             tint[0], tint[1], tint[2], (opacity * 255.0) as u8);
         let rect = ui.max_rect();
-        ui.painter().rect_filled(rect, 8.0, panel);
-        ui.painter().rect_stroke(rect, 8.0,
+        // Rolled-up fences expand on hover, collapse after the
+        // pointer leaves (small grace so it doesn't flicker).
+        if fence.rolled_up && self.cfg.rollup_enabled {
+            if ui.rect_contains_pointer(rect) {
+                self.hover_seen.insert(fence.id, Instant::now());
+                if self.hover_expanded.insert(fence.id) {
+                    ui.ctx().request_repaint();
+                }
+            } else if self.hover_expanded.contains(&fence.id) {
+                let seen = self.hover_seen.get(&fence.id).copied()
+                    .unwrap_or_else(Instant::now);
+                if seen.elapsed() > Duration::from_millis(350) {
+                    self.hover_expanded.remove(&fence.id);
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(60));
+                }
+            }
+        }
+        ui.painter().rect_filled(rect, self.cfg.corner_radius, panel);
+        ui.painter().rect_stroke(rect, self.cfg.corner_radius,
             egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)),
             egui::StrokeKind::Inside);
 
@@ -244,25 +405,149 @@ impl App {
         let title_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 30.0));
         let title_resp = ui.interact(title_rect, ui.id().with("title"),
             egui::Sense::click_and_drag());
-        if self.cfg.show_titles {
-            ui.painter().text(rect.min + egui::vec2(10.0, 15.0),
+        if self.editing_title == Some(fence.id) {
+            let edit_rect = egui::Rect::from_min_size(
+                rect.min + egui::vec2(6.0, 4.0), egui::vec2(rect.width() - 12.0, 22.0));
+            let resp = ui.put(edit_rect,
+                egui::TextEdit::singleline(&mut self.edit_text));
+            resp.request_focus();
+            if resp.lost_focus()
+                || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                act.rename_to = Some(self.edit_text.trim().to_string());
+                self.editing_title = None;
+            }
+        } else if self.cfg.show_titles {
+            ui.painter().text(rect.min + egui::vec2(30.0, 15.0),
                 egui::Align2::LEFT_CENTER, &fence.title,
                 egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(220));
+        }
+        // Hamburger menu (top-left) and X remove (top-right).
+        let burger = egui::Rect::from_min_size(rect.min, egui::vec2(26.0, 30.0));
+        let burger_resp = ui.interact(burger, ui.id().with("burger"),
+            egui::Sense::click());
+        ui.painter().text(burger.center(), egui::Align2::CENTER_CENTER, "☰",
+            egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(200));
+        burger_resp.context_menu(|ui| {
+            if ui.button("Rename fence").clicked() {
+                self.editing_title = Some(fence.id);
+                self.edit_text = fence.title.clone();
+                ui.close();
+            }
+            ui.menu_button("View", |ui| {
+                if ui.selectable_label(!fence.list_view, "Icons").clicked() {
+                    act.list_view = Some(false); ui.close();
+                }
+                if ui.selectable_label(fence.list_view, "List").clicked() {
+                    act.list_view = Some(true); ui.close();
+                }
+            });
+            ui.menu_button("Sort by", |ui| {
+                for (label, mode) in [("Name", SortMode::Name),
+                                      ("Type", SortMode::Type),
+                                      ("Date modified", SortMode::Date)] {
+                    if ui.selectable_label(fence.sort == mode, label).clicked() {
+                        act.sort = Some(mode); ui.close();
+                    }
+                }
+            });
+            if ui.button(if fence.rolled_up { "Unroll" } else { "Roll up" }).clicked() {
+                act.toggle_rollup = true; ui.close();
+            }
+            if ui.button("Configure Picket…").clicked() {
+                act.configure = true; ui.close();
+            }
+        });
+        if burger_resp.clicked() {
+            // egui context menus open on right-click; synthesize by
+            // treating click as rename shortcut is confusing, so
+            // click opens settings for this fence instead.
+            act.configure = true;
+        }
+        let x_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.max.x - 26.0, rect.min.y), egui::vec2(26.0, 30.0));
+        let x_resp = ui.interact(x_rect, ui.id().with("close"),
+            egui::Sense::click());
+        ui.painter().text(x_rect.center(), egui::Align2::CENTER_CENTER, "✕",
+            egui::FontId::proportional(12.0),
+            if x_resp.hovered() { egui::Color32::from_rgb(255, 120, 120) }
+            else { egui::Color32::from_white_alpha(170) });
+        if x_resp.clicked() { act.delete = true; }
+        if title_resp.drag_started() {
+            self.dragging_fence = Some(fence.id);
         }
         if title_resp.dragged() {
             act.move_by = title_resp.drag_delta();
         }
-        if title_resp.double_clicked() {
+        if title_resp.double_clicked() && self.cfg.rollup_double_click {
             act.toggle_rollup = true;
+        } else if title_resp.clicked() {
+            // Click the title to rename, like Fences.
+            self.editing_title = Some(fence.id);
+            self.edit_text = fence.title.clone();
         }
         title_resp.context_menu(|ui| {
+            if ui.button("Rename fence").clicked() {
+                self.editing_title = Some(fence.id);
+                self.edit_text = fence.title.clone();
+                ui.close();
+            }
+            ui.menu_button("View", |ui| {
+                for (label, size) in [("Small icons", 32.0),
+                                      ("Medium icons", 40.0),
+                                      ("Large icons", 56.0)] {
+                    if ui.selectable_label(self.cfg.icon_size == size, label).clicked() {
+                        act.icon_size = Some(size);
+                        ui.close();
+                    }
+                }
+                if ui.selectable_label(self.cfg.show_titles, "Show title").clicked() {
+                    act.toggle_titles = true;
+                    ui.close();
+                }
+            });
+            ui.menu_button("Sort by", |ui| {
+                for (label, mode) in [("Name", SortMode::Name),
+                                      ("Type", SortMode::Type),
+                                      ("Date modified", SortMode::Date)] {
+                    if ui.selectable_label(fence.sort == mode, label).clicked() {
+                        act.sort = Some(mode);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Opacity / color", |ui| {
+                let mut op = fence.opacity.unwrap_or(self.cfg.opacity);
+                if ui.add(egui::Slider::new(&mut op, 0.2..=1.0)
+                    .text("Opacity")).changed() {
+                    act.opacity = Some(op);
+                }
+                let t = fence.tint.unwrap_or(self.cfg.tint);
+                let mut col = egui::Color32::from_rgb(t[0], t[1], t[2]);
+                if ui.color_edit_button_srgba(&mut col).changed() {
+                    act.tint = Some([col.r(), col.g(), col.b()]);
+                }
+                if ui.button("Reset to global").clicked() {
+                    act.opacity = Some(-1.0);
+                    ui.close();
+                }
+            });
+            ui.separator();
             if ui.button(if fence.rolled_up { "Unroll" } else { "Roll up" }).clicked() {
                 act.toggle_rollup = true; ui.close();
             }
-            if ui.button("Add tab (group)").clicked() { act.add_tab = true; ui.close(); }
+            if self.cfg.tabs_enabled && ui.button("Add tab (group)").clicked() {
+                act.add_tab = true; ui.close();
+            }
             if ui.button("Delete fence").clicked() { act.delete = true; ui.close(); }
+            ui.separator();
+            if ui.button("Configure Picket…").clicked() {
+                act.configure = true; ui.close();
+            }
         });
-        if fence.rolled_up { return act; }
+        if !expanded {
+            self.resize_zones(ui, rect, &mut act);
+            return act;
+        }
 
         // Tabs.
         let mut top = rect.min.y + 32.0;
@@ -271,24 +556,79 @@ impl App {
             for (i, tab) in fence.tabs.iter().enumerate() {
                 let w = 14.0 + tab.title.len() as f32 * 7.0;
                 let r = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, 20.0));
-                let resp = ui.interact(r, ui.id().with(("tab", i)), egui::Sense::click());
+                let resp = ui.interact(r, ui.id().with(("tab", i)),
+                    egui::Sense::click_and_drag());
+                if resp.drag_started() && win::key_down(win::VK_SHIFT) {
+                    act.detach_tab = Some(i);
+                }
                 let col = if i == fence.active_tab {
                     egui::Color32::from_white_alpha(60)
                 } else { egui::Color32::from_white_alpha(24) };
                 ui.painter().rect_filled(r, 4.0, col);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, &tab.title,
                     egui::FontId::proportional(12.0), egui::Color32::from_white_alpha(220));
-                if resp.clicked() { act.set_tab = Some(i); }
+                if resp.clicked() || (self.cfg.tabs_mouseover && resp.hovered()) {
+                    act.set_tab = Some(i);
+                }
                 x += w + 4.0;
             }
             top += 24.0;
         }
 
+        if matches!(fence.kind(), FenceKind::Portal { .. }) {
+            let root = match fence.kind() {
+                FenceKind::Portal { path } => path.clone(),
+                _ => PathBuf::new(),
+            };
+            let cur = self.portal_nav.get(&fence.id).cloned()
+                .unwrap_or_else(|| root.clone());
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.min.x + 6.0, top), egui::vec2(rect.width() - 12.0, 22.0));
+            let mut bar_ui = ui.new_child(egui::UiBuilder::new()
+                .max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            if cur != root && bar_ui.button("← Back").clicked() {
+                if let Some(parent) = cur.parent() {
+                    if parent.starts_with(&root) {
+                        self.portal_nav.insert(fence.id, parent.to_path_buf());
+                    } else {
+                        self.portal_nav.remove(&fence.id);
+                    }
+                }
+            }
+            bar_ui.label(cur.file_name().map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default());
+            let filter = self.portal_filter.entry(fence.id).or_default();
+            bar_ui.add(egui::TextEdit::singleline(filter)
+                .hint_text("Filter…").desired_width(110.0));
+            if bar_ui.button("Open folder").clicked() {
+                win::open_path(&cur);
+            }
+            top += 26.0;
+        }
         // Icon grid with smooth scrolling.
-        let items = fence.items(&self.desktop_items, &self.cfg.rules);
-        let icon = self.cfg.icon_size;
-        let cell_w = icon + 34.0;
-        let cell_h = icon + 34.0;
+        let mut items = match fence.kind() {
+            FenceKind::Portal { .. } => {
+                let dir = self.portal_nav.get(&fence.id).cloned()
+                    .unwrap_or_else(|| match fence.kind() {
+                        FenceKind::Portal { path } => path.clone(),
+                        _ => PathBuf::new(),
+                    });
+                model::list_dir(&dir)
+            }
+            _ => fence.items(&self.desktop_items, &self.cfg.rules),
+        };
+        if let Some(f) = self.portal_filter.get(&fence.id) {
+            if !f.is_empty() {
+                let needle = f.to_lowercase();
+                items.retain(|p| display_name(p).to_lowercase().contains(&needle));
+            }
+        }
+        let icon = fence.icon_size.unwrap_or(self.cfg.icon_size);
+        let (cell_w, cell_h) = if fence.list_view {
+            ((rect.width() - 12.0).max(160.0), 26.0)
+        } else {
+            ((icon + 48.0).max(88.0), icon + 42.0)
+        };
         let view = egui::Rect::from_min_max(
             egui::pos2(rect.min.x + 6.0, top),
             egui::pos2(rect.max.x - 6.0, rect.max.y - 6.0));
@@ -317,19 +657,40 @@ impl App {
                 view.min.y + row as f32 * cell_h - offset);
             if pos.y + cell_h < view.min.y || pos.y > view.max.y { continue; }
             let cell = egui::Rect::from_min_size(pos, egui::vec2(cell_w, cell_h));
-            let resp = ui.interact(cell, ui.id().with(("item", i)), egui::Sense::click());
-            if resp.hovered() {
+            let resp = ui.interact(cell, ui.id().with(("item", i)),
+                egui::Sense::click_and_drag());
+            if self.selected.as_deref() == Some(path.as_path()) {
+                painter.rect_filled(cell.shrink(2.0), 6.0,
+                    egui::Color32::from_rgba_unmultiplied(80, 140, 255, 90));
+            } else if resp.hovered() {
                 painter.rect_filled(cell.shrink(2.0), 6.0,
                     egui::Color32::from_white_alpha(28));
             }
+            if resp.clicked() {
+                self.selected = Some(path.clone());
+            }
+            if resp.drag_started() {
+                self.drag_item = Some((fence.id, path.clone()));
+                self.selected = Some(path.clone());
+            }
             if resp.double_clicked() {
-                win::open_path(path);
+                if path.is_dir()
+                    && matches!(fence.kind(), FenceKind::Portal { .. }) {
+                    self.portal_nav.insert(fence.id, path.clone());
+                } else {
+                    win::open_path(path);
+                }
             }
             // Icon texture (cached).
             let tex = self.icon_texture(ui.ctx(), path);
-            let icon_rect = egui::Rect::from_center_size(
-                egui::pos2(cell.center().x, cell.min.y + icon / 2.0 + 4.0),
-                egui::vec2(icon, icon));
+            let icon_rect = if fence.list_view {
+                egui::Rect::from_min_size(cell.min + egui::vec2(4.0, 3.0),
+                    egui::vec2(20.0, 20.0))
+            } else {
+                egui::Rect::from_center_size(
+                    egui::pos2(cell.center().x, cell.min.y + icon / 2.0 + 4.0),
+                    egui::vec2(icon, icon))
+            };
             match tex {
                 Some(t) => {
                     painter.image(t.id(), icon_rect,
@@ -342,9 +703,33 @@ impl App {
                 }
             }
             let label = display_name(path);
-            painter.text(egui::pos2(cell.center().x, cell.min.y + icon + 14.0),
-                egui::Align2::CENTER_CENTER, truncate(&label, 16),
-                egui::FontId::proportional(11.0), egui::Color32::from_white_alpha(225));
+            let mut job = egui::text::LayoutJob::single_section(
+                label,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(11.0),
+                    color: egui::Color32::from_white_alpha(225),
+                    ..Default::default()
+                },
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: cell_w - 8.0,
+                max_rows: 2,
+                break_anywhere: false,
+                overflow_character: Some('…'),
+            };
+            job.halign = if fence.list_view { egui::Align::LEFT }
+                else { egui::Align::Center };
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            painter.galley(
+                if fence.list_view {
+                    egui::pos2(cell.min.x + 30.0, cell.center().y - 7.0)
+                } else {
+                    egui::pos2(cell.center().x - galley.size().x / 2.0,
+                               cell.min.y + icon + 6.0)
+                },
+                galley,
+                egui::Color32::from_white_alpha(225),
+            );
         }
         // Scrollbar.
         if scroll_max > 0.0 && (!self.cfg.hide_scrollbars || hovered) {
@@ -360,14 +745,94 @@ impl App {
                     egui::vec2(4.0, thumb_h)),
                 2.0, egui::Color32::from_white_alpha(90));
         }
-        // Resize grip, bottom-right.
-        let grip = egui::Rect::from_min_size(
-            rect.max - egui::vec2(18.0, 18.0), egui::vec2(18.0, 18.0));
-        let grip_resp = ui.interact(grip, ui.id().with("grip"), egui::Sense::drag());
-        if grip_resp.dragged() {
-            act.resize_by = grip_resp.drag_delta();
-        }
+        let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter()
+            .filter_map(|f| Some(f.path().to_path_buf())).collect());
+        if !dropped.is_empty() { act.dropped = dropped; }
+        self.resize_zones(ui, rect, &mut act);
         act
+    }
+
+    /// Drag any edge or corner to resize, with matching cursors.
+    fn resize_zones(&self, ui: &mut egui::Ui, rect: egui::Rect, act: &mut FenceAction) {
+        use egui::CursorIcon as C;
+        let e = 8.0;   // edge hit zone
+        let c = 16.0;  // corner hit zone
+        let (x0, y0, x1, y1) = (rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+        let zones: [(egui::Rect, i8, i8, C); 8] = [
+            (egui::Rect::from_min_max(egui::pos2(x0 + c, y0), egui::pos2(x1 - c, y0 + e)), 0, -1, C::ResizeNorth),
+            (egui::Rect::from_min_max(egui::pos2(x0 + c, y1 - e), egui::pos2(x1 - c, y1)), 0, 1, C::ResizeSouth),
+            (egui::Rect::from_min_max(egui::pos2(x0, y0 + c), egui::pos2(x0 + e, y1 - c)), -1, 0, C::ResizeWest),
+            (egui::Rect::from_min_max(egui::pos2(x1 - e, y0 + c), egui::pos2(x1, y1 - c)), 1, 0, C::ResizeEast),
+            (egui::Rect::from_min_size(rect.min, egui::vec2(c, c)), -1, -1, C::ResizeNorthWest),
+            (egui::Rect::from_min_size(egui::pos2(x1 - c, y0), egui::vec2(c, c)), 1, -1, C::ResizeNorthEast),
+            (egui::Rect::from_min_size(egui::pos2(x0, y1 - c), egui::vec2(c, c)), -1, 1, C::ResizeSouthWest),
+            (egui::Rect::from_min_size(egui::pos2(x1 - c, y1 - c), egui::vec2(c, c)), 1, 1, C::ResizeSouthEast),
+        ];
+        for (zone, dx, dy, cursor) in zones {
+            let resp = ui.interact(zone, ui.id().with(("resize", dx, dy)),
+                egui::Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if resp.dragged() {
+                act.resize_edge = Some((dx, dy, resp.drag_delta()));
+            }
+        }
+    }
+
+    fn drop_item(&mut self, src_id: u64, target: Option<u64>, path: PathBuf) {
+        if target == Some(src_id) { return; }
+        // Remove from source group / exclude from its rules.
+        if let Some(src) = self.cfg.fences.iter_mut().find(|f| f.id == src_id) {
+            for tab in &mut src.tabs {
+                if let FenceKind::Group { items } = &mut tab.kind {
+                    items.retain(|p| p != &path);
+                }
+            }
+            if !src.excluded.contains(&path) {
+                src.excluded.push(path.clone());
+            }
+        }
+        match target {
+            Some(tid) => {
+                if let Some(dst) = self.cfg.fences.iter_mut().find(|f| f.id == tid) {
+                    dst.excluded.retain(|p| p != &path);
+                    let ti = dst.active_tab.min(dst.tabs.len() - 1);
+                    let tab = &mut dst.tabs[ti];
+                    match &mut tab.kind {
+                        FenceKind::Group { items } => {
+                            if !items.contains(&path) { items.push(path); }
+                        }
+                        FenceKind::Portal { path: folder } => {
+                            // Move the file into the portal folder.
+                            if let Some(name) = path.file_name() {
+                                let dest = folder.join(name);
+                                if dest != path && !dest.exists() {
+                                    let _ = std::fs::rename(&path, &dest)
+                                        .or_else(|_| std::fs::copy(&path, &dest)
+                                            .map(|_| ()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                // Dropped on the desktop: portal files move out to
+                // the Desktop; group items just leave the fence
+                // (excluded above) and live on the desktop again.
+                let desktop = model::desktop_dir();
+                if path.parent() != Some(desktop.as_path()) {
+                    if let Some(name) = path.file_name() {
+                        let dest = desktop.join(name);
+                        if !dest.exists() {
+                            let _ = std::fs::rename(&path, &dest);
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     fn icon_texture(&mut self, ctx: &egui::Context, path: &PathBuf)
@@ -384,6 +849,15 @@ impl App {
     }
 
     fn apply_fence_action(&mut self, idx: usize, act: FenceAction) {
+
+        if act.toggle_titles {
+            self.cfg.show_titles = !self.cfg.show_titles;
+            self.dirty = true;
+        }
+        if act.configure {
+            self.show_settings = true;
+            self.settings_tab = "Welcome";
+        }
         if act.delete {
             self.cfg.fences.remove(idx);
             self.dirty = true;
@@ -394,6 +868,18 @@ impl App {
         let f = &mut self.cfg.fences[idx];
         if act.toggle_rollup { f.rolled_up = !f.rolled_up; self.dirty = true; }
         if let Some(t) = act.set_tab { f.active_tab = t; self.dirty = true; }
+        if let Some(ti) = act.detach_tab {
+            if f.tabs.len() > 1 && ti < f.tabs.len() {
+                let tab = f.tabs.remove(ti);
+                f.active_tab = 0;
+                let mut nf = Fence::group(&tab.title, f.x + 40.0, f.y + 40.0, f.w, f.h);
+                nf.tabs = vec![tab];
+                nf.page = f.page;
+                // push after borrow ends via pending list
+                self.pending_fences.push(nf);
+                self.dirty = true;
+            }
+        }
         if act.add_tab {
             let n = f.tabs.len() + 1;
             f.tabs.push(Tab { title: format!("Tab {n}"),
@@ -405,6 +891,7 @@ impl App {
             f.x += act.move_by.x;
             f.y += act.move_by.y;
             // Snap to screen origin and other fence edges (10 px).
+            if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
             for cand in [0.0] {
                 if (f.x - cand).abs() < 10.0 { f.x = cand; }
                 if (f.y - cand).abs() < 10.0 { f.y = cand; }
@@ -417,24 +904,453 @@ impl App {
                     if (f.y - cand).abs() < 10.0 { f.y = cand; }
                 }
             }
+            }
             self.dirty = true;
         }
-        if act.resize_by != egui::Vec2::ZERO {
-            f.w = (f.w + act.resize_by.x).max(220.0);
-            f.h = (f.h + act.resize_by.y).max(160.0);
+        if let Some((dx, dy, d)) = act.resize_edge {
+            if dx < 0 {
+                let nw = (f.w - d.x).max(220.0);
+                f.x += f.w - nw;
+                f.w = nw;
+            } else if dx > 0 {
+                f.w = (f.w + d.x).max(220.0);
+            }
+            if dy < 0 {
+                let nh = (f.h - d.y).max(120.0);
+                f.y += f.h - nh;
+                f.h = nh;
+            } else if dy > 0 {
+                f.h = (f.h + d.y).max(120.0);
+            }
+            self.dirty = true;
+        }
+        if !act.dropped.is_empty() {
+            let ti = f.active_tab.min(f.tabs.len() - 1);
+            let tab = &mut f.tabs[ti];
+            match &mut tab.kind {
+                FenceKind::Group { items } => {
+                    for p in act.dropped {
+                        f.excluded.retain(|e| e != &p);
+                        if !items.contains(&p) { items.push(p); }
+                    }
+                }
+                FenceKind::Portal { path: folder } => {
+                    for p in act.dropped {
+                        if let Some(name) = p.file_name() {
+                            let dest = folder.join(name);
+                            if dest != p && !dest.exists() {
+                                let _ = std::fs::rename(&p, &dest);
+                            }
+                        }
+                    }
+                }
+            }
+            if self.cfg.snap_enabled && self.cfg.snap_even_multiples
+                && !win::key_down(win::VK_SHIFT) {
+                let cell = self.cfg.icon_size + 48.0;
+                f.w = ((f.w / cell).round() * cell).max(220.0);
+            }
+            self.dirty = true;
+        }
+        if let Some(name) = act.rename_to {
+            if !name.is_empty() {
+                f.title = name;
+                self.dirty = true;
+            }
+        }
+        if let Some(mode) = act.sort {
+            f.sort = mode;
+            self.dirty = true;
+        }
+        if let Some(size) = act.icon_size {
+            f.icon_size = Some(size);
+            self.dirty = true;
+        }
+        if let Some(op) = act.opacity {
+            if op < 0.0 { f.opacity = None; f.tint = None; }
+            else { f.opacity = Some(op); }
+            self.dirty = true;
+        }
+        if let Some(lv) = act.list_view {
+            f.list_view = lv;
+            self.dirty = true;
+        }
+        if let Some(t) = act.tint {
+            f.tint = Some(t);
             self.dirty = true;
         }
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().set_visuals(if self.cfg.light_theme {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+        // Fences-style settings: left sidebar tabs.
+        const TABS: [&str; 11] = ["Welcome", "Personalization", "Folder Portals",
+            "Peek", "Hide", "Rollup", "Tabs", "Pages", "Rules", "Layout", "About"];
+        egui::Panel::left("settings-nav").exact_size(170.0)
+            .show_inside(ui, |ui| {
+                ui.add_space(8.0);
+                for tab in TABS {
+                    let selected = self.settings_tab == tab;
+                    if ui.selectable_label(selected, tab).clicked() {
+                        self.settings_tab = tab;
+                    }
+                }
+            });
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(self.settings_tab);
+                ui.add_space(4.0);
+                match self.settings_tab {
+                    "Welcome" => self.tab_welcome(ui),
+                    "Personalization" => self.tab_personalization(ui),
+                    "Folder Portals" => self.tab_portals(ui),
+                    "Peek" => self.tab_peek(ui),
+                    "Hide" => self.tab_hide(ui),
+                    "Rollup" => self.tab_rollup(ui),
+                    "Tabs" => self.tab_tabs(ui),
+                    "Pages" => self.tab_pages(ui),
+                    "Rules" => self.tab_rules(ui),
+                    "Layout" => self.tab_layout(ui),
+                    _ => self.tab_about(ui),
+                }
+                if !self.status.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(&self.status);
+                }
+            });
+        });
+    }
+
+    fn check(ui: &mut egui::Ui, flag: &mut bool, dirty: &mut bool, label: &str) {
+        if ui.checkbox(flag, label).changed() { *dirty = true; }
+    }
+
+    fn tab_welcome(&mut self, ui: &mut egui::Ui) {
+        ui.label("Group icons on your desktop, access folders from your \
+                  desktop, and scroll them smoothly.");
+        ui.add_space(8.0);
+        ui.strong("Getting started");
+        ui.label("• Draw a rectangle on your desktop holding left + right \
+                  mouse to create a fence.");
+        ui.label("• Mouse over a fence title and click to rename it.");
+        ui.label("• Drag a fence by its titlebar; drag any edge or corner \
+                  to resize.");
+        ui.label("• Right-click a fence title for Rename, View, Sort by, \
+                  and Configure.");
+        ui.label("• Drag icons between fences, or out to the desktop.");
+        ui.add_space(8.0);
+        ui.strong("Basic options");
+        let mut enabled = !self.cfg.hidden;
+        if ui.checkbox(&mut enabled, "Enable Picket").changed() {
+            self.cfg.hidden = !enabled;
+            self.dirty = true;
+        }
+        Self::check(ui, &mut self.cfg.create_gesture, &mut self.dirty,
+            "Create fences by drawing with left + right mouse");
+        let mut hide_icons = self.cfg.hide_desktop_icons;
+        if ui.checkbox(&mut hide_icons,
+            "Hide desktop icons (icons live in fences)").changed() {
+            self.cfg.hide_desktop_icons = hide_icons;
+            self.dirty = true;
+        }
+        Self::check(ui, &mut self.cfg.win_d_hide, &mut self.dirty,
+            "Win+D hides/shows fences instantly");
+        if self.first_launch {
+            ui.add_space(8.0);
+            ui.strong("First launch");
+            ui.label("Auto-group your desktop icons into Programs,                       Files & Documents, and Folders?");
+            if ui.button("Auto-group my desktop icons").clicked() {
+                self.first_launch = false;
+                self.status = "Desktop icons grouped by the default rules.".into();
+            }
+            if ui.button("No thanks").clicked() {
+                self.first_launch = false;
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Hide / show fences").clicked() {
+                self.cfg.hidden = !self.cfg.hidden;
+                self.dirty = true;
+            }
+            if ui.button("Peek").clicked() {
+                self.peek_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            if ui.button("Screenshot").clicked() {
+                ui.ctx().request_screenshot(|image| save_screenshot(&image));
+                self.status = "Screenshot saved to Downloads.".into();
+            }
+        });
+    }
+
+    fn tab_personalization(&mut self, ui: &mut egui::Ui) {
+        ui.label("Customize your fence groups' background color & style.");
+        ui.add_space(8.0);
+        ui.strong("Background color");
+        let mut tint = egui::Color32::from_rgb(
+            self.cfg.tint[0], self.cfg.tint[1], self.cfg.tint[2]);
+        if ui.color_edit_button_srgba(&mut tint).changed() {
+            self.cfg.tint = [tint.r(), tint.g(), tint.b()];
+            self.dirty = true;
+        }
+        if ui.add(egui::Slider::new(&mut self.cfg.opacity, 0.2..=1.0)
+            .text("Transparency")).changed() {
+            self.dirty = true;
+        }
+        ui.add_space(8.0);
+        ui.strong("Icons");
+        if ui.add(egui::Slider::new(&mut self.cfg.icon_size, 24.0..=64.0)
+            .text("Icon size")).changed() {
+            self.dirty = true;
+        }
+        ui.add_space(8.0);
+        ui.strong("Titlebars");
+        Self::check(ui, &mut self.cfg.show_titles, &mut self.dirty, "Always visible");
+        ui.add_space(8.0);
+        ui.strong("Additional tweaks");
+        Self::check(ui, &mut self.cfg.hide_scrollbars, &mut self.dirty,
+            "Hide scrollbars until mouseover");
+        Self::check(ui, &mut self.cfg.fade_until_mouseover, &mut self.dirty,
+            "Fade fences until mouseover");
+        Self::check(ui, &mut self.cfg.blur_background, &mut self.dirty,
+            "Blur / frosted background");
+        Self::check(ui, &mut self.cfg.light_theme, &mut self.dirty,
+            "Light theme");
+        if ui.add(egui::Slider::new(&mut self.cfg.corner_radius, 0.0..=24.0)
+            .text("Corner radius")).changed() {
+            self.dirty = true;
+        }
+        let mut arrows = self.cfg.hide_shortcut_arrows;
+        if ui.checkbox(&mut arrows,
+            "Hide shortcut arrows (needs Explorer restart)").changed() {
+            self.cfg.hide_shortcut_arrows = arrows;
+            win::set_shortcut_arrows_hidden(arrows);
+            self.dirty = true;
+        }
+    }
+
+    fn tab_portals(&mut self, ui: &mut egui::Ui) {
+        ui.label("Access the contents of any folder directly from the \
+                  desktop in a live view.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label("Folder:");
+            ui.text_edit_singleline(&mut self.new_portal_path);
+            if ui.button("Add folder portal").clicked()
+                && !self.new_portal_path.is_empty() {
+                let p = PathBuf::from(std::mem::take(&mut self.new_portal_path));
+                let title = p.file_name().map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Portal".into());
+                let mut f = Fence::portal(&title, p, 160.0, 160.0, 640.0, 440.0);
+                f.page = self.cfg.page;
+                self.cfg.fences.push(f);
+                self.dirty = true;
+            }
+        });
+        ui.add_space(8.0);
+        ui.strong("Settings");
+        Self::check(ui, &mut self.cfg.inherit_portal_view, &mut self.dirty,
+            "Inherit view mode from parent");
+        ui.add_space(8.0);
+        ui.strong("Fences");
+        for f in self.cfg.fences.clone() {
+            ui.label(format!("{} — {}x{} at {},{}",
+                f.title, f.w as i32, f.h as i32, f.x as i32, f.y as i32));
+        }
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.new_fence_title);
+            if ui.button("Add group fence").clicked()
+                && !self.new_fence_title.is_empty() {
+                let t = std::mem::take(&mut self.new_fence_title);
+                let mut f = Fence::group(&t, 120.0, 120.0, 520.0, 380.0);
+                f.page = self.cfg.page;
+                self.cfg.fences.push(f);
+                self.dirty = true;
+            }
+        });
+    }
+
+    fn tab_peek(&mut self, ui: &mut egui::Ui) {
+        ui.label("Peek brings your fence groups to the top instantly, \
+                  using hotkeys.");
+        ui.add_space(8.0);
+        ui.strong("Taskbar icon");
+        Self::check(ui, &mut self.cfg.peek_taskbar_icon, &mut self.dirty,
+            "Add \"Show fences\" icon to my taskbar");
+        ui.add_space(8.0);
+        ui.strong("Hot corner");
+        Self::check(ui, &mut self.cfg.peek_hot_corner, &mut self.dirty,
+            "Show fences by clicking the lower right corner of your screen");
+        ui.add_space(8.0);
+        ui.strong("Hot keys");
+        Self::check(ui, &mut self.cfg.peek_hotkeys, &mut self.dirty, "Show fences with hotkeys");
+        ui.label("Show fences (toggle):        Win + Space");
+        ui.label("Show fences (press & hold):  Win + Control + Space");
+    }
+
+    fn tab_hide(&mut self, ui: &mut egui::Ui) {
+        ui.label("Quickly hide & show your desktop icons by \
+                  double-clicking blank space on your desktop.");
+        ui.add_space(8.0);
+        ui.strong("Settings");
+        Self::check(ui, &mut self.cfg.quick_hide_enabled, &mut self.dirty, "Enabled");
+        ui.label("Hide all desktop icons and fence groups");
+    }
+
+    fn tab_rollup(&mut self, ui: &mut egui::Ui) {
+        ui.label("Collapse a fence into its titlebar to keep your icons \
+                  tucked away. Rolled-up fences expand on mouseover.");
+        ui.add_space(8.0);
+        ui.label("• Double-click a fence titlebar to roll it up");
+        ui.label("• Fences at the top edge of the screen start rolled up");
+        ui.label("• Move mouse over the titlebar to reveal");
+        ui.add_space(8.0);
+        ui.strong("Settings");
+        Self::check(ui, &mut self.cfg.rollup_enabled, &mut self.dirty, "Enabled");
+        Self::check(ui, &mut self.cfg.rollup_double_click, &mut self.dirty,
+            "Double-click fence titlebar to enable/disable roll-up");
+        Self::check(ui, &mut self.cfg.rollup_edge_dock, &mut self.dirty,
+            "Roll up fence groups placed on edge of screen");
+    }
+
+    fn tab_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.label("Tabs help keep your desktop tidy, organized and \
+                  quickly accessible.");
+        ui.add_space(8.0);
+        ui.label("• Right-click a fence title and choose Add tab");
+        ui.add_space(8.0);
+        ui.strong("Settings");
+        Self::check(ui, &mut self.cfg.tabs_enabled, &mut self.dirty, "Enable creating new tabs");
+        Self::check(ui, &mut self.cfg.tabs_confirm, &mut self.dirty,
+            "Require confirmation before creating new tabs");
+        Self::check(ui, &mut self.cfg.tabs_mouseover, &mut self.dirty, "Switch tabs on mouseover");
+    }
+
+    fn tab_pages(&mut self, ui: &mut egui::Ui) {
+        ui.label("Access multiple screens of icons, like on your mobile \
+                  phone. Keep different parts of your computing life separate.");
+        ui.add_space(8.0);
+        ui.strong("Settings");
+        Self::check(ui, &mut self.cfg.pages_enabled, &mut self.dirty, "Enable pages");
+        if self.cfg.pages_enabled {
+            ui.horizontal(|ui| {
+                ui.label("Page:");
+                for p in 0..2 {
+                    if ui.selectable_label(self.cfg.page == p,
+                        format!("{}", p + 1)).clicked() {
+                        self.cfg.page = p;
+                        self.dirty = true;
+                    }
+                }
+            });
+        }
+    }
+
+    fn tab_rules(&mut self, ui: &mut egui::Ui) {
+        ui.label("Automatically sort icons into groups based on their \
+                  name, file type, or other criteria.");
+        ui.add_space(8.0);
+        ui.strong("Type-based rules");
+        for rule in &mut self.cfg.rules {
+            let label = format!("{} go to {}", rule_label(&rule.kind),
+                rule.fence_title);
+            if ui.checkbox(&mut rule.enabled, label).changed() {
+                self.dirty = true;
+            }
+        }
+        ui.label("Rules are evaluated in order; new desktop icons are                   sorted immediately.");
+        if ui.button("Apply rules now").clicked() {
+            for f in &mut self.cfg.fences {
+                f.excluded.clear();
+            }
+            self.desktop_items = model::desktop_items();
+            self.dirty = true;
+            self.status = "Rules applied.".into();
+        }
+        ui.add_space(8.0);
+        ui.strong("Name-based rules");
+        ui.horizontal(|ui| {
+            ui.label("Icons whose name contains:");
+            ui.text_edit_singleline(&mut self.rule_name);
+            ui.label("go to fence:");
+            ui.text_edit_singleline(&mut self.rule_fence);
+            if ui.button("Add rule").clicked()
+                && !self.rule_name.is_empty() && !self.rule_fence.is_empty() {
+                self.cfg.rules.insert(0, Rule {
+                    kind: RuleKind::NameContains(std::mem::take(&mut self.rule_name)),
+                    fence_title: std::mem::take(&mut self.rule_fence),
+                    enabled: true,
+                });
+                self.dirty = true;
+            }
+        });
+    }
+
+    fn tab_layout(&mut self, ui: &mut egui::Ui) {
+        ui.label("Maintain backups, adjust layout snapping, and other \
+                  layout settings.");
+        ui.add_space(8.0);
+        ui.strong("Layout backups");
+        Self::check(ui, &mut self.cfg.daily_backups, &mut self.dirty,
+            "Maintain daily backups (most recent 7 days will be kept)");
+        if ui.button("Import from Stardock Fences backup").clicked() {
+            let notes = import::apply_import(&mut self.cfg,
+                import::import_latest_backup());
+            self.status = notes.join(" ");
+            self.dirty = true;
+        }
+        ui.label(format!("Backups: {}",
+            model::config_dir().join("Backups").display()));
+        for b in list_backups() {
+            let name = b.file_name().unwrap_or_default()
+                .to_string_lossy().to_string();
+            if ui.button(format!("Restore {name}")).clicked() {
+                if let Ok(s) = std::fs::read_to_string(&b) {
+                    if let Ok(cfg) = serde_json::from_str::<Config>(&s) {
+                        self.cfg = cfg;
+                        self.dirty = true;
+                        self.status = "Layout restored.".into();
+                    }
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.strong("Group spacing & layout snapping");
+        Self::check(ui, &mut self.cfg.snap_enabled, &mut self.dirty, "Enable snapping");
+        ui.horizontal(|ui| {
+            Self::check(ui, &mut self.cfg.snap_spacing, &mut self.dirty, "Keep groups spaced");
+            if ui.add(egui::DragValue::new(&mut self.cfg.snap_spacing_px)
+                .range(0.0..=40.0)).changed() {
+                self.dirty = true;
+            }
+            ui.label("pixels apart when moving");
+        });
+        Self::check(ui, &mut self.cfg.snap_even_multiples, &mut self.dirty,
+            "Keep groups sized to even multiples (1x1, 2x2, 3x2, etc) when resizing");
+        Self::check(ui, &mut self.cfg.snap_align_edges, &mut self.dirty,
+            "Keep group edges lined up when moving");
+        ui.label("Disable snapping at any time by holding shift");
+        ui.add_space(8.0);
+        ui.strong("Icon spacing");
+        Self::check(ui, &mut self.cfg.icon_spacing_same, &mut self.dirty,
+            "Use same spacing inside and outside of fence groups");
+    }
+
+    fn tab_about(&mut self, ui: &mut egui::Ui) {
         ui.heading("Picket");
-        ui.label(format!("v{}", updater::VERSION));
-        if let Some(u) = self.update.clone() {
+        ui.label(format!("Version {}", updater::VERSION));
+        ui.add_space(8.0);
+        if let Some(u) = self.update.clone().filter(|u| u.is_newer) {
             ui.horizontal(|ui| {
                 ui.label(format!("Update available: {}", u.tag));
                 if ui.button("Update now").clicked() {
                     match updater::download_and_install(&u) {
-                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(()) => ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Close),
                         Err(e) => self.status = e,
                     }
                 }
@@ -450,7 +1366,8 @@ impl App {
                     Some(u) => {
                         let u = u.clone();
                         match updater::download_and_install(&u) {
-                            Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                            Ok(()) => ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(e) => self.status = e,
                         }
                     }
@@ -460,150 +1377,33 @@ impl App {
                     }
                 }
             }
-            if ui.button("Screenshot").clicked() {
-                ui.ctx().request_screenshot(|image| save_screenshot(&image));
-                self.status = "Screenshot saved to Downloads.".into();
-            }
         });
-        if !self.status.is_empty() { ui.label(&self.status); }
-        ui.separator();
-
-        ui.horizontal(|ui| {
-            if ui.button(if self.cfg.hidden { "Show fences" } else { "Hide fences" }).clicked() {
-                self.cfg.hidden = !self.cfg.hidden;
-                self.dirty = true;
-            }
-            if ui.button("Peek").clicked() {
-                self.peek_until = Some(Instant::now() + Duration::from_secs(3));
-            }
-            if self.cfg.pages_enabled { ui.label("Page:"); }
-            for p in 0..if self.cfg.pages_enabled { 2 } else { 0 } {
-                if ui.selectable_label(self.cfg.page == p, format!("{}", p + 1)).clicked() {
-                    self.cfg.page = p;
-                    self.dirty = true;
-                }
-            }
-        });
-        ui.label("Double-click the desktop to hide/show. Drag a title to move, \
-                  double-click it to roll up, drag the corner to resize.");
-
-        ui.separator();
-        ui.heading("Look");
-        if ui.add(egui::Slider::new(&mut self.cfg.opacity, 0.2..=1.0).text("Opacity")).changed() {
-            self.dirty = true;
-        }
-        if ui.add(egui::Slider::new(&mut self.cfg.icon_size, 24.0..=64.0).text("Icon size")).changed() {
-            self.dirty = true;
-        }
-        let mut tint = egui::Color32::from_rgb(self.cfg.tint[0], self.cfg.tint[1], self.cfg.tint[2]);
-        if ui.color_edit_button_srgba(&mut tint).changed() {
-            self.cfg.tint = [tint.r(), tint.g(), tint.b()];
-            self.dirty = true;
-        }
-        if ui.checkbox(&mut self.cfg.show_titles, "Show titles").changed() {
-            self.dirty = true;
-        }
-        for (flag, label) in [
-            (&mut self.cfg.quick_hide_enabled, "Quick-hide (double-click desktop)"),
-            (&mut self.cfg.peek_hotkeys, "Peek hotkeys (Win+Space / Win+Ctrl+Space)"),
-            (&mut self.cfg.hide_scrollbars, "Hide scrollbars until mouseover"),
-            (&mut self.cfg.pages_enabled, "Pages"),
-        ] {
-            if ui.checkbox(flag, label).changed() { self.dirty = true; }
-        }
-
-        ui.separator();
-        ui.heading("Fences");
-        for f in self.cfg.fences.clone() {
-            ui.label(format!("{} — {}x{} at {},{} (page {})",
-                f.title, f.w as i32, f.h as i32, f.x as i32, f.y as i32, f.page + 1));
-        }
-        ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut self.new_fence_title);
-            if ui.button("Add group fence").clicked() && !self.new_fence_title.is_empty() {
-                let t = std::mem::take(&mut self.new_fence_title);
-                let mut f = Fence::group(&t, 120.0, 120.0, 520.0, 380.0);
-                f.page = self.cfg.page;
-                self.cfg.fences.push(f);
-                self.dirty = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Folder:");
-            ui.text_edit_singleline(&mut self.new_portal_path);
-            if ui.button("Add folder portal").clicked() && !self.new_portal_path.is_empty() {
-                let p = PathBuf::from(std::mem::take(&mut self.new_portal_path));
-                let title = p.file_name().map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Portal".into());
-                let mut f = Fence::portal(&title, p, 160.0, 160.0, 640.0, 440.0);
-                f.page = self.cfg.page;
-                self.cfg.fences.push(f);
-                self.dirty = true;
-            }
-        });
-
-        ui.separator();
-        ui.heading("Rules");
-        ui.label("New desktop icons are routed by the first matching rule.");
-        for rule in &mut self.cfg.rules {
-            let label = format!("{} → {}", rule_label(&rule.kind), rule.fence_title);
-            if ui.checkbox(&mut rule.enabled, label).changed() {
-                self.dirty = true;
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label("Name contains:");
-            ui.text_edit_singleline(&mut self.rule_name);
-            ui.label("→ fence:");
-            ui.text_edit_singleline(&mut self.rule_fence);
-            if ui.button("Add rule").clicked()
-                && !self.rule_name.is_empty() && !self.rule_fence.is_empty() {
-                self.cfg.rules.insert(0, Rule {
-                    kind: RuleKind::NameContains(std::mem::take(&mut self.rule_name)),
-                    fence_title: std::mem::take(&mut self.rule_fence),
-                    enabled: true,
-                });
-                self.dirty = true;
-            }
-        });
-
-        ui.separator();
-        ui.heading("Layout");
-        if ui.button("Import from Stardock Fences backup").clicked() {
-            let notes = import::apply_import(&mut self.cfg, import::import_latest_backup());
-            self.status = notes.join(" ");
-            self.dirty = true;
-        }
-        ui.label(format!("Backups: {} (daily, last 7 kept)",
-            model::config_dir().join("Backups").display()));
-        let backups = list_backups();
-        for b in backups {
-            if ui.button(format!("Restore {}", b.file_name().unwrap_or_default().to_string_lossy())).clicked() {
-                if let Ok(s) = std::fs::read_to_string(&b) {
-                    if let Ok(cfg) = serde_json::from_str::<Config>(&s) {
-                        self.cfg = cfg;
-                        self.dirty = true;
-                        self.status = "Layout restored.".into();
-                    }
-                }
-            }
-        }
-
-        ui.separator();
-        ui.label("Free and open source, and staying that way. Donations are \
-                  optional, any amount, none expected.");
+        ui.add_space(8.0);
+        ui.label("Free and open source, and staying that way. Donations \
+                  are optional, any amount, none expected.");
         ui.label("Venmo @Shawn-Rodis · Cash App $ShawnRodis");
     }
+
 }
 
 #[derive(Default)]
 struct FenceAction {
     move_by: egui::Vec2,
-    resize_by: egui::Vec2,
+    resize_edge: Option<(i8, i8, egui::Vec2)>,
     toggle_rollup: bool,
     delete: bool,
     add_tab: bool,
     set_tab: Option<usize>,
+    rename_to: Option<String>,
+    sort: Option<SortMode>,
+    icon_size: Option<f32>,
+    toggle_titles: bool,
+    configure: bool,
+    opacity: Option<f32>,
+    tint: Option<[u8; 3]>,
+    detach_tab: Option<usize>,
+    dropped: Vec<PathBuf>,
+    list_view: Option<bool>,
 }
 
 fn display_name(p: &std::path::Path) -> String {
@@ -614,10 +1414,6 @@ fn display_name(p: &std::path::Path) -> String {
         }
     }
     name
-}
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { s.to_string() }
-    else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
 }
 fn rule_label(k: &RuleKind) -> String {
     match k {
@@ -655,6 +1451,37 @@ fn save_screenshot(image: &egui::ColorImage) {
             let bytes: Vec<u8> = image.pixels.iter()
                 .flat_map(|p| p.to_array()).collect();
             let _ = writer.write_image_data(&bytes);
+        }
+    }
+}
+
+/// One-time fixes for configs saved by the first build: Programs was
+/// a portal over the whole desktop (showing everything), and the
+/// Files/Folders fences sat expanded mid-screen instead of rolled
+/// up at the top edge. Edge-docked fences start rolled up.
+fn migrate(cfg: &mut Config) {
+    for f in &mut cfg.fences {
+        let is_desktop_portal = matches!(f.kind(),
+            FenceKind::Portal { path } if *path == model::desktop_dir());
+        if is_desktop_portal && f.title == "Programs" {
+            f.tabs = vec![Tab { title: f.title.clone(),
+                kind: FenceKind::Group { items: vec![] } }];
+            f.active_tab = 0;
+        }
+        let empty_group = matches!(f.kind(),
+            FenceKind::Group { items } if items.is_empty());
+        if empty_group && f.title == "Files & Documents"
+            && (f.x, f.y) == (840.0, 40.0) {
+            f.y = 0.0;
+            f.rolled_up = true;
+        }
+        if empty_group && f.title == "Folders" && (f.x, f.y) == (840.0, 500.0) {
+            f.x = 1380.0;
+            f.y = 0.0;
+            f.rolled_up = true;
+        }
+        if f.y <= 8.0 {
+            f.rolled_up = true;
         }
     }
 }

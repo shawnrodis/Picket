@@ -17,14 +17,39 @@ pub struct Config {
     pub peek_hotkeys: bool,
     pub hide_scrollbars: bool,
     pub pages_enabled: bool,
+    pub hide_desktop_icons: bool,
+    pub create_gesture: bool,
+    pub inherit_portal_view: bool,
+    pub peek_taskbar_icon: bool,
+    pub peek_hot_corner: bool,
+    pub rollup_enabled: bool,
+    pub rollup_double_click: bool,
+    pub rollup_edge_dock: bool,
+    pub tabs_enabled: bool,
+    pub tabs_confirm: bool,
+    pub tabs_mouseover: bool,
+    pub daily_backups: bool,
+    pub snap_enabled: bool,
+    pub snap_spacing: bool,
+    pub snap_spacing_px: f32,
+    pub snap_even_multiples: bool,
+    pub snap_align_edges: bool,
+    pub icon_spacing_same: bool,
+    pub fade_until_mouseover: bool,
+    pub hide_shortcut_arrows: bool,
+    pub blur_background: bool,
+    pub corner_radius: f32,
+    pub light_theme: bool,
+    pub win_d_hide: bool,
+    pub layouts: std::collections::HashMap<String, Vec<Fence>>,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             fences: vec![
-                Fence::portal("Programs", desktop_dir(), 40.0, 40.0, 760.0, 520.0),
-                Fence::group("Files & Documents", 840.0, 40.0, 520.0, 420.0),
-                Fence::group("Folders", 840.0, 500.0, 520.0, 300.0),
+                Fence::group("Programs", 40.0, 40.0, 760.0, 520.0),
+                rolled(Fence::group("Files & Documents", 840.0, 0.0, 520.0, 420.0)),
+                rolled(Fence::group("Folders", 1380.0, 0.0, 520.0, 300.0)),
             ],
             rules: default_rules(),
             opacity: 0.55,
@@ -38,12 +63,50 @@ impl Default for Config {
             peek_hotkeys: true,
             hide_scrollbars: true,
             pages_enabled: false,
+            hide_desktop_icons: true,
+            create_gesture: true,
+            inherit_portal_view: true,
+            peek_taskbar_icon: false,
+            peek_hot_corner: false,
+            rollup_enabled: true,
+            rollup_double_click: true,
+            rollup_edge_dock: true,
+            tabs_enabled: true,
+            tabs_confirm: true,
+            tabs_mouseover: false,
+            daily_backups: true,
+            snap_enabled: true,
+            snap_spacing: false,
+            snap_spacing_px: 6.0,
+            snap_even_multiples: true,
+            snap_align_edges: true,
+            icon_spacing_same: false,
+            fade_until_mouseover: false,
+            hide_shortcut_arrows: false,
+            blur_background: false,
+            corner_radius: 8.0,
+            light_theme: false,
+            win_d_hide: false,
+            layouts: std::collections::HashMap::new(),
         }
     }
 }
 
+fn rolled(mut f: Fence) -> Fence { f.rolled_up = true; f }
+
 pub fn desktop_dir() -> PathBuf {
     dirs::desktop_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+/// Desktop items from the user Desktop plus the Public Desktop,
+/// where most installed program shortcuts actually live.
+pub fn desktop_items() -> Vec<PathBuf> {
+    let mut out = list_dir(&desktop_dir());
+    if let Ok(public) = std::env::var("PUBLIC") {
+        for p in list_dir(&PathBuf::from(public).join("Desktop")) {
+            if !out.contains(&p) { out.push(p); }
+        }
+    }
+    out
 }
 pub fn config_dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Picket")
@@ -98,7 +161,11 @@ pub struct Tab {
     pub kind: FenceKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub enum SortMode { #[default] Name, Type, Date }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Fence {
     pub id: u64,
     pub title: String,
@@ -110,6 +177,20 @@ pub struct Fence {
     pub rolled_up: bool,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    pub sort: SortMode,
+    /// Desktop items dragged out of this fence; rules skip these.
+    pub excluded: Vec<PathBuf>,
+    pub icon_size: Option<f32>,
+    pub list_view: bool,
+    pub opacity: Option<f32>,
+    pub tint: Option<[u8; 3]>,
+}
+impl Default for Fence {
+    fn default() -> Self {
+        Self { id: 0, title: String::new(), x: 0.0, y: 0.0, w: 400.0, h: 300.0,
+               page: 0, rolled_up: false, tabs: vec![], active_tab: 0,
+               sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None }
+    }
 }
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
 pub fn next_id() -> u64 { NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
@@ -117,38 +198,65 @@ pub fn next_id() -> u64 { NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Rela
 impl Fence {
     pub fn portal(title: &str, path: PathBuf, x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: false,
-               tabs: vec![Tab { title: title.into(), kind: FenceKind::Portal { path } }], active_tab: 0 }
+               tabs: vec![Tab { title: title.into(), kind: FenceKind::Portal { path } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None }
     }
     pub fn group(title: &str, x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: false,
-               tabs: vec![Tab { title: title.into(), kind: FenceKind::Group { items: vec![] } }], active_tab: 0 }
+               tabs: vec![Tab { title: title.into(), kind: FenceKind::Group { items: vec![] } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None }
     }
     pub fn kind(&self) -> &FenceKind {
         &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))].kind
     }
     pub fn items(&self, desktop: &[PathBuf], rules: &[Rule]) -> Vec<PathBuf> {
-        match self.kind() {
+        let mut out = match self.kind() {
             FenceKind::Portal { path } => list_dir(path),
             FenceKind::Group { items } => {
-                let mut out: Vec<PathBuf> = items.iter().filter(|p| p.exists()).cloned().collect();
+                let mut out: Vec<PathBuf> = items.iter()
+                    .filter_map(|p| resolve_desktop(p)).collect();
                 // Rule-routed desktop items for this fence title.
                 for p in desktop {
                     if route(p, rules).as_deref() == Some(self.title.as_str())
-                        && !out.contains(p) {
+                        && !out.contains(p) && !self.excluded.contains(p) {
                         out.push(p.clone());
                     }
                 }
-                out.sort();
                 out
             }
+        };
+        out.retain(|p| !self.excluded.contains(p));
+        match self.sort {
+            SortMode::Name => out.sort_by_key(|p|
+                p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()),
+            SortMode::Type => out.sort_by_key(|p| (ext(p),
+                p.file_name().unwrap_or_default().to_string_lossy().to_lowercase())),
+            SortMode::Date => out.sort_by_key(|p|
+                std::fs::metadata(p).and_then(|m| m.modified()).ok()),
         }
+        out
     }
+}
+
+fn resolve_desktop(p: &Path) -> Option<PathBuf> {
+    if p.exists() { return Some(p.to_path_buf()); }
+    // Imported membership can point at a stale profile path; fall
+    // back to the same filename on either desktop.
+    let name = p.file_name()?;
+    let user = desktop_dir().join(name);
+    if user.exists() { return Some(user); }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        let cand = PathBuf::from(public).join("Desktop").join(name);
+        if cand.exists() { return Some(cand); }
+    }
+    None
 }
 
 pub fn list_dir(path: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(path)
         .map(|rd| rd.flatten().map(|e| e.path())
-            .filter(|p| !p.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(false))
+            .filter(|p| !p.file_name().map(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with('.') || n.eq_ignore_ascii_case("desktop.ini")
+            }).unwrap_or(false))
             .collect())
         .unwrap_or_default();
     v.sort_by_key(|p| (!p.is_dir(), p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()));

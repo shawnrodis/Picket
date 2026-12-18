@@ -9,6 +9,7 @@ const LATEST: &str = "https://api.github.com/repos/shawnrodis/Picket/releases/la
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub tag: String,
+    pub is_newer: bool,
     pub installer_url: String,
     pub size: u64,
 }
@@ -27,6 +28,7 @@ fn check() -> Option<UpdateInfo> {
     let asset = v["assets"].as_array()?.iter()
         .find(|a| a["name"].as_str().map(|n| n.ends_with(".exe")).unwrap_or(false))?;
     Some(UpdateInfo {
+        is_newer: is_newer(&tag, VERSION),
         tag,
         installer_url: asset["browser_download_url"].as_str()?.to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
@@ -60,4 +62,27 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<(), String> {
             .spawn();
     }
     Ok(())
+}
+
+/// True only when `tag` is a strictly newer version than `current`.
+/// Same version = patched build, offered via Reinstall / patch only.
+pub fn is_newer(tag: &str, current: &str) -> bool {
+    fn parse(v: &str) -> Vec<u64> {
+        v.trim_start_matches('v').split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().unwrap_or(0)).collect()
+    }
+    parse(tag) > parse(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer;
+    #[test]
+    fn version_compare() {
+        assert!(!is_newer("v0.1.0", "0.1.0"));
+        assert!(is_newer("v0.1.1", "0.1.0"));
+        assert!(is_newer("v0.2.0", "0.1.9"));
+        assert!(!is_newer("v0.1.0", "0.2.0"));
+    }
 }
