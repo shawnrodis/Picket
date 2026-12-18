@@ -182,6 +182,7 @@ impl App {
                 placed.push((f.x, f.y, f.w, vh));
             }
         }
+        win::set_start_with_windows(cfg.start_with_windows);
         cfg.daily_backup();
         if cfg.hide_desktop_icons {
             win::set_desktop_icons_visible(false);
@@ -1493,7 +1494,7 @@ impl App {
         ui.strong("Getting started");
         ui.label("• Draw a rectangle on your desktop holding left + right \
                   mouse to create a picket.");
-        ui.label("• Mouse over a picket title and click to rename it.");
+        ui.label("• Mouse over a picket title to expand it.");
         ui.label("• Drag a picket by its titlebar; drag any edge or corner \
                   to resize.");
         ui.label("• Right-click a picket title for Rename, View, Sort by, \
@@ -1516,6 +1517,12 @@ impl App {
         }
         Self::check(ui, &mut self.cfg.win_d_hide, &mut self.dirty,
             "Win+D hides/shows pickets instantly");
+        let mut start_win = self.cfg.start_with_windows;
+        if ui.checkbox(&mut start_win, "Start with Windows").changed() {
+            self.cfg.start_with_windows = start_win;
+            win::set_start_with_windows(start_win);
+            self.dirty = true;
+        }
         // Obvious import path: if a Fences backup exists, offer it
         // right here (first launch or leftover starter layout).
         if import::has_backup() {

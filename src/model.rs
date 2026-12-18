@@ -45,9 +45,12 @@ pub struct Config {
     pub corner_radius: f32,
     pub light_theme: bool,
     pub win_d_hide: bool,
+    #[serde(default = "default_true")]
+    pub start_with_windows: bool,
     pub layouts: std::collections::HashMap<String, Vec<Fence>>,
     pub migrated: bool,
 }
+fn default_true() -> bool { true }
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -92,6 +95,7 @@ impl Default for Config {
             corner_radius: 8.0,
             light_theme: false,
             win_d_hide: false,
+            start_with_windows: true,
             layouts: std::collections::HashMap::new(),
             migrated: false,
         }

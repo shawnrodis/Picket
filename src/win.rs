@@ -355,6 +355,38 @@ pub fn set_shortcut_arrows_hidden(hidden: bool) {
     let _ = hidden;
 }
 
+/// Start with Windows: HKCU Run key pointing at this exe.
+pub fn set_start_with_windows(enabled: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::*;
+        let sub: Vec<u16> =
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+            .encode_utf16().chain([0]).collect();
+        let mut key = HKEY::default();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), None, None,
+            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).is_ok() {
+            let name: Vec<u16> = "Picket".encode_utf16().chain([0]).collect();
+            if enabled {
+                if let Ok(exe) = std::env::current_exe() {
+                    let val: Vec<u16> = format!("\"{}\"", exe.display())
+                        .encode_utf16().chain([0]).collect();
+                    let bytes = std::slice::from_raw_parts(
+                        val.as_ptr() as *const u8, val.len() * 2);
+                    let _ = RegSetValueExW(key, PCWSTR(name.as_ptr()), None,
+                        REG_SZ, Some(bytes));
+                }
+            } else {
+                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = enabled;
+}
+
 pub const VK_D: i32 = 0x44;
 
 /// Work area (monitor minus taskbar) of every monitor, as
