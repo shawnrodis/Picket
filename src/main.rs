@@ -169,15 +169,6 @@ impl eframe::App for App {
             self.desktop_items = model::list_dir(&model::desktop_dir());
             self.last_scan = Instant::now();
         }
-        // Screenshot result.
-        let shot = ctx.input(|i| i.events.iter().find_map(|e| match e {
-            egui::Event::Screenshot { image, .. } => Some(image.clone()),
-            _ => None,
-        }));
-        if let Some(image) = shot {
-            save_screenshot(&image);
-            self.status = "Screenshot saved to Downloads.".into();
-        }
 
         let peeking = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
         if peeking { ctx.request_repaint(); }
@@ -470,8 +461,8 @@ impl App {
                 }
             }
             if ui.button("Screenshot").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                    egui::UserData::default()));
+                ui.ctx().request_screenshot(|image| save_screenshot(&image));
+                self.status = "Screenshot saved to Downloads.".into();
             }
         });
         if !self.status.is_empty() { ui.label(&self.status); }
