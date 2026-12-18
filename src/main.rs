@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Picket")
             .with_icon(egui::IconData {
@@ -20,9 +20,31 @@ fn main() -> eframe::Result {
                 width: 64,
                 height: 64,
             })
-            .with_inner_size([980.0, 680.0]),
+            .with_inner_size([980.0, 680.0])
+            .with_min_inner_size([720.0, 520.0]),
+        // Wgpu, not the default Glow renderer: Homestead learned
+        // Glow flashes black and stutters dragging/resizing on
+        // Windows + NVIDIA; Wgpu is the native DirectX path.
+        renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // PdfCraft's proven Windows wgpu setup: Direct3D 12 only
+    // (never load Vulkan drivers), presenting through a
+    // DirectComposition visual so resize/drag doesn't stretch
+    // the old swap chain (the shimmer/ghosting).
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) =
+        &mut options.wgpu_options.wgpu_setup
+    {
+        if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+            setup.instance_descriptor.backends =
+                eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL;
+        }
+        if cfg!(windows) {
+            setup.instance_descriptor.backend_options.dx12.presentation_system =
+                eframe::wgpu::Dx12SwapchainKind::from_env()
+                    .unwrap_or(eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual);
+        }
+    }
     eframe::run_native("Picket", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
@@ -377,13 +399,15 @@ impl eframe::App for App {
             // Re-pin to desktop bottom periodically (Explorer restarts,
             // focus changes can raise windows).
             self.pin_counter += 1;
-            if self.pin_counter % 8 == 0 {
+            // Re-pinning (SetWindowPos) every 2 s made fences
+            // flicker; Explorer restarts are rare, 30 s is plenty.
+            if self.pin_counter % 120 == 0 {
                 for f in &self.cfg.fences {
                     win::pin_to_desktop(&format!("Picket fence {}", f.id));
                 }
-                if self.cfg.hide_desktop_icons {
-                    win::set_desktop_icons_visible(false);
-                }
+            }
+            if self.pin_counter % 8 == 0 && self.cfg.hide_desktop_icons {
+                win::set_desktop_icons_visible(false);
             }
         }
 
@@ -712,7 +736,7 @@ impl App {
             (view.width() / cols as f32, icon + 50.0)
         };
         let rows = items.len().div_ceil(cols);
-        let content_h = rows as f32 * cell_h;
+        let content_h = rows as f32 * cell_h + 8.0; // bottom padding
         let hovered = ui.rect_contains_pointer(view);
         let (offset, scroll_max) = {
             let scroll = self.scrolls.entry(fence.id).or_default();
@@ -790,10 +814,10 @@ impl App {
                 },
             );
             job.wrap = egui::text::TextWrapping {
-                max_width: cell_w - 12.0,
+                max_width: (cell_w - 16.0).max(40.0),
                 max_rows: 2,
-                break_anywhere: true,
-                overflow_character: Some('~'),
+                break_anywhere: false, // word-wrap, never mid-word
+                overflow_character: Some('\u{2026}'),
             };
             job.halign = if fence.list_view { egui::Align::LEFT }
                 else { egui::Align::Center };
@@ -802,7 +826,7 @@ impl App {
                 if fence.list_view {
                     egui::pos2(cell.min.x + 30.0, cell.center().y - 7.0)
                 } else {
-                    egui::pos2(cell.center().x - galley.size().x / 2.0,
+                    egui::pos2(cell.min.x + 8.0, // halign centers within wrap width
                                cell.min.y + icon + 6.0)
                 },
                 galley,
