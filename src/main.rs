@@ -15,6 +15,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Picket")
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })
             .with_inner_size([980.0, 680.0]),
         ..Default::default()
     };
@@ -126,12 +131,8 @@ fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver
     let _ = menu.append(&MenuItem::with_id("toggle", "Hide / show fences", true, None));
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit Picket", true, None));
-    // 16x16 solid icon generated in code.
-    let rgba: Vec<u8> = (0..16 * 16).flat_map(|i| {
-        let (x, y) = (i % 16, i / 16);
-        if x % 4 == 0 || y > 12 { [240u8, 240, 240, 255] } else { [30, 30, 40, 255] }
-    }).collect();
-    let icon = tray_icon::Icon::from_rgba(rgba, 16, 16).ok();
+    let rgba = include_bytes!("../assets/icon-32.rgba").to_vec();
+    let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok();
     let tray = icon.and_then(|icon| tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu)).with_tooltip("Picket").with_icon(icon).build().ok());
     let (tx, rx) = std::sync::mpsc::channel();

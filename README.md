@@ -1,5 +1,7 @@
 # Picket
 
+<img src="assets/icon.png" width="96" alt="Picket icon">
+
 Desktop icon groups for Windows, with smooth scrolling. I used
 Stardock Fences for years and my only real complaint was the scroll
 — stepped and janky on a high-refresh monitor. Picket scrolls like
