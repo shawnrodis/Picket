@@ -172,7 +172,7 @@ mod imp {
     pub unsafe fn work_areas() -> Vec<(f32, f32, f32, f32)> {
         unsafe extern "system" fn cb(
             hmon: HMONITOR, _hdc: HDC, _r: *mut RECT, data: LPARAM,
-        ) -> BOOL {
+        ) -> windows::core::BOOL {
             let out = &mut *(data.0 as *mut Vec<(f32, f32, f32, f32)>);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -184,7 +184,7 @@ mod imp {
                           (r.right - r.left) as f32,
                           (r.bottom - r.top) as f32));
             }
-            BOOL(1)
+            windows::core::BOOL(1)
         }
         let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
         let _ = EnumDisplayMonitors(None, None, Some(cb),
