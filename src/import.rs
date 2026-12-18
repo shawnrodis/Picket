@@ -63,7 +63,9 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
         let f: Vec<&str> = g.split('|').collect();
         if f.len() < 17 { continue; } // count/version string etc.
         let (id, x, y, w, h) = (field(&f, 0), num(&f, 1), num(&f, 2), num(&f, 3), num(&f, 4));
-        let title = field(&f, 6).replace('`', "").trim().to_string();
+        let title = field(&f, 6).replace('`', "")
+            .replace("$DEFAULT$", "").replace('&', " & ")
+            .split_whitespace().collect::<Vec<_>>().join(" ");
         if title.is_empty() || w < 40.0 || h < 30.0 { continue; }
         let portal = field(&f, 16);
         let mut fence = if !portal.is_empty() {

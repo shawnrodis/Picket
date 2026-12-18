@@ -122,6 +122,12 @@ impl App {
         let first_launch = !model::config_path().exists();
         let mut cfg = Config::load();
         migrate(&mut cfg);
+        // Clean imported titles saved by earlier builds.
+        for f in &mut cfg.fences {
+            f.title = f.title.replace("$DEFAULT$", "")
+                .replace('&', " & ")
+                .split_whitespace().collect::<Vec<_>>().join(" ");
+        }
         cfg.daily_backup();
         if cfg.hide_desktop_icons {
             win::set_desktop_icons_visible(false);
