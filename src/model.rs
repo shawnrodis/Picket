@@ -109,10 +109,23 @@ pub fn desktop_dir() -> PathBuf {
 /// Desktop items from the user Desktop plus the Public Desktop,
 /// where most installed program shortcuts actually live.
 pub fn desktop_items() -> Vec<PathBuf> {
-    let mut out = list_dir(&desktop_dir());
+    // Dedupe by name: installers recreate shortcuts in Public
+    // Desktop while the user's copy sits in their Desktop (the
+    // XnConvert duplicate Fences shows after updates). One icon.
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut dirs = vec![desktop_dir()];
     if let Ok(public) = std::env::var("PUBLIC") {
-        for p in list_dir(&PathBuf::from(public).join("Desktop")) {
-            if !out.contains(&p) { out.push(p); }
+        dirs.push(PathBuf::from(public).join("Desktop"));
+    }
+    for d in dirs {
+        for p in list_dir(&d) {
+            let key = p.file_name().unwrap_or_default()
+                .to_string_lossy().to_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(p);
+            }
         }
     }
     out
@@ -233,6 +246,14 @@ impl Fence {
             }
         };
         out.retain(|p| !self.excluded.contains(p));
+        // One icon per name even if membership has a stale path
+        // and rules route the recreated replacement in.
+        let mut seen: Vec<String> = Vec::new();
+        out.retain(|p| {
+            let key = p.file_name().unwrap_or_default()
+                .to_string_lossy().to_lowercase();
+            if seen.contains(&key) { false } else { seen.push(key); true }
+        });
         match self.sort {
             SortMode::Name => out.sort_by_key(|p|
                 p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()),
