@@ -12,8 +12,8 @@ ShowInstDetails show
 
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\assets\icon.ico"
-!define MUI_UNICON "..\assets\icon.ico"
+!define MUI_ICON "..\assets\icon2.ico"
+!define MUI_UNICON "..\assets\icon2.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -40,6 +40,8 @@ Section "Picket" SecApp
   CreateShortcut "$SMPROGRAMS\Picket\Picket.lnk" "$INSTDIR\Picket.exe"
   CreateShortcut "$SMPROGRAMS\Picket\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
   ; Start with Windows.
+  ; Bust the Windows icon cache so the new icon shows everywhere.
+  Exec 'ie4uinit.exe -show'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket" "$\"$INSTDIR\Picket.exe$\""
 SectionEnd
 

@@ -16,7 +16,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Picket")
             .with_icon(egui::IconData {
-                rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+                rgba: include_bytes!("../assets/icon2-64.rgba").to_vec(),
                 width: 64,
                 height: 64,
             })
@@ -24,6 +24,57 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Picket", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Mini fence mockup preview drawn per settings tab.
+fn preview_mockup(ui: &mut egui::Ui, tab: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(560.0), 120.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let accent = egui::Color32::from_rgb(124, 92, 255);
+    p.rect_filled(rect, 10.0, egui::Color32::from_rgb(18, 16, 34));
+    // wallpaper glow
+    p.circle_filled(rect.center() + egui::vec2(120.0, 0.0), 70.0,
+        egui::Color32::from_rgba_unmultiplied(124, 92, 255, 40));
+    let fence = |p: &egui::Painter, r: egui::Rect, title: &str, rolled: bool| {
+        p.rect_filled(r, 8.0, egui::Color32::from_rgba_unmultiplied(10, 10, 16, 200));
+        p.rect_stroke(r, 8.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        p.text(r.center_top() + egui::vec2(0.0, 12.0), egui::Align2::CENTER_CENTER,
+            title, egui::FontId::proportional(12.0), egui::Color32::WHITE);
+        if !rolled {
+            for i in 0..8 {
+                let x = r.left() + 18.0 + (i % 4) as f32 * 34.0;
+                let y = r.top() + 36.0 + (i / 4) as f32 * 34.0;
+                p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(20.0, 20.0)),
+                    5.0, [egui::Color32::from_rgb(96,165,250),egui::Color32::from_rgb(244,114,182),egui::Color32::from_rgb(52,211,153),egui::Color32::from_rgb(251,191,36)][i%4]);
+            }
+        }
+    };
+    match tab {
+        "Rollup" => {
+            fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(30.0, 14.0), egui::vec2(170.0, 26.0)), "Files & Documents", true);
+            fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(230.0, 14.0), egui::vec2(170.0, 96.0)), "Programs", false);
+        }
+        "Tabs" => {
+            fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(60.0, 18.0), egui::vec2(220.0, 92.0)), "General  |  Archive", false);
+        }
+        "Pages" => {
+            for i in 0..3 {
+                fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(30.0 + i as f32 * 150.0, 24.0), egui::vec2(130.0, 80.0)),
+                    ["Home", "Work", "Games"][i], false);
+            }
+        }
+        "Hide" | "Peek" => {
+            fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(60.0, 18.0), egui::vec2(180.0, 92.0)), "Programs", false);
+            p.text(rect.center() + egui::vec2(120.0, 0.0), egui::Align2::CENTER_CENTER,
+                if tab == "Peek" { "Win + Space" } else { "double-click desktop" },
+                egui::FontId::proportional(15.0), egui::Color32::WHITE);
+        }
+        _ => {
+            fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(30.0, 16.0), egui::vec2(190.0, 92.0)), "Programs", false);
+            fence(&p, egui::Rect::from_min_size(rect.min + egui::vec2(250.0, 16.0), egui::vec2(190.0, 26.0)), "Folders", true);
+        }
+    }
 }
 
 struct App {
@@ -131,7 +182,7 @@ fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver
     let _ = menu.append(&MenuItem::with_id("toggle", "Hide / show fences", true, None));
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit Picket", true, None));
-    let rgba = include_bytes!("../assets/icon-32.rgba").to_vec();
+    let rgba = include_bytes!("../assets/icon2-32.rgba").to_vec();
     let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok();
     let tray = icon.and_then(|icon| tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu)).with_tooltip("Picket").with_icon(icon).build().ok());
@@ -996,6 +1047,9 @@ impl App {
             v
         };
         visuals.override_text_color = None;
+        visuals.selection.bg_fill = egui::Color32::from_rgb(124, 92, 255);
+        visuals.hyperlink_color = egui::Color32::from_rgb(167, 139, 250);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(124, 92, 255));
         ui.ctx().set_theme(if self.cfg.light_theme {
             egui::Theme::Light
         } else {
@@ -1003,22 +1057,47 @@ impl App {
         });
         ui.ctx().set_visuals(visuals);
         // Fences-style settings: left sidebar tabs.
-        const TABS: [&str; 11] = ["Welcome", "Personalization", "Folder Portals",
-            "Peek", "Hide", "Rollup", "Tabs", "Pages", "Rules", "Layout", "About"];
-        egui::Panel::left("settings-nav").exact_size(170.0)
+        const TABS: [(&str, &str, &str); 11] = [
+            ("Welcome", "\u{1F5A5}", "Group icons on your desktop, access folders from your desktop, and scroll them smoothly."),
+            ("Personalization", "\u{1F3A8}", "Customize your fence groups' background color & style."),
+            ("Folder Portals", "\u{1F4C1}", "Access the contents of any folder directly from the desktop."),
+            ("Peek", "\u{1F441}", "Bring fences to the top instantly with hotkeys."),
+            ("Hide", "\u{1F648}", "Quickly hide & show desktop icons by double-clicking blank space."),
+            ("Rollup", "\u{1F53C}", "Collapse a fence into its titlebar; hover to reveal."),
+            ("Tabs", "\u{1F4D1}", "Combine multiple fence groups into one tabbed group."),
+            ("Pages", "\u{1F4C4}", "Multiple screens of icons, like pages on a phone."),
+            ("Rules", "\u{1F3AF}", "Automatically sort icons into groups by type, name, or criteria."),
+            ("Layout", "\u{1F9E9}", "Backups, snapping, and layout settings."),
+            ("About", "\u{2139}", "Picket — free forever, smooth scrolling."),
+        ];
+        egui::Panel::left("settings-nav").exact_size(190.0)
+            .frame(egui::Frame::new().fill(egui::Color32::from_rgb(24, 24, 30))
+                .inner_margin(egui::Margin::same(8)))
             .show_inside(ui, |ui| {
-                ui.add_space(8.0);
-                for tab in TABS {
+                ui.add_space(6.0);
+                for (tab, icon, _) in TABS {
                     let selected = self.settings_tab == tab;
-                    if ui.selectable_label(selected, tab).clicked() {
+                    let label = egui::RichText::new(format!("{icon}  {tab}"))
+                        .size(14.0)
+                        .color(if selected { egui::Color32::WHITE }
+                               else { egui::Color32::from_rgb(190, 190, 200) });
+                    if ui.add_sized([ui.available_width(), 30.0],
+                        egui::Button::selectable(selected, label)).clicked() {
                         self.settings_tab = tab;
                     }
+                    ui.add_space(2.0);
                 }
             });
         egui::CentralPanel::default().show_inside(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading(self.settings_tab);
-                ui.add_space(4.0);
+                ui.heading(egui::RichText::new(self.settings_tab).size(26.0));
+                if let Some((_, _, desc)) = TABS.iter().find(|t| t.0 == self.settings_tab) {
+                    ui.label(egui::RichText::new(*desc)
+                        .color(egui::Color32::from_rgb(160, 160, 175)));
+                }
+                ui.add_space(6.0);
+                preview_mockup(ui, self.settings_tab);
+                ui.add_space(10.0);
                 match self.settings_tab {
                     "Welcome" => self.tab_welcome(ui),
                     "Personalization" => self.tab_personalization(ui),
@@ -1382,12 +1461,22 @@ impl App {
     }
 
     fn tab_about(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Picket");
-        ui.label(format!("Version {}", updater::VERSION));
+        let tex = ui.ctx().load_texture("picket-icon",
+            egui::ColorImage::from_rgba_unmultiplied([64, 64],
+                include_bytes!("../assets/icon2-64.rgba")),
+            egui::TextureOptions::LINEAR);
+        ui.horizontal(|ui| {
+            ui.image((tex.id(), egui::vec2(72.0, 72.0)));
+            ui.vertical(|ui| {
+                ui.heading(egui::RichText::new("Picket").size(28.0));
+                ui.label(format!("Version {}", updater::VERSION));
+                ui.label("Free and open source, and staying that way.");
+            });
+        });
         ui.add_space(8.0);
-        if let Some(u) = self.update.clone().filter(|u| u.is_newer) {
+        if let Some(u) = self.update.clone().filter(|u| u.offer) {
             ui.horizontal(|ui| {
-                ui.label(format!("Update available: {}", u.tag));
+                ui.label(if u.is_newer { format!("Update available: {}", u.tag) } else { "Patched build available".into() });
                 if ui.button("Update now").clicked() {
                     match updater::download_and_install(&u) {
                         Ok(()) => ui.ctx()
@@ -1422,7 +1511,14 @@ impl App {
         ui.add_space(8.0);
         ui.label("Free and open source, and staying that way. Donations \
                   are optional, any amount, none expected.");
-        ui.label("Venmo @Shawn-Rodis · Cash App $ShawnRodis");
+        ui.horizontal(|ui| {
+            if ui.button("Venmo @Shawn-Rodis").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://venmo.com/u/Shawn-Rodis"));
+            }
+            if ui.button("Cash App $ShawnRodis").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://cash.app/$ShawnRodis"));
+            }
+        });
     }
 
 }
