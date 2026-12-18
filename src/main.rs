@@ -418,6 +418,7 @@ impl eframe::App for App {
         }
 
         // Settings in the root window.
+        self.apply_visuals(&ctx);
         egui::CentralPanel::default().show(ui, |ui| self.settings_ui(ui));
         if !self.show_settings {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -1110,9 +1111,11 @@ impl App {
         }
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+    fn apply_visuals(&self, ctx: &egui::Context) {
         // Dark like Fences by default; set theme AND visuals with
         // explicit fills (system theme was washing it light grey).
+        // Must run BEFORE CentralPanel picks its fill, and in
+        // App::new so the first frame is dark too.
         let mut visuals = if self.cfg.light_theme {
             egui::Visuals::light()
         } else {
@@ -1127,12 +1130,15 @@ impl App {
         visuals.selection.bg_fill = egui::Color32::from_rgb(124, 92, 255);
         visuals.hyperlink_color = egui::Color32::from_rgb(167, 139, 250);
         visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(124, 92, 255));
-        ui.ctx().set_theme(if self.cfg.light_theme {
+        ctx.set_theme(if self.cfg.light_theme {
             egui::Theme::Light
         } else {
             egui::Theme::Dark
         });
-        ui.ctx().set_visuals(visuals);
+        ctx.set_visuals(visuals);
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
         // Fences-style settings: left sidebar tabs.
         const TABS: [(&str, &str, &str); 11] = [
             ("Welcome", "", "Group icons on your desktop, access folders from your desktop, and scroll them smoothly."),
