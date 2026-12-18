@@ -509,6 +509,14 @@ impl App {
             egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)),
             egui::StrokeKind::Inside);
 
+        // Dark titlebar strip (not grey): slightly more opaque
+        // than the panel, same family.
+        let tb = self.cfg.titlebar_tint;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 30.0)),
+            self.cfg.corner_radius,
+            egui::Color32::from_rgba_unmultiplied(tb[0], tb[1], tb[2],
+                ((opacity + 0.3).min(1.0) * 255.0) as u8));
         // Title bar: drag to move, double-click to roll up.
         let title_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 30.0));
         let title_resp = ui.interact(title_rect, ui.id().with("title"),
@@ -525,12 +533,12 @@ impl App {
                 self.editing_title = None;
             }
         } else if self.cfg.show_titles {
-            ui.painter().text(rect.min + egui::vec2(30.0, 15.0),
+            ui.painter().text(rect.min + egui::vec2(36.0, 15.0),
                 egui::Align2::LEFT_CENTER, &fence.title,
                 egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(220));
         }
         // Hamburger menu (top-left) and X remove (top-right).
-        let burger = egui::Rect::from_min_size(rect.min, egui::vec2(26.0, 30.0));
+        let burger = egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 0.0), egui::vec2(26.0, 30.0));
         let burger_resp = ui.interact(burger, ui.id().with("burger"),
             egui::Sense::click());
         // Drawn hamburger (the glyph is tofu in the bundled font).
@@ -1330,6 +1338,14 @@ impl App {
         ui.add_space(8.0);
         ui.strong("Titlebars");
         Self::check(ui, &mut self.cfg.show_titles, &mut self.dirty, "Always visible");
+        ui.label("Titlebar color");
+        let mut tb = egui::Color32::from_rgb(
+            self.cfg.titlebar_tint[0], self.cfg.titlebar_tint[1],
+            self.cfg.titlebar_tint[2]);
+        if ui.color_edit_button_srgba(&mut tb).changed() {
+            self.cfg.titlebar_tint = [tb.r(), tb.g(), tb.b()];
+            self.dirty = true;
+        }
         ui.add_space(8.0);
         ui.strong("Additional tweaks");
         Self::check(ui, &mut self.cfg.hide_scrollbars, &mut self.dirty,

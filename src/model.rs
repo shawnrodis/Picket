@@ -8,6 +8,8 @@ pub struct Config {
     pub rules: Vec<Rule>,
     pub opacity: f32,      // 0.3..=1.0 panel opacity
     pub tint: [u8; 3],
+    #[serde(default = "default_titlebar_tint")]
+    pub titlebar_tint: [u8; 3],
     pub icon_size: f32,
     pub show_titles: bool,
     pub hidden: bool,
@@ -53,6 +55,7 @@ impl Default for Config {
             rules: default_rules(),
             opacity: 0.55,
             tint: [10, 10, 14],
+            titlebar_tint: [5, 5, 8],
             icon_size: 40.0,
             show_titles: true,
             hidden: false,
@@ -403,3 +406,5 @@ mod tests {
         assert_eq!(route(Path::new("C:/d/Recycle notes.pdf"), &rules).as_deref(), Some("Folders"));
     }
 }
+
+fn default_titlebar_tint() -> [u8; 3] { [5, 5, 8] }
