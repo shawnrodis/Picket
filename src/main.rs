@@ -1318,6 +1318,11 @@ impl App {
                 }
             }
         }
+        if ui.button("Clear all fences (fresh start)").clicked() {
+            self.cfg.fences.clear();
+            self.dirty = true;
+            self.status = "All fences cleared.".into();
+        }
         ui.add_space(8.0);
         ui.strong("Group spacing & layout snapping");
         Self::check(ui, &mut self.cfg.snap_enabled, &mut self.dirty, "Enable snapping");
@@ -1467,18 +1472,6 @@ fn migrate(cfg: &mut Config) {
             f.tabs = vec![Tab { title: f.title.clone(),
                 kind: FenceKind::Group { items: vec![] } }];
             f.active_tab = 0;
-        }
-        let empty_group = matches!(f.kind(),
-            FenceKind::Group { items } if items.is_empty());
-        if empty_group && f.title == "Files & Documents"
-            && (f.x, f.y) == (840.0, 40.0) {
-            f.y = 0.0;
-            f.rolled_up = true;
-        }
-        if empty_group && f.title == "Folders" && (f.x, f.y) == (840.0, 500.0) {
-            f.x = 1380.0;
-            f.y = 0.0;
-            f.rolled_up = true;
         }
         if f.y <= 8.0 {
             f.rolled_up = true;

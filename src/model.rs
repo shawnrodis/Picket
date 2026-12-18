@@ -46,11 +46,9 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            fences: vec![
-                Fence::group("Programs", 40.0, 40.0, 760.0, 520.0),
-                rolled(Fence::group("Files & Documents", 840.0, 0.0, 520.0, 420.0)),
-                rolled(Fence::group("Folders", 1380.0, 0.0, 520.0, 300.0)),
-            ],
+            // Fresh start is empty. Fences come from the auto-group
+            // offer or importing a Fences backup — never hardcoded.
+            fences: vec![],
             rules: default_rules(),
             opacity: 0.55,
             tint: [18, 18, 24],
@@ -93,6 +91,15 @@ impl Default for Config {
 }
 
 fn rolled(mut f: Fence) -> Fence { f.rolled_up = true; f }
+
+/// Generic starter fences offered on first launch.
+pub fn auto_group_fences() -> Vec<Fence> {
+    vec![
+        Fence::group("Programs", 40.0, 40.0, 760.0, 520.0),
+        rolled(Fence::group("Documents", 840.0, 0.0, 520.0, 420.0)),
+        rolled(Fence::group("Folders", 1380.0, 0.0, 520.0, 300.0)),
+    ]
+}
 
 pub fn desktop_dir() -> PathBuf {
     dirs::desktop_dir().unwrap_or_else(|| PathBuf::from("."))
@@ -281,10 +288,10 @@ pub fn default_rules() -> Vec<Rule> {
     let r = |kind, fence: &str| Rule { kind, fence_title: fence.into(), enabled: true };
     vec![
         r(RuleKind::Folders, "Folders"),
-        r(RuleKind::Documents, "Files & Documents"),
-        r(RuleKind::Images, "Files & Documents"),
-        r(RuleKind::MusicVideo, "Files & Documents"),
-        r(RuleKind::Downloads, "Files & Documents"),
+        r(RuleKind::Documents, "Documents"),
+        r(RuleKind::Images, "Documents"),
+        r(RuleKind::MusicVideo, "Documents"),
+        r(RuleKind::Downloads, "Documents"),
         r(RuleKind::WebLinks, "Programs"),
         r(RuleKind::ProgramShortcuts, "Programs"),
     ]
@@ -346,10 +353,10 @@ mod tests {
     #[test]
     fn routing() {
         let rules = default_rules();
-        assert_eq!(route(Path::new("C:/d/report.pdf"), &rules).as_deref(), Some("Files & Documents"));
+        assert_eq!(route(Path::new("C:/d/report.pdf"), &rules).as_deref(), Some("Documents"));
         assert_eq!(route(Path::new("C:/d/game.lnk"), &rules).as_deref(), Some("Programs"));
         assert_eq!(route(Path::new("C:/d/site.url"), &rules).as_deref(), Some("Programs"));
-        assert_eq!(route(Path::new("C:/d/pic.png"), &rules).as_deref(), Some("Files & Documents"));
+        assert_eq!(route(Path::new("C:/d/pic.png"), &rules).as_deref(), Some("Documents"));
         assert_eq!(route(Path::new("C:/d/thing.xyz"), &rules), None);
     }
     #[test]
