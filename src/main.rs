@@ -466,6 +466,53 @@ impl eframe::App for App {
             for id in fence_ids {
                 self.show_fence(&ctx, id, dt, peeking);
             }
+            // Live snap preview: ghost outline where the dragged
+            // picket will land (corner/edge/neighbour), so the
+            // snap is visible before release. Mouse-passthrough,
+            // never moves the dragged window itself (no wobble).
+            if let Some(drag_id) = self.dragging_fence {
+                if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
+                    if let Some(f) = self.cfg.fences.iter()
+                        .find(|f| f.id == drag_id).cloned() {
+                        let cur_h = if f.rolled_up { 34.0 } else { f.h };
+                        let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter()
+                            .filter(|o| o.id != drag_id)
+                            .map(|o| (o.x, o.y, o.w,
+                                if o.rolled_up { 34.0 } else { o.h }))
+                            .collect();
+                        let (nx, ny) = snap_target(f.x, f.y, f.w, cur_h,
+                            &win::work_areas(), &others);
+                        let (nx, ny) = resolve_overlap(nx, ny, f.w, cur_h,
+                            &win::work_areas(), &others);
+                        if (nx - f.x).abs() > 1.0 || (ny - f.y).abs() > 1.0 {
+                            let builder = egui::ViewportBuilder::default()
+                                .with_title("Picket snap preview")
+                                .with_position([nx, ny])
+                                .with_inner_size([f.w, cur_h])
+                                .with_decorations(false)
+                                .with_transparent(true)
+                                .with_taskbar(false)
+                                .with_resizable(false)
+                                .with_has_shadow(false)
+                                .with_mouse_passthrough(true)
+                                .with_window_level(egui::WindowLevel::AlwaysOnTop);
+                            ctx.show_viewport_immediate(
+                                egui::ViewportId::from_hash_of("snap-preview"),
+                                builder, |ui, _class| {
+                                    let r = ui.max_rect().shrink(1.5);
+                                    ui.painter().rect_stroke(r, 8.0,
+                                        egui::Stroke::new(3.0,
+                                            egui::Color32::from_rgb(150, 120, 255)),
+                                        egui::StrokeKind::Inside);
+                                    ui.painter().rect_filled(r, 8.0,
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            150, 120, 255, 36));
+                                });
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
             // Re-pin to desktop bottom periodically (Explorer restarts,
             // focus changes can raise windows).
             // Time-based, not frame-count: % 120 frames at high
@@ -1258,11 +1305,10 @@ impl App {
             // at its neighbour's edge, titlebars never overlap,
             // and it is clamped back on-screen (a picket partly
             // off the left edge clipped its title).
-            let (sw, sh) = win::screen_size();
             let cur_h = if f.rolled_up { 34.0 } else { f.h };
             if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
-                let (nx, ny) = snap_pos(f.x, f.y, f.w, cur_h,
-                    sw as f32, sh as f32, &others);
+                let (nx, ny) = snap_target(f.x, f.y, f.w, cur_h,
+                    &win::work_areas(), &others);
                 f.x = nx; f.y = ny;
             }
             let (nx, ny) = resolve_overlap(f.x, f.y, f.w, cur_h,
@@ -2079,9 +2125,35 @@ fn migrate(cfg: &mut Config) {
 /// picket edges within 12 px. Pure for testing.
 fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
             others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
-    const T: f32 = 12.0;
+    const T: f32 = 28.0;
     let mut xs = vec![0.0, sw - w];
     let mut ys = vec![0.0, sh - h];
+    for (ox, oy, ow, oh) in others {
+        xs.extend([*ox, ox + ow, ox - w, ox + ow - w]);
+        ys.extend([*oy, oy + oh, oy - h, oy + oh - h]);
+    }
+    let snap = |v: f32, cands: &[f32]| cands.iter().copied()
+        .filter(|c| (v - c).abs() <= T)
+        .min_by(|a, b| (v - a).abs().partial_cmp(&(v - b).abs()).unwrap())
+        .unwrap_or(v);
+    (snap(x, &xs), snap(y, &ys))
+}
+
+/// Snap target against every monitor work area (corners = both
+/// edges, top = highest point of that monitor) plus neighbour
+/// edges. Dragging to a corner lands in the corner; dragging
+/// to the top lands at the top without overlapping neighbours
+/// (resolve_overlap runs after).
+fn snap_target(x: f32, y: f32, w: f32, h: f32,
+               areas: &[(f32, f32, f32, f32)],
+               others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    const T: f32 = 28.0;
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for (ax, ay, aw, ah) in areas {
+        xs.extend([*ax, ax + aw - w]);
+        ys.extend([*ay, ay + ah - h]);
+    }
     for (ox, oy, ow, oh) in others {
         xs.extend([*ox, ox + ow, ox - w, ox + ow - w]);
         ys.extend([*oy, oy + oh, oy - h, oy + oh - h]);
