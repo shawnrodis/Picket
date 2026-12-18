@@ -80,7 +80,7 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
         };
         fence.title = title;
         // Edge-docked fences start rolled up, expand on hover.
-        if fence.y <= 8.0 { fence.rolled_up = true; }
+        if fence.y <= 64.0 { fence.rolled_up = true; }
         fences.push(fence);
     }
     if fences.is_empty() {
@@ -106,6 +106,13 @@ pub fn import_latest_backup() -> ImportReport {
         None => ImportReport { fences: vec![], notes: vec![format!(
             "No Fences backup found in {}.", dir.display())] },
     }
+}
+
+pub fn has_backup() -> bool {
+    std::fs::read_dir(fences_backup_dir())
+        .map(|rd| rd.flatten().any(|e| e.path().extension()
+            .map(|x| x.eq_ignore_ascii_case("xml")).unwrap_or(false)))
+        .unwrap_or(false)
 }
 
 pub fn apply_import(cfg: &mut Config, report: ImportReport) -> Vec<String> {

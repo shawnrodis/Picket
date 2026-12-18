@@ -50,7 +50,7 @@ impl Default for Config {
             // offer or importing a Fences backup — never hardcoded.
             fences: vec![],
             rules: default_rules(),
-            opacity: 0.55,
+            opacity: 0.38,
             tint: [18, 18, 24],
             icon_size: 40.0,
             show_titles: true,
@@ -222,7 +222,7 @@ impl Fence {
                     .filter_map(|p| resolve_desktop(p)).collect();
                 // Rule-routed desktop items for this fence title.
                 for p in desktop {
-                    if route(p, rules).as_deref() == Some(self.title.as_str())
+                    if route(p, rules).map(|t| title_matches(&t, &self.title)).unwrap_or(false)
                         && !out.contains(p) && !self.excluded.contains(p) {
                         out.push(p.clone());
                     }
@@ -241,6 +241,17 @@ impl Fence {
         }
         out
     }
+}
+
+/// Rule targets match fence titles, with the Documents /
+/// Files & Documents names treated as the same fence (the
+/// first build created one name, rules used the other, and
+/// the fence sat empty).
+pub fn title_matches(rule_title: &str, fence_title: &str) -> bool {
+    if rule_title.eq_ignore_ascii_case(fence_title) { return true; }
+    let alias = |t: &str| matches!(t.to_lowercase().as_str(),
+        "documents" | "files & documents" | "files and documents");
+    alias(rule_title) && alias(fence_title)
 }
 
 fn resolve_desktop(p: &Path) -> Option<PathBuf> {
@@ -358,6 +369,9 @@ mod tests {
         assert_eq!(route(Path::new("C:/d/site.url"), &rules).as_deref(), Some("Programs"));
         assert_eq!(route(Path::new("C:/d/pic.png"), &rules).as_deref(), Some("Documents"));
         assert_eq!(route(Path::new("C:/d/thing.xyz"), &rules), None);
+        assert!(title_matches("Documents", "Files & Documents"));
+        assert!(title_matches("Programs", "programs"));
+        assert!(!title_matches("Folders", "Programs"));
     }
     #[test]
     fn name_rule_first() {

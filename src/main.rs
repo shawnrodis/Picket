@@ -157,7 +157,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         win::set_desktop_icons_visible(true);
     }
-    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [0.09, 0.09, 0.11, 1.0] }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -318,7 +318,7 @@ impl eframe::App for App {
             // Re-pin to desktop bottom periodically (Explorer restarts,
             // focus changes can raise windows).
             self.pin_counter += 1;
-            if self.pin_counter % 120 == 0 {
+            if self.pin_counter % 8 == 0 {
                 for f in &self.cfg.fences {
                     win::pin_to_desktop(&format!("Picket fence {}", f.id));
                 }
@@ -628,7 +628,7 @@ impl App {
         let (cell_w, cell_h) = if fence.list_view {
             ((rect.width() - 12.0).max(160.0), 26.0)
         } else {
-            ((icon + 48.0).max(88.0), icon + 42.0)
+            ((icon + 56.0).max(96.0), icon + 50.0)
         };
         let view = egui::Rect::from_min_max(
             egui::pos2(rect.min.x + 6.0, top),
@@ -707,7 +707,7 @@ impl App {
             let mut job = egui::text::LayoutJob::single_section(
                 label,
                 egui::TextFormat {
-                    font_id: egui::FontId::proportional(11.0),
+                    font_id: egui::FontId::proportional(12.0),
                     color: egui::Color32::from_white_alpha(225),
                     ..Default::default()
                 },
@@ -983,11 +983,25 @@ impl App {
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.ctx().set_visuals(if self.cfg.light_theme {
+        // Dark like Fences by default; set theme AND visuals with
+        // explicit fills (system theme was washing it light grey).
+        let mut visuals = if self.cfg.light_theme {
             egui::Visuals::light()
         } else {
-            egui::Visuals::dark()
+            let mut v = egui::Visuals::dark();
+            v.panel_fill = egui::Color32::from_rgb(30, 30, 36);
+            v.window_fill = egui::Color32::from_rgb(30, 30, 36);
+            v.extreme_bg_color = egui::Color32::from_rgb(20, 20, 24);
+            v.faint_bg_color = egui::Color32::from_rgb(38, 38, 44);
+            v
+        };
+        visuals.override_text_color = None;
+        ui.ctx().set_theme(if self.cfg.light_theme {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
         });
+        ui.ctx().set_visuals(visuals);
         // Fences-style settings: left sidebar tabs.
         const TABS: [&str; 11] = ["Welcome", "Personalization", "Folder Portals",
             "Peek", "Hide", "Rollup", "Tabs", "Pages", "Rules", "Layout", "About"];
@@ -1060,13 +1074,34 @@ impl App {
         }
         Self::check(ui, &mut self.cfg.win_d_hide, &mut self.dirty,
             "Win+D hides/shows fences instantly");
+        // Obvious import path: if a Fences backup exists, offer it
+        // right here (first launch or leftover starter layout).
+        if import::has_backup() {
+            ui.add_space(8.0);
+            ui.strong("Stardock Fences backup found");
+            ui.label("Import your Fences layout — fence positions, \
+                      titles, and which icons go where. This replaces \
+                      the current fences.");
+            if ui.button("Import my Fences backup").clicked() {
+                let notes = import::apply_import(&mut self.cfg,
+                    import::import_latest_backup());
+                self.desktop_items = model::desktop_items();
+                self.status = notes.join(" ");
+                self.first_launch = false;
+                self.dirty = true;
+            }
+        }
         if self.first_launch {
             ui.add_space(8.0);
             ui.strong("First launch");
-            ui.label("Auto-group your desktop icons into Programs,                       Files & Documents, and Folders?");
+            ui.label("Auto-group your desktop icons into Programs, \
+                      Documents, and Folders?");
             if ui.button("Auto-group my desktop icons").clicked() {
+                self.cfg.fences = model::auto_group_fences();
+                self.desktop_items = model::desktop_items();
                 self.first_launch = false;
                 self.status = "Desktop icons grouped by the default rules.".into();
+                self.dirty = true;
             }
             if ui.button("No thanks").clicked() {
                 self.first_launch = false;
@@ -1474,8 +1509,20 @@ fn migrate(cfg: &mut Config) {
                 kind: FenceKind::Group { items: vec![] } }];
             f.active_tab = 0;
         }
-        if f.y <= 8.0 {
+        // Near the top edge counts as edge-docked (the first
+        // build's starter fences sat at y=40, expanded).
+        if f.y <= 64.0 {
             f.rolled_up = true;
         }
+    }
+    // Drop exact duplicate fences (same title, overlapping).
+    let mut seen: Vec<(String, i32, i32)> = Vec::new();
+    cfg.fences.retain(|f| {
+        let key = (f.title.to_lowercase(), f.x as i32 / 40, f.y as i32 / 40);
+        if seen.contains(&key) { false } else { seen.push(key); true }
+    });
+    // First build's 0.55 read as opaque black; Fences is lighter.
+    if (cfg.opacity - 0.55).abs() < 0.001 {
+        cfg.opacity = 0.38;
     }
 }
