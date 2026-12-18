@@ -2,10 +2,11 @@
 
 <img src="assets/icon2.png" width="96" alt="Picket icon">
 
-Desktop icon groups for Windows, with smooth scrolling. I used
-Stardock Pickets for years and my only real complaint was the scroll
-— stepped and janky on a high-refresh monitor. Picket scrolls like
-it should: pixel-smooth with momentum, paced by your display.
+Desktop icon groups for Windows, with smooth scrolling. I used a
+desktop grouping app for years and my only real complaint was the
+scroll — stepped and janky on a high-refresh monitor. Picket
+scrolls like it should: pixel-smooth with momentum, paced by your
+display.
 
 Free and open source (GPL-3.0).
 
