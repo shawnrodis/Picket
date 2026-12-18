@@ -169,6 +169,29 @@ mod imp {
         }
     }
 
+    pub unsafe fn work_areas() -> Vec<(f32, f32, f32, f32)> {
+        unsafe extern "system" fn cb(
+            hmon: HMONITOR, _hdc: HDC, _r: *mut RECT, data: LPARAM,
+        ) -> BOOL {
+            let out = &mut *(data.0 as *mut Vec<(f32, f32, f32, f32)>);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                let r = info.rcWork;
+                out.push((r.left as f32, r.top as f32,
+                          (r.right - r.left) as f32,
+                          (r.bottom - r.top) as f32));
+            }
+            BOOL(1)
+        }
+        let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let _ = EnumDisplayMonitors(None, None, Some(cb),
+            LPARAM(&mut out as *mut _ as isize));
+        out
+    }
+
     pub unsafe fn pin_to_desktop(title: &str) {
         let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
         let hwnd = match FindWindowW(None, PCWSTR(wide.as_ptr())) {
@@ -333,6 +356,15 @@ pub fn set_shortcut_arrows_hidden(hidden: bool) {
 }
 
 pub const VK_D: i32 = 0x44;
+
+/// Work area (monitor minus taskbar) of every monitor, as
+/// (x, y, w, h) in virtual-screen coordinates. Empty off Windows.
+pub fn work_areas() -> Vec<(f32, f32, f32, f32)> {
+    #[cfg(windows)]
+    unsafe { imp::work_areas() }
+    #[cfg(not(windows))]
+    Vec::new()
+}
 pub fn screen_size() -> (i32, i32) {
     #[cfg(windows)]
     unsafe {

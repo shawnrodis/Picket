@@ -170,12 +170,12 @@ impl App {
         // off-screen, clipping titles): push pickets apart to
         // adjacent edges, titlebar height when rolled.
         {
-            let (sw, sh) = win::screen_size();
+            let areas = win::work_areas();
             let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
             for f in &mut cfg.fences {
                 let vh = if f.rolled_up { 34.0 } else { f.h };
                 let (nx, ny) = resolve_overlap(f.x, f.y, f.w, vh,
-                    sw as f32, sh as f32, &placed);
+                    &areas, &placed);
                 f.x = nx; f.y = ny;
                 placed.push((f.x, f.y, f.w, vh));
             }
@@ -450,7 +450,9 @@ impl eframe::App for App {
             // Time-based, not frame-count: % 120 frames at high
             // refresh was under a second, and SetWindowPos that
             // often made small pickets wobble. 30 s is plenty.
-            if self.last_pin.elapsed() > Duration::from_secs(30) {
+            if self.last_pin.elapsed() > Duration::from_secs(30)
+                && self.dragging_fence.is_none()
+                && self.resizing_fence.is_none() {
                 self.last_pin = Instant::now();
                 for f in &self.cfg.fences {
                     win::pin_to_desktop(&format!("Picket fence {}", f.id));
@@ -1238,7 +1240,7 @@ impl App {
                 f.x = nx; f.y = ny;
             }
             let (nx, ny) = resolve_overlap(f.x, f.y, f.w, cur_h,
-                sw as f32, sh as f32, &others);
+                &win::work_areas(), &others);
             f.x = nx; f.y = ny;
             self.dirty = true;
         }
@@ -1259,9 +1261,22 @@ impl App {
             }
             // Growing into a neighbour stops at its edge
             // instead of overlapping it.
-            let (sw, sh) = win::screen_size();
-            f.w = f.w.min((sw as f32 - f.x).max(220.0));
-            f.h = f.h.min((sh as f32 - f.y).max(120.0));
+            // Stop at the work-area edge (taskbar), not the
+            // raw screen edge: growing under the taskbar made
+            // Windows shove the window back up every frame
+            // while the builder re-applied the stored rect —
+            // the lower-screen wobble.
+            let areas = win::work_areas();
+            if let Some((ax, ay, aw, ah)) = areas.iter().copied()
+                .max_by(|a, b| {
+                    let ov = |r: &(f32, f32, f32, f32)|
+                        ((f.x + f.w).min(r.0 + r.2) - f.x.max(r.0)).max(0.0)
+                        * ((f.y + f.h).min(r.1 + r.3) - f.y.max(r.1)).max(0.0);
+                    ov(a).partial_cmp(&ov(b)).unwrap()
+                }) {
+                f.w = f.w.min((ax + aw - f.x).max(220.0));
+                f.h = f.h.min((ay + ah - f.y).max(120.0));
+            }
             for (ox, oy, ow, oh) in &others {
                 let x_overlap = f.x < ox + ow && f.x + f.w > *ox;
                 let y_overlap = f.y < oy + oh && f.y + f.h > *oy;
@@ -2029,10 +2044,33 @@ fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
     (snap(x, &xs), snap(y, &ys))
 }
 
+/// Clamp a rect fully inside one monitor work area: the one
+/// it overlaps most (crossing to an adjacent monitor works —
+/// majority overlap picks the destination; straddling the
+/// taskbar/off-screen does not). No areas = unchanged.
+fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
+                       areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    let mut best: Option<((f32, f32, f32, f32), f32)> = None;
+    for a in areas {
+        let ix = ((x + w).min(a.0 + a.2) - x.max(a.0)).max(0.0);
+        let iy = ((y + h).min(a.1 + a.3) - y.max(a.1)).max(0.0);
+        let area = ix * iy;
+        if best.is_none_or(|(_, ba)| area > ba) { best = Some((*a, area)); }
+    }
+    match best {
+        Some(((ax, ay, aw, ah), _)) => (
+            x.clamp(ax, (ax + aw - w).max(ax)),
+            y.clamp(ay, (ay + ah - h).max(ay)),
+        ),
+        None => (x, y),
+    }
+}
+
 /// Push a rect out of any overlap with `others` along the
 /// smallest penetration axis (stops at the adjacent edge),
 /// then clamp fully on-screen. Iterates for chains.
-fn resolve_overlap(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
+fn resolve_overlap(x: f32, y: f32, w: f32, h: f32,
+                   areas: &[(f32, f32, f32, f32)],
                    others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
     let (mut x, mut y) = (x, y);
     for _ in 0..8 {
@@ -2049,8 +2087,8 @@ fn resolve_overlap(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
                 }
             }
         }
-        x = x.clamp(0.0, (sw - w).max(0.0));
-        y = y.clamp(0.0, (sh - h).max(0.0));
+        let (cx, cy) = clamp_to_work_areas(x, y, w, h, areas);
+        x = cx; y = cy;
         if !moved { break; }
     }
     (x, y)
@@ -2080,15 +2118,26 @@ mod grid_tests {
         // Files & Documents dropped over Programs titlebar:
         // pushed below it, no overlap.
         let others = [(0.0, 0.0, 760.0, 34.0)];
+        let areas = [(0.0, 0.0, 2560.0, 1392.0)];
         let (x, y) = resolve_overlap(700.0, 10.0, 520.0, 34.0,
-                                     2560.0, 1440.0, &others);
+                                     &areas, &others);
         assert!(y >= 34.0 || x >= 760.0, "still overlapping: {x},{y}");
         // Partly off left edge (clipped title) clamps on-screen.
         assert_eq!(resolve_overlap(-30.0, 5.0, 300.0, 34.0,
-                                   2560.0, 1440.0, &[]), (0.0, 5.0));
+                                   &areas, &[]), (0.0, 5.0));
+        // Below work area (into taskbar) clamps up.
+        assert_eq!(resolve_overlap(100.0, 1400.0, 300.0, 34.0,
+                                   &areas, &[]), (100.0, 1358.0));
         // No overlap: unchanged.
         assert_eq!(resolve_overlap(800.0, 100.0, 300.0, 34.0,
-                                   2560.0, 1440.0, &others), (800.0, 100.0));
+                                   &areas, &others), (800.0, 100.0));
+        // Crossing to adjacent monitor: majority overlap wins.
+        let two = [(0.0, 0.0, 2560.0, 1392.0),
+                   (2560.0, 0.0, 1440.0, 2512.0)];
+        assert_eq!(resolve_overlap(2700.0, 100.0, 300.0, 34.0,
+                                   &two, &[]), (2700.0, 100.0));
+        assert_eq!(resolve_overlap(3900.0, 100.0, 300.0, 34.0,
+                                   &two, &[]), (3700.0, 100.0));
     }
     #[test]
     fn resize_drag_never_hover_collapses() {
