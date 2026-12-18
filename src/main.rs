@@ -398,7 +398,19 @@ impl eframe::App for App {
                 self.cfg.layouts.insert(self.last_screen.clone(),
                     self.cfg.fences.clone());
                 if let Some(saved) = self.cfg.layouts.get(&key).cloned() {
+                    // Exact layout returns with its resolution.
                     self.cfg.fences = saved;
+                } else if let Some((ow, oh)) = self.last_screen
+                    .split_once('x')
+                    .and_then(|(a, b)| Some((a.parse::<f32>().ok()?,
+                                             b.parse::<f32>().ok()?))) {
+                    // New resolution: scale proportionally,
+                    // anchored to the nearest corner.
+                    for f in &mut self.cfg.fences {
+                        let (x, y, w, h) = scale_rect(f.x, f.y, f.w, f.h,
+                            ow, oh, sw as f32, sh as f32);
+                        f.x = x; f.y = y; f.w = w; f.h = h;
+                    }
                 }
                 self.last_screen = key;
                 self.dirty = true;
@@ -1962,4 +1974,23 @@ fn downscale_rgba(w: usize, h: usize, px: Vec<u8>, max: usize)
             .copy_from_slice(&px[(sy * w + sx) * 4..(sy * w + sx) * 4 + 4]);
     } }
     (nw, nh, out)
+}
+
+/// Scale a rect between resolutions, anchored to nearest corner
+/// (right/bottom margins preserved proportionally).
+fn scale_rect(x: f32, y: f32, w: f32, h: f32,
+              ow: f32, oh: f32, nw: f32, nh: f32)
+    -> (f32, f32, f32, f32) {
+    let sx = nw / ow.max(1.0);
+    let sy = nh / oh.max(1.0);
+    let w2 = (w * sx).max(220.0).min(nw);
+    let h2 = (h * sy).max(34.0).min(nh);
+    let x2 = if x + w / 2.0 > ow / 2.0 {
+        nw - (ow - x - w) * sx - w2
+    } else { x * sx };
+    let y2 = if y + h / 2.0 > oh / 2.0 {
+        nh - (oh - y - h) * sy - h2
+    } else { y * sy };
+    (x2.clamp(0.0, (nw - w2).max(0.0)),
+     y2.clamp(0.0, (nh - h2).max(0.0)), w2, h2)
 }
