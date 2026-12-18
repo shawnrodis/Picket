@@ -209,7 +209,7 @@ fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver
     use tray_icon::menu::{Menu, MenuItem};
     let menu = Menu::new();
     let _ = menu.append(&MenuItem::with_id("peek", "Peek", true, None));
-    let _ = menu.append(&MenuItem::with_id("toggle", "Hide / show fences", true, None));
+    let _ = menu.append(&MenuItem::with_id("toggle", "Hide / show pickets", true, None));
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit Picket", true, None));
     let rgba = include_bytes!("../assets/icon2-32.rgba").to_vec();
@@ -257,7 +257,7 @@ impl eframe::App for App {
                 }
                 win::DesktopEvent::CreateRect(x, y, w, h) => {
                     if self.cfg.create_gesture {
-                        let mut f = Fence::group("New fence", x, y, w, h);
+                        let mut f = Fence::group("New picket", x, y, w, h);
                         f.page = self.cfg.page;
                         self.editing_title = Some(f.id);
                         self.edit_text = f.title.clone();
@@ -448,7 +448,7 @@ impl App {
             } else {
                 egui::WindowLevel::AlwaysOnBottom
             });
-        let vid = egui::ViewportId::from_hash_of(("fence", fence.id));
+        let vid = egui::ViewportId::from_hash_of(("picket", fence.id));
         let mut action = FenceAction::default();
         ctx.show_viewport_immediate(vid, builder, |ui, _class| {
             action = self.fence_ui(ui, &fence, dt, expanded);
@@ -523,7 +523,7 @@ impl App {
                 egui::Stroke::new(1.6, egui::Color32::from_white_alpha(200)));
         }
         burger_resp.context_menu(|ui| {
-            if ui.button("Rename fence").clicked() {
+            if ui.button("Rename picket").clicked() {
                 self.editing_title = Some(fence.id);
                 self.edit_text = fence.title.clone();
                 ui.close();
@@ -586,7 +586,7 @@ impl App {
             self.edit_text = fence.title.clone();
         }
         title_resp.context_menu(|ui| {
-            if ui.button("Rename fence").clicked() {
+            if ui.button("Rename picket").clicked() {
                 self.editing_title = Some(fence.id);
                 self.edit_text = fence.title.clone();
                 ui.close();
@@ -638,7 +638,7 @@ impl App {
             if self.cfg.tabs_enabled && ui.button("Add tab (group)").clicked() {
                 act.add_tab = true; ui.close();
             }
-            if ui.button("Delete fence").clicked() { act.delete = true; ui.close(); }
+            if ui.button("Delete picket").clicked() { act.delete = true; ui.close(); }
             ui.separator();
             if ui.button("Configure Picket...").clicked() {
                 act.configure = true; ui.close();
@@ -1109,12 +1109,12 @@ impl App {
         // Fences-style settings: left sidebar tabs.
         const TABS: [(&str, &str, &str); 11] = [
             ("Welcome", "", "Group icons on your desktop, access folders from your desktop, and scroll them smoothly."),
-            ("Personalization", "", "Customize your fence groups' background color & style."),
+            ("Personalization", "", "Customize your picket groups' background color & style."),
             ("Folder Portals", "", "Access the contents of any folder directly from the desktop."),
-            ("Peek", "", "Bring fences to the top instantly with hotkeys."),
+            ("Peek", "", "Bring pickets to the top instantly with hotkeys."),
             ("Hide", "", "Quickly hide & show desktop icons by double-clicking blank space."),
-            ("Rollup", "", "Collapse a fence into its titlebar; hover to reveal."),
-            ("Tabs", "", "Combine multiple fence groups into one tabbed group."),
+            ("Rollup", "", "Collapse a picket into its titlebar; hover to reveal."),
+            ("Tabs", "", "Combine multiple picket groups into one tabbed group."),
             ("Pages", "", "Multiple screens of icons, like pages on a phone."),
             ("Rules", "", "Automatically sort icons into groups by type, name, or criteria."),
             ("Layout", "", "Backups, snapping, and layout settings."),
@@ -1197,12 +1197,12 @@ impl App {
         ui.strong("Getting started");
         ui.label("• Draw a rectangle on your desktop holding left + right \
                   mouse to create a fence.");
-        ui.label("• Mouse over a fence title and click to rename it.");
+        ui.label("• Mouse over a picket title and click to rename it.");
         ui.label("• Drag a fence by its titlebar; drag any edge or corner \
                   to resize.");
         ui.label("• Right-click a fence title for Rename, View, Sort by, \
                   and Configure.");
-        ui.label("• Drag icons between fences, or out to the desktop.");
+        ui.label("• Drag icons between pickets, or out to the desktop.");
         ui.add_space(8.0);
         ui.strong("Basic options");
         let mut enabled = !self.cfg.hidden;
@@ -1211,15 +1211,15 @@ impl App {
             self.dirty = true;
         }
         Self::check(ui, &mut self.cfg.create_gesture, &mut self.dirty,
-            "Create fences by drawing with left + right mouse");
+            "Create pickets by drawing with left + right mouse");
         let mut hide_icons = self.cfg.hide_desktop_icons;
         if ui.checkbox(&mut hide_icons,
-            "Hide desktop icons (icons live in fences)").changed() {
+            "Hide desktop icons (icons live in pickets)").changed() {
             self.cfg.hide_desktop_icons = hide_icons;
             self.dirty = true;
         }
         Self::check(ui, &mut self.cfg.win_d_hide, &mut self.dirty,
-            "Win+D hides/shows fences instantly");
+            "Win+D hides/shows pickets instantly");
         // Obvious import path: if a Fences backup exists, offer it
         // right here (first launch or leftover starter layout).
         if import::has_backup() {
@@ -1258,7 +1258,7 @@ impl App {
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Hide / show fences").clicked() {
+            if ui.button("Hide / show pickets").clicked() {
                 self.cfg.hidden = !self.cfg.hidden;
                 self.dirty = true;
             }
@@ -1273,7 +1273,7 @@ impl App {
     }
 
     fn tab_personalization(&mut self, ui: &mut egui::Ui) {
-        ui.label("Customize your fence groups' background color & style.");
+        ui.label("Customize your picket groups' background color & style.");
         ui.add_space(8.0);
         ui.strong("Background color");
         let mut tint = egui::Color32::from_rgb(
@@ -1300,7 +1300,7 @@ impl App {
         Self::check(ui, &mut self.cfg.hide_scrollbars, &mut self.dirty,
             "Hide scrollbars until mouseover");
         Self::check(ui, &mut self.cfg.fade_until_mouseover, &mut self.dirty,
-            "Fade fences until mouseover");
+            "Fade pickets until mouseover");
         Self::check(ui, &mut self.cfg.blur_background, &mut self.dirty,
             "Blur / frosted background");
         Self::check(ui, &mut self.cfg.light_theme, &mut self.dirty,
@@ -1341,14 +1341,14 @@ impl App {
         Self::check(ui, &mut self.cfg.inherit_portal_view, &mut self.dirty,
             "Inherit view mode from parent");
         ui.add_space(8.0);
-        ui.strong("Fences");
+        ui.strong("Pickets");
         for f in self.cfg.fences.clone() {
             ui.label(format!("{} — {}x{} at {},{}",
                 f.title, f.w as i32, f.h as i32, f.x as i32, f.y as i32));
         }
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.new_fence_title);
-            if ui.button("Add group fence").clicked()
+            if ui.button("Add group picket").clicked()
                 && !self.new_fence_title.is_empty() {
                 let t = std::mem::take(&mut self.new_fence_title);
                 let mut f = Fence::group(&t, 120.0, 120.0, 520.0, 380.0);
@@ -1369,12 +1369,12 @@ impl App {
         ui.add_space(8.0);
         ui.strong("Hot corner");
         Self::check(ui, &mut self.cfg.peek_hot_corner, &mut self.dirty,
-            "Show fences by clicking the lower right corner of your screen");
+            "Show pickets by clicking the lower right corner of your screen");
         ui.add_space(8.0);
         ui.strong("Hot keys");
-        Self::check(ui, &mut self.cfg.peek_hotkeys, &mut self.dirty, "Show fences with hotkeys");
-        ui.label("Show fences (toggle):        Win + Space");
-        ui.label("Show fences (press & hold):  Win + Control + Space");
+        Self::check(ui, &mut self.cfg.peek_hotkeys, &mut self.dirty, "Show pickets with hotkeys");
+        ui.label("Show pickets (toggle):        Win + Space");
+        ui.label("Show pickets (press & hold):  Win + Control + Space");
     }
 
     fn tab_hide(&mut self, ui: &mut egui::Ui) {
@@ -1383,30 +1383,30 @@ impl App {
         ui.add_space(8.0);
         ui.strong("Settings");
         Self::check(ui, &mut self.cfg.quick_hide_enabled, &mut self.dirty, "Enabled");
-        ui.label("Hide all desktop icons and fence groups");
+        ui.label("Hide all desktop icons and picket groups");
     }
 
     fn tab_rollup(&mut self, ui: &mut egui::Ui) {
         ui.label("Collapse a fence into its titlebar to keep your icons \
                   tucked away. Rolled-up fences expand on mouseover.");
         ui.add_space(8.0);
-        ui.label("• Double-click a fence titlebar to roll it up");
-        ui.label("• Fences at the top edge of the screen start rolled up");
+        ui.label("• Double-click a picket titlebar to roll it up");
+        ui.label("• Pickets at the top edge of the screen start rolled up");
         ui.label("• Move mouse over the titlebar to reveal");
         ui.add_space(8.0);
         ui.strong("Settings");
         Self::check(ui, &mut self.cfg.rollup_enabled, &mut self.dirty, "Enabled");
         Self::check(ui, &mut self.cfg.rollup_double_click, &mut self.dirty,
-            "Double-click fence titlebar to enable/disable roll-up");
+            "Double-click picket titlebar to enable/disable roll-up");
         Self::check(ui, &mut self.cfg.rollup_edge_dock, &mut self.dirty,
-            "Roll up fence groups placed on edge of screen");
+            "Roll up picket groups placed on edge of screen");
     }
 
     fn tab_tabs(&mut self, ui: &mut egui::Ui) {
         ui.label("Tabs help keep your desktop tidy, organized and \
                   quickly accessible.");
         ui.add_space(8.0);
-        ui.label("• Right-click a fence title and choose Add tab");
+        ui.label("• Right-click a picket title and choose Add tab");
         ui.add_space(8.0);
         ui.strong("Settings");
         Self::check(ui, &mut self.cfg.tabs_enabled, &mut self.dirty, "Enable creating new tabs");
@@ -1461,7 +1461,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("Icons whose name contains:");
             ui.text_edit_singleline(&mut self.rule_name);
-            ui.label("go to fence:");
+            ui.label("go to picket:");
             ui.text_edit_singleline(&mut self.rule_fence);
             if ui.button("Add rule").clicked()
                 && !self.rule_name.is_empty() && !self.rule_fence.is_empty() {
@@ -1522,10 +1522,10 @@ impl App {
                 }
             }
         }
-        if ui.button("Clear all fences (fresh start)").clicked() {
+        if ui.button("Clear all pickets (fresh start)").clicked() {
             self.cfg.fences.clear();
             self.dirty = true;
-            self.status = "All fences cleared.".into();
+            self.status = "All pickets cleared.".into();
         }
         ui.add_space(8.0);
         ui.strong("Group spacing & layout snapping");
@@ -1546,7 +1546,7 @@ impl App {
         ui.add_space(8.0);
         ui.strong("Icon spacing");
         Self::check(ui, &mut self.cfg.icon_spacing_same, &mut self.dirty,
-            "Use same spacing inside and outside of fence groups");
+            "Use same spacing inside and outside of picket groups");
     }
 
     fn tab_about(&mut self, ui: &mut egui::Ui) {

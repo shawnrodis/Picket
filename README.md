@@ -3,7 +3,7 @@
 <img src="assets/icon2.png" width="96" alt="Picket icon">
 
 Desktop icon groups for Windows, with smooth scrolling. I used
-Stardock Fences for years and my only real complaint was the scroll
+Stardock Pickets for years and my only real complaint was the scroll
 — stepped and janky on a high-refresh monitor. Picket scrolls like
 it should: pixel-smooth with momentum, paced by your display.
 
@@ -11,9 +11,9 @@ Free and open source (GPL-3.0).
 
 ## What it does
 
-- Fences pinned to the desktop, with titles, tabs, and pages
+- Pickets pinned to the desktop, with titles, tabs, and pages
 - Folder portals (live view of a folder)
-- Rules that route new desktop icons into fences by type, name,
+- Rules that route new desktop icons into pickets by type, name,
   target, time, or size
 - Rollup, peek (Win+Space), optional quick-hide
 - Drag to move with snapping, drag the corner to resize
@@ -30,7 +30,7 @@ and run it. Unsigned personal project — SmartScreen may warn
 ("More info" -> "Run anyway").
 
 First run: open Settings, hit "Import from a backup file"
-to bring your fences over, or add your own.
+to bring your pickets over, or add your own.
 
 ## Donations
 
