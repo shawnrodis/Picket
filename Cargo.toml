@@ -31,3 +31,9 @@ tray-icon = "0.19"
 
 [profile.release]
 opt-level = 2
+
+[patch.crates-io]
+# Vendored winit 0.30.13 + Win11 WM_DPICHANGED suggested-rect fix
+# (upstream winit#4341). Fixes settings window glitching/growing when
+# dragged between mixed-DPI monitors. See vendor/winit/TUYA-PATCH-README.md.
+winit = { path = "vendor/winit" }

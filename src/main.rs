@@ -101,6 +101,7 @@ struct App {
     peek_key_was_down: bool,
     hover_expanded: HashSet<u64>,
     hover_seen: HashMap<u64, Instant>,
+    anim_h: HashMap<u64, f32>,
     settings_tab: &'static str,
     selected: Option<PathBuf>,
     editing_title: Option<u64>,
@@ -150,6 +151,7 @@ impl App {
             peek_key_was_down: false,
             hover_expanded: HashSet::new(),
             hover_seen: HashMap::new(),
+            anim_h: HashMap::new(),
             settings_tab: "Welcome",
             selected: None,
             editing_title: None,
@@ -395,7 +397,13 @@ impl App {
         let fence = self.cfg.fences[idx].clone();
         let expanded = !fence.rolled_up || !self.cfg.rollup_enabled
             || self.hover_expanded.contains(&fence.id);
-        let height = if expanded { fence.h } else { 34.0 };
+        let target_h = if expanded { fence.h } else { 34.0 };
+        let cur = self.anim_h.entry(fence.id).or_insert(target_h);
+        let k = 1.0 - (-dt / 0.09).exp();
+        *cur += (target_h - *cur) * k;
+        if (target_h - *cur).abs() < 1.0 { *cur = target_h; }
+        else { ctx.request_repaint(); }
+        let height = *cur;
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("Picket fence {}", fence.id))
             .with_position([fence.x, fence.y])
@@ -686,15 +694,17 @@ impl App {
             }
         }
         let icon = fence.icon_size.unwrap_or(self.cfg.icon_size);
-        let (cell_w, cell_h) = if fence.list_view {
-            ((rect.width() - 12.0).max(160.0), 26.0)
-        } else {
-            ((icon + 56.0).max(96.0), icon + 50.0)
-        };
         let view = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + 6.0, top),
-            egui::pos2(rect.max.x - 6.0, rect.max.y - 6.0));
-        let cols = ((view.width() / cell_w).floor() as usize).max(1);
+            egui::pos2(rect.min.x + 10.0, top),
+            egui::pos2(rect.max.x - 10.0, rect.max.y - 8.0));
+        let cols = if fence.list_view { 1 } else {
+            ((view.width() / (icon + 56.0).max(96.0)).floor() as usize).max(1)
+        };
+        let (cell_w, cell_h) = if fence.list_view {
+            (view.width(), 26.0)
+        } else {
+            (view.width() / cols as f32, icon + 50.0)
+        };
         let rows = items.len().div_ceil(cols);
         let content_h = rows as f32 * cell_h;
         let hovered = ui.rect_contains_pointer(view);
@@ -774,9 +784,9 @@ impl App {
                 },
             );
             job.wrap = egui::text::TextWrapping {
-                max_width: cell_w - 8.0,
+                max_width: cell_w - 12.0,
                 max_rows: 2,
-                break_anywhere: false,
+                break_anywhere: true,
                 overflow_character: Some('~'),
             };
             job.halign = if fence.list_view { egui::Align::LEFT }
