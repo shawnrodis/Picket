@@ -209,7 +209,7 @@ pub struct Fence {
 impl Default for Fence {
     fn default() -> Self {
         Self { id: 0, title: String::new(), x: 0.0, y: 0.0, w: 400.0, h: 300.0,
-               page: 0, rolled_up: false, tabs: vec![], active_tab: 0,
+               page: 0, rolled_up: true, // all fences start closed; hover expands, pin open is user action tabs: vec![], active_tab: 0,
                sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None }
     }
 }
@@ -218,11 +218,11 @@ pub fn next_id() -> u64 { NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Rela
 
 impl Fence {
     pub fn portal(title: &str, path: PathBuf, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: false,
+        Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: true, // all fences start closed; hover expands, pin open is user action
                tabs: vec![Tab { title: title.into(), kind: FenceKind::Portal { path } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None }
     }
     pub fn group(title: &str, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: false,
+        Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: true, // all fences start closed; hover expands, pin open is user action
                tabs: vec![Tab { title: title.into(), kind: FenceKind::Group { items: vec![] } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None }
     }
     pub fn kind(&self) -> &FenceKind {

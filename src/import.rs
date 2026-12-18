@@ -82,7 +82,13 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
         };
         fence.title = title;
         // Edge-docked fences start rolled up, expand on hover.
-        if fence.y <= 64.0 { fence.rolled_up = true; }
+        fence.rolled_up = true; // all imported fences start closed
+        // Cap imported rects to a sane monitor size (Fences
+        // coords can be in a different DPI space).
+        fence.w = fence.w.clamp(180.0, 1400.0);
+        fence.h = fence.h.clamp(120.0, 1000.0);
+        fence.x = fence.x.clamp(0.0, 3840.0);
+        fence.y = fence.y.clamp(0.0, 2160.0);
         fences.push(fence);
     }
     if fences.is_empty() {
