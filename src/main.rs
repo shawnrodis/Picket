@@ -20,6 +20,12 @@ fn main() -> eframe::Result {
                 width: 64,
                 height: 64,
             })
+            // Transparent root: eframe's wgpu integration reads
+            // transparent-backbuffer support from the ROOT viewport
+            // only. Without this, fence viewports got an opaque
+            // alpha mode and rendered solid black. Settings panel
+            // fills its own background, so it stays opaque-looking.
+            .with_transparent(true)
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([720.0, 520.0]),
         // Wgpu, not the default Glow renderer: Homestead learned
@@ -434,9 +440,12 @@ impl App {
         if (target_h - *cur).abs() < 1.0 { *cur = target_h; }
         else { ctx.request_repaint(); }
         let height = *cur;
-        let builder = egui::ViewportBuilder::default()
-            .with_title(format!("Picket fence {}", fence.id))
-            .with_position([fence.x, fence.y])
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(format!("Picket fence {}", fence.id));
+        if self.dragging_fence != Some(fence.id) {
+            builder = builder.with_position([fence.x, fence.y]);
+        }
+        let builder = builder
             .with_inner_size([fence.w, height])
             .with_decorations(false)
             .with_transparent(true)
@@ -574,9 +583,22 @@ impl App {
         if x_resp.clicked() { act.delete = true; }
         if title_resp.drag_started() {
             self.dragging_fence = Some(fence.id);
+            // OS window drag (WM_NCLBUTTONDOWN/HTCAPTION via
+            // winit): the OS moves the window with the pointer.
+            // Per-frame drag_delta + SetWindowPos fed back on
+            // itself (window moves -> pointer-relative delta
+            // flips) and wobbled.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        if title_resp.dragged() {
-            act.move_by = title_resp.drag_delta();
+        // Sync stored position from the real window rect (the OS
+        // owns it during drag); snap once the pointer releases.
+        if let Some(outer) = ui.input(|i| i.viewport().outer_rect) {
+            act.sync_pos = Some(outer.min);
+        }
+        if self.dragging_fence == Some(fence.id)
+            && !ui.input(|i| i.pointer.primary_down()) {
+            self.dragging_fence = None;
+            act.snap = true;
         }
         if title_resp.double_clicked() && self.cfg.rollup_double_click {
             act.toggle_rollup = true;
@@ -754,11 +776,8 @@ impl App {
         let painter = ui.painter().with_clip_rect(view);
         for (i, path) in items.iter().enumerate() {
             let (col, row) = (i % cols, i / cols);
-            let pos = egui::pos2(
-                view.min.x + col as f32 * cell_w,
-                view.min.y + row as f32 * cell_h - offset);
-            if pos.y + cell_h < view.min.y || pos.y > view.max.y { continue; }
-            let cell = egui::Rect::from_min_size(pos, egui::vec2(cell_w, cell_h));
+            let cell = grid_cell(view, col, row, cell_w, cell_h, offset);
+            if cell.max.y < view.min.y || cell.min.y > view.max.y { continue; }
             let resp = ui.interact(cell, ui.id().with(("item", i)),
                 egui::Sense::click_and_drag());
             if self.selected.as_deref() == Some(path.as_path()) {
@@ -826,7 +845,9 @@ impl App {
                 if fence.list_view {
                     egui::pos2(cell.min.x + 30.0, cell.center().y - 7.0)
                 } else {
-                    egui::pos2(cell.min.x + 8.0, // halign centers within wrap width
+                    // halign=Center: galley is centered ON this
+                    // point, so anchor at the cell center.
+                    egui::pos2(cell.center().x,
                                cell.min.y + icon + 6.0)
                 },
                 galley,
@@ -989,23 +1010,29 @@ impl App {
             f.active_tab = f.tabs.len() - 1;
             self.dirty = true;
         }
-        if act.move_by != egui::Vec2::ZERO {
-            f.x += act.move_by.x;
-            f.y += act.move_by.y;
-            // Snap to screen origin and other fence edges (10 px).
-            if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
-            for cand in [0.0] {
-                if (f.x - cand).abs() < 10.0 { f.x = cand; }
-                if (f.y - cand).abs() < 10.0 { f.y = cand; }
+        if let Some(pos) = act.sync_pos {
+            if (f.x - pos.x).abs() > 0.5 || (f.y - pos.y).abs() > 0.5 {
+                f.x = pos.x;
+                f.y = pos.y;
+                self.dirty = true;
             }
-            for (ox, oy, ow, oh) in others {
-                for cand in [ox, ox + ow, ox - f.w, ox + ow - f.w] {
+        }
+        if act.snap {
+            // Snap to screen origin and other fence edges (10 px),
+            // once, when the OS drag ends.
+            if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
+                for cand in [0.0] {
                     if (f.x - cand).abs() < 10.0 { f.x = cand; }
-                }
-                for cand in [oy, oy + oh, oy - f.h, oy + oh - f.h] {
                     if (f.y - cand).abs() < 10.0 { f.y = cand; }
                 }
-            }
+                for (ox, oy, ow, oh) in others {
+                    for cand in [ox, ox + ow, ox - f.w, ox + ow - f.w] {
+                        if (f.x - cand).abs() < 10.0 { f.x = cand; }
+                    }
+                    for cand in [oy, oy + oh, oy - f.h, oy + oh - f.h] {
+                        if (f.y - cand).abs() < 10.0 { f.y = cand; }
+                    }
+                }
             }
             self.dirty = true;
         }
@@ -1614,7 +1641,8 @@ impl App {
 
 #[derive(Default)]
 struct FenceAction {
-    move_by: egui::Vec2,
+    sync_pos: Option<egui::Pos2>,
+    snap: bool,
     resize_edge: Option<(i8, i8, egui::Vec2)>,
     toggle_rollup: bool,
     delete: bool,
@@ -1630,6 +1658,17 @@ struct FenceAction {
     detach_tab: Option<usize>,
     dropped: Vec<PathBuf>,
     list_view: Option<bool>,
+}
+
+/// Cell rect for (col,row) in the icon grid. Origin is the
+/// view's top-left (already inset from the fence edge); scroll
+/// offset shifts rows up only, never columns.
+fn grid_cell(view: egui::Rect, col: usize, row: usize,
+             cell_w: f32, cell_h: f32, offset: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(view.min.x + col as f32 * cell_w,
+                   view.min.y + row as f32 * cell_h - offset),
+        egui::vec2(cell_w, cell_h))
 }
 
 fn display_name(p: &std::path::Path) -> String {
@@ -1711,5 +1750,37 @@ fn migrate(cfg: &mut Config) {
     // First build's 0.55 read as opaque black; Fences is lighter.
     if (cfg.opacity - 0.55).abs() < 0.001 {
         cfg.opacity = 0.38;
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::grid_cell;
+
+    #[test]
+    fn first_column_inside_view() {
+        // Fence 1000 wide, view inset 10 each side, 10 cols.
+        let view = egui::Rect::from_min_max(
+            egui::pos2(10.0, 32.0), egui::pos2(990.0, 600.0));
+        let cell_w = view.width() / 10.0;
+        for col in 0..10 {
+            let c = grid_cell(view, col, 0, cell_w, 90.0, 0.0);
+            assert!(c.min.x >= view.min.x, "col {col} starts left of view");
+            assert!(c.max.x <= view.max.x + 0.01, "col {col} past view");
+            // Label anchor (cell center) inside the view.
+            assert!(c.center().x > view.min.x && c.center().x < view.max.x);
+        }
+        let first = grid_cell(view, 0, 0, cell_w, 90.0, 0.0);
+        assert_eq!(first.min.x, view.min.x);
+    }
+
+    #[test]
+    fn scroll_offset_never_shifts_columns() {
+        let view = egui::Rect::from_min_max(
+            egui::pos2(10.0, 32.0), egui::pos2(990.0, 600.0));
+        let a = grid_cell(view, 0, 2, 98.0, 90.0, 0.0);
+        let b = grid_cell(view, 0, 2, 98.0, 90.0, 137.0);
+        assert_eq!(a.min.x, b.min.x);
+        assert_eq!(a.min.y - b.min.y, 137.0);
     }
 }
