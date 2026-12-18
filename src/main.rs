@@ -145,6 +145,7 @@ struct App {
     typeahead: String,
     typeahead_at: Option<Instant>,
     typeahead_fence: Option<u64>,
+    fling_vel: f32,
     first_launch: bool,
     page_key_was_down: bool,
     portal_nav: HashMap<u64, PathBuf>,
@@ -206,6 +207,7 @@ impl App {
             typeahead: String::new(),
             typeahead_at: None,
             typeahead_fence: None,
+            fling_vel: 0.0,
             first_launch,
             page_key_was_down: false,
             portal_nav: HashMap::new(),
@@ -680,7 +682,14 @@ impl App {
             self.dragging_fence = None;
             act.snap = true;
         }
-        if title_resp.double_clicked() && self.cfg.rollup_double_click {
+        // Touch tap on titlebar toggles open/closed.
+        let touch_tap = ui.input(|i| i.events.iter().any(|e| matches!(e,
+            egui::Event::Touch { phase: egui::TouchPhase::End, pos, .. }
+            if title_rect.contains(*pos))));
+        if touch_tap {
+            act.toggle_rollup = true;
+            if fence.rolled_up { self.hover_expanded.insert(fence.id); }
+        } else if title_resp.double_clicked() && self.cfg.rollup_double_click {
             act.toggle_rollup = true;
         } else if title_resp.clicked() {
             // Click the title to rename, like Fences.
@@ -899,6 +908,27 @@ impl App {
             (scroll.offset, scroll.max)
         };
 
+        // Touch/mouse drag on grid scrolls with fling momentum
+        // (app-drawer feel for Moonlight/Parsec streaming).
+        {
+            let drag = ui.interact(view, ui.id().with("grid-drag"),
+                egui::Sense::drag());
+            if drag.dragged() {
+                let dy = drag.drag_delta().y;
+                let scroll = self.scrolls.entry(fence.id).or_default();
+                scroll.max = scroll_max;
+                scroll.jump_to(scroll.offset - dy);
+                self.fling_vel = -dy / dt.max(0.001);
+            }
+            if drag.drag_stopped() && self.fling_vel.abs() > 50.0 {
+                let scroll = self.scrolls.entry(fence.id).or_default();
+                scroll.max = scroll_max;
+                scroll.target = (scroll.offset + self.fling_vel * 0.35)
+                    .clamp(0.0, scroll_max);
+                self.fling_vel = 0.0;
+                ui.ctx().request_repaint();
+            }
+        }
         let painter = ui.painter().with_clip_rect(view);
         for (i, path) in items.iter().enumerate() {
             let (col, row) = (i % cols, i / cols);
