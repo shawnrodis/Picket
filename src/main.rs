@@ -120,6 +120,8 @@ struct App {
     status: String,
     peek_until: Option<Instant>,
     show_settings: bool,
+    settings_visible: bool,
+    quitting: bool,
     new_fence_title: String,
     new_portal_path: String,
     rule_name: String,
@@ -197,6 +199,8 @@ impl App {
             status: String::new(),
             peek_until: None,
             show_settings: true,
+            settings_visible: true,
+            quitting: false,
             new_fence_title: String::new(),
             new_portal_path: String::new(),
             rule_name: String::new(),
@@ -279,6 +283,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Settings X hides to tray; pickets stay. Only tray
+        // Quit (or the updater) actually exits.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_settings = false;
+        }
         let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0001, 0.1);
         self.last_frame = Instant::now();
 
@@ -341,7 +351,8 @@ impl eframe::App for App {
                     "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
                     "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
                     "settings" => self.show_settings = true,
-                    "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    "quit" => { self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     _ => {}
                 }
             }
@@ -468,8 +479,13 @@ impl eframe::App for App {
         // Settings in the root window.
         self.apply_visuals(&ctx);
         egui::CentralPanel::default().show(ui, |ui| self.settings_ui(ui));
-        if !self.show_settings {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if self.show_settings != self.settings_visible {
+            self.settings_visible = self.show_settings;
+            ctx.send_viewport_cmd(
+                egui::ViewportCommand::Visible(self.show_settings));
+            if self.show_settings {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
         self.save();
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -1859,8 +1875,8 @@ impl App {
                 ui.label(if u.is_newer { format!("Update available: {}", u.tag) } else { "Patched build available".into() });
                 if ui.button("Update now").clicked() {
                     match updater::download_and_install(&u) {
-                        Ok(()) => ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(()) => { self.quitting = true; ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Close); }
                         Err(e) => self.status = e,
                     }
                 }
@@ -1876,8 +1892,8 @@ impl App {
                     Some(u) => {
                         let u = u.clone();
                         match updater::download_and_install(&u) {
-                            Ok(()) => ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::Close),
+                            Ok(()) => { self.quitting = true; ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Close); }
                             Err(e) => self.status = e,
                         }
                     }
