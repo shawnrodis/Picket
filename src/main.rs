@@ -138,6 +138,10 @@ struct App {
     drag_item: Option<(u64, PathBuf)>,
     pending_fences: Vec<Fence>,
     dragging_fence: Option<u64>,
+    menu_open: Option<u64>,
+    typeahead: String,
+    typeahead_at: Option<Instant>,
+    typeahead_fence: Option<u64>,
     first_launch: bool,
     page_key_was_down: bool,
     portal_nav: HashMap<u64, PathBuf>,
@@ -195,6 +199,10 @@ impl App {
             drag_item: None,
             pending_fences: Vec::new(),
             dragging_fence: None,
+            menu_open: None,
+            typeahead: String::new(),
+            typeahead_at: None,
+            typeahead_fence: None,
             first_launch,
             page_key_was_down: false,
             portal_nav: HashMap::new(),
@@ -579,10 +587,45 @@ impl App {
             }
         });
         if burger_resp.clicked() {
-            // egui context menus open on right-click; synthesize by
-            // treating click as rename shortcut is confusing, so
-            // click opens settings for this fence instead.
-            act.configure = true;
+            self.menu_open = if self.menu_open == Some(fence.id) {
+                None
+            } else { Some(fence.id) };
+        }
+        if self.menu_open == Some(fence.id) {
+            let pos = rect.min + egui::vec2(4.0, 32.0);
+            egui::Area::new(ui.id().with("burger-menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(170.0);
+                        if ui.button("Rename picket").clicked() {
+                            self.editing_title = Some(fence.id);
+                            self.edit_text = fence.title.clone();
+                            self.menu_open = None;
+                        }
+                        if ui.button(if fence.rolled_up { "Unroll" }
+                                     else { "Roll up" }).clicked() {
+                            act.toggle_rollup = true;
+                            self.menu_open = None;
+                        }
+                        if ui.button("Configure Picket...").clicked() {
+                            act.configure = true;
+                            self.menu_open = None;
+                        }
+                        if ui.button("Delete picket").clicked() {
+                            act.delete = true;
+                            self.menu_open = None;
+                        }
+                    });
+                });
+            if ui.input(|i| i.pointer.primary_pressed())
+                && !burger_resp.hovered()
+                && ui.input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| p.x > rect.min.x + 190.0
+                                  || p.y > rect.min.y + 170.0) {
+                self.menu_open = None;
+            }
         }
         let x_rect = egui::Rect::from_min_size(
             egui::pos2(rect.max.x - 26.0, rect.min.y), egui::vec2(26.0, 30.0));
@@ -776,6 +819,54 @@ impl App {
         };
         let rows = items.len().div_ceil(cols);
         let content_h = rows as f32 * cell_h + 8.0; // bottom padding
+        // Type-ahead: typing jumps selection+scroll to first item
+        // with that prefix; same letter cycles; buffer resets ~1 s.
+        {
+            let typed: String = ui.input(|i| i.events.iter().filter_map(|e| {
+                if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }
+            }).collect());
+            let focused = ui.rect_contains_pointer(rect)
+                || self.selected.as_ref().is_some_and(|sel| items.contains(sel));
+            if focused && !typed.is_empty()
+                && self.editing_title.is_none() {
+                let now = Instant::now();
+                if self.typeahead_fence != Some(fence.id)
+                    || self.typeahead_at.is_none_or(|t| {
+                        now.duration_since(t) > Duration::from_millis(1000)
+                    }) {
+                    self.typeahead.clear();
+                }
+                self.typeahead_fence = Some(fence.id);
+                self.typeahead_at = Some(now);
+                for ch in typed.chars().filter(|c| c.is_alphanumeric()) {
+                    let c = ch.to_ascii_lowercase();
+                    // Repeated same letter cycles single-letter.
+                    let prefix = if self.typeahead.len() == 1
+                        && self.typeahead.starts_with(c) {
+                        c.to_string()
+                    } else {
+                        self.typeahead.push(c);
+                        self.typeahead.clone()
+                    };
+                    let cur = self.selected.as_ref()
+                        .and_then(|sel| items.iter().position(|p| p == sel));
+                    let start = if prefix.len() == 1 {
+                        cur.map(|i| i + 1).unwrap_or(0)
+                    } else { 0 };
+                    let found = (0..items.len()).map(|k| (start + k) % items.len())
+                        .find(|&i| display_name(&items[i])
+                            .to_lowercase().starts_with(&prefix));
+                    if let Some(i) = found {
+                        self.selected = Some(items[i].clone());
+                        let row = (i / cols) as f32;
+                        let scroll = self.scrolls.entry(fence.id).or_default();
+                        scroll.max = (content_h - view.height()).max(0.0);
+                        scroll.target = (row * cell_h).clamp(0.0, scroll.max);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
         let hovered = ui.rect_contains_pointer(view);
         let (offset, scroll_max) = {
             let scroll = self.scrolls.entry(fence.id).or_default();
