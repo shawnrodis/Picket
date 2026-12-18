@@ -1,0 +1,139 @@
+//! Import a Stardock Fences layout.
+//!
+//! Backups live in %APPDATA%\Stardock\Fences\Backups as XML
+//! (DailySnapshot*.xml). Groups and Icons are arrays of
+//! pipe-delimited strings:
+//!   group: id|x|y|w|h|0|Title` |\\.\DISPLAY1` |mx|my|mw|mh|0|0|255|0|PortalPath` |...
+//!   icons: alternating path / "groupid|x|y|..." pairs.
+use crate::model::{Config, Fence, FenceKind, Tab};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub struct ImportReport {
+    pub fences: Vec<Fence>,
+    pub notes: Vec<String>,
+}
+
+pub fn fences_backup_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_default().join("Stardock").join("Fences").join("Backups")
+}
+
+fn xml_strings(section: &str, xml: &str) -> Vec<String> {
+    // <Section><ArrayOfString><string>..</string>..</ArrayOfString></Section>
+    let mut out = Vec::new();
+    let Some(start) = xml.find(&format!("<{section}>")) else { return out };
+    let rest = &xml[start..];
+    let end = rest.find(&format!("</{section}>")).unwrap_or(rest.len());
+    let body = &rest[..end];
+    let mut s = body;
+    while let Some(a) = s.find("<string>") {
+        let after = &s[a + 8..];
+        let Some(b) = after.find("</string>") else { break };
+        out.push(unescape(&after[..b]));
+        s = &after[b + 9..];
+    }
+    out
+}
+fn unescape(s: &str) -> String {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'")
+}
+fn field<'a>(f: &[&'a str], i: usize) -> &'a str {
+    f.get(i).map(|s| s.trim().trim_end_matches('`').trim()).unwrap_or("")
+}
+fn num(f: &[&str], i: usize) -> f32 { field(f, i).parse().unwrap_or(0.0) }
+
+pub fn import_fences_xml(xml: &str) -> ImportReport {
+    let mut notes = Vec::new();
+    // icon membership: group id -> paths ordered by x then y
+    let icon_strs = xml_strings("Icons", xml);
+    let mut members: HashMap<String, Vec<(f32, f32, PathBuf)>> = HashMap::new();
+    let mut i = 0;
+    while i + 1 < icon_strs.len() {
+        let (path, data) = (&icon_strs[i], &icon_strs[i + 1]);
+        i += 2;
+        let f: Vec<&str> = data.split('|').collect();
+        if f.len() < 3 { continue; }
+        members.entry(field(&f, 0).to_string()).or_default()
+            .push((num(&f, 1), num(&f, 2), PathBuf::from(path.trim())));
+    }
+
+    let mut fences = Vec::new();
+    for g in xml_strings("Groups", xml) {
+        let f: Vec<&str> = g.split('|').collect();
+        if f.len() < 17 { continue; } // count/version string etc.
+        let (id, x, y, w, h) = (field(&f, 0), num(&f, 1), num(&f, 2), num(&f, 3), num(&f, 4));
+        let title = field(&f, 6).replace('`', "").trim().to_string();
+        if title.is_empty() || w < 40.0 || h < 30.0 { continue; }
+        let portal = field(&f, 16);
+        let mut fence = if !portal.is_empty() {
+            Fence::portal(&title, PathBuf::from(portal), x, y, w, h)
+        } else {
+            let mut items: Vec<(f32, f32, PathBuf)> =
+                members.remove(id).unwrap_or_default();
+            items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap()
+                .then(a.0.partial_cmp(&b.0).unwrap()));
+            let mut fence = Fence::group(&title, x, y, w, h);
+            fence.tabs = vec![Tab { title: title.clone(),
+                kind: FenceKind::Group { items: items.into_iter().map(|t| t.2).collect() } }];
+            fence
+        };
+        fence.title = title;
+        fences.push(fence);
+    }
+    if fences.is_empty() {
+        notes.push("No fences recognised in that backup. Pick a DailySnapshot XML from \
+                    %APPDATA%\\Stardock\\Fences\\Backups.".into());
+    } else {
+        notes.push(format!("Imported {} fence(s) from Fences backup.", fences.len()));
+    }
+    ImportReport { fences, notes }
+}
+
+/// Newest backup in the Fences Backups folder, if any.
+pub fn import_latest_backup() -> ImportReport {
+    let dir = fences_backup_dir();
+    let mut xmls: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|rd| rd.flatten().map(|e| e.path())
+            .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("xml")).unwrap_or(false))
+            .collect())
+        .unwrap_or_default();
+    xmls.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    match xmls.last().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(xml) => import_fences_xml(&xml),
+        None => ImportReport { fences: vec![], notes: vec![format!(
+            "No Fences backup found in {}.", dir.display())] },
+    }
+}
+
+pub fn apply_import(cfg: &mut Config, report: ImportReport) -> Vec<String> {
+    if !report.fences.is_empty() { cfg.fences = report.fences; }
+    report.notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn xml_parse() {
+        let xml = "<Groups><ArrayOfString><string>5</string>\
+            <string>7|1144|400|282|191|0|Browsers` |\\\\.\\DISPLAY1` |0|0|2560|1600|0|0|255|0|` |-1|0|1|0|0|{GUID} |</string>\
+            <string>38|665|10|431|672|0|W11-OS`(C:)` |\\\\.\\DISPLAY1` |0|0|2560|1440|0|0|255|0|C:\\` |-1|1|1|1|0|{GUID} |0|0|0|</string>\
+            </ArrayOfString></Groups>\
+            <Icons><ArrayOfString><string>C:\\Users\\x\\Desktop\\Chrome.lnk</string>\
+            <string>7|1171|402|27|2|0|0|0|\\\\.\\DISPLAY1|0|2147483647|30602251||0|0|0</string>\
+            </ArrayOfString></Icons>";
+        let r = import_fences_xml(xml);
+        assert_eq!(r.fences.len(), 2);
+        assert_eq!(r.fences[0].title, "Browsers");
+        assert_eq!((r.fences[0].x, r.fences[0].w), (1144.0, 282.0));
+        match r.fences[0].kind() {
+            FenceKind::Group { items } => assert_eq!(items.len(), 1),
+            _ => panic!("expected group"),
+        }
+        match r.fences[1].kind() {
+            FenceKind::Portal { path } => assert_eq!(path, &PathBuf::from("C:\\")),
+            _ => panic!("expected portal"),
+        }
+    }
+}

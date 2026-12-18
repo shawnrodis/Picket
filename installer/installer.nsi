@@ -1,0 +1,56 @@
+; Picket installer (NSIS 3.x), per-user, no admin needed.
+!define APP_NAME "Picket"
+!define APP_VERSION "0.1.0"
+!define APP_PUBLISHER "Shawn Rodis"
+!define APP_URL "https://github.com/shawnrodis/Picket"
+
+Name "${APP_NAME} ${APP_VERSION}"
+OutFile "Picket-Setup-v${APP_VERSION}.exe"
+InstallDir "$LOCALAPPDATA\Picket"
+RequestExecutionLevel user
+ShowInstDetails show
+
+!include "MUI2.nsh"
+!define MUI_ABORTWARNING
+!define MUI_ICON "..\assets\icon.ico"
+!define MUI_UNICON "..\assets\icon.ico"
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Picket.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch Picket"
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Section "Picket" SecApp
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  File "Picket.exe"
+  File "..\LICENSE"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "URLInfoAbout" "${APP_URL}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayIcon" "$INSTDIR\Picket.exe"
+  CreateDirectory "$SMPROGRAMS\Picket"
+  CreateShortcut "$SMPROGRAMS\Picket\Picket.lnk" "$INSTDIR\Picket.exe"
+  CreateShortcut "$SMPROGRAMS\Picket\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+  ; Start with Windows.
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket" "$\"$INSTDIR\Picket.exe$\""
+SectionEnd
+
+Section "Uninstall"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket"
+  Delete "$SMPROGRAMS\Picket\Picket.lnk"
+  Delete "$SMPROGRAMS\Picket\Uninstall.lnk"
+  RMDir "$SMPROGRAMS\Picket"
+  Delete "$INSTDIR\Picket.exe"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+SectionEnd
