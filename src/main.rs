@@ -1027,21 +1027,15 @@ impl App {
             }
         }
         if act.snap {
-            // Snap to screen origin and other fence edges (10 px),
-            // once, when the OS drag ends.
+            // Snap on release (OS drag owns the window live):
+            // screen edges/corners + adjacent picket edges,
+            // 12 px threshold, Shift disables.
             if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
-                for cand in [0.0] {
-                    if (f.x - cand).abs() < 10.0 { f.x = cand; }
-                    if (f.y - cand).abs() < 10.0 { f.y = cand; }
-                }
-                for (ox, oy, ow, oh) in others {
-                    for cand in [ox, ox + ow, ox - f.w, ox + ow - f.w] {
-                        if (f.x - cand).abs() < 10.0 { f.x = cand; }
-                    }
-                    for cand in [oy, oy + oh, oy - f.h, oy + oh - f.h] {
-                        if (f.y - cand).abs() < 10.0 { f.y = cand; }
-                    }
-                }
+                let (sw, sh) = win::screen_size();
+                let cur_h = if f.rolled_up { 34.0 } else { f.h };
+                let (nx, ny) = snap_pos(f.x, f.y, f.w, cur_h,
+                    sw as f32, sh as f32, &others);
+                f.x = nx; f.y = ny;
             }
             self.dirty = true;
         }
@@ -1768,10 +1762,43 @@ fn migrate(cfg: &mut Config) {
     }
 }
 
+
+/// Snap a picket position to screen edges/corners and adjacent
+/// picket edges within 12 px. Pure for testing.
+fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
+            others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    const T: f32 = 12.0;
+    let mut xs = vec![0.0, sw - w];
+    let mut ys = vec![0.0, sh - h];
+    for (ox, oy, ow, oh) in others {
+        xs.extend([*ox, ox + ow, ox - w, ox + ow - w]);
+        ys.extend([*oy, oy + oh, oy - h, oy + oh - h]);
+    }
+    let snap = |v: f32, cands: &[f32]| cands.iter().copied()
+        .filter(|c| (v - c).abs() <= T)
+        .min_by(|a, b| (v - a).abs().partial_cmp(&(v - b).abs()).unwrap())
+        .unwrap_or(v);
+    (snap(x, &xs), snap(y, &ys))
+}
+
 #[cfg(test)]
 mod grid_tests {
-    use super::grid_cell;
+    use super::{grid_cell, snap_pos};
 
+    #[test]
+    fn snap_edges_and_neighbors() {
+        // screen corner
+        assert_eq!(snap_pos(8.0, 5.0, 300.0, 34.0, 2560.0, 1440.0, &[]), (0.0, 0.0));
+        // right/bottom screen edge
+        assert_eq!(snap_pos(2255.0, 1400.0, 300.0, 34.0, 2560.0, 1440.0, &[]),
+                   (2260.0, 1406.0));
+        // adjacent picket right edge
+        assert_eq!(snap_pos(505.0, 100.0, 300.0, 200.0, 2560.0, 1440.0,
+                            &[(200.0, 0.0, 300.0, 200.0)]).0, 500.0);
+        // out of range: unchanged
+        assert_eq!(snap_pos(100.0, 100.0, 300.0, 200.0, 2560.0, 1440.0, &[]),
+                   (100.0, 100.0));
+    }
     #[test]
     fn first_column_inside_view() {
         // Fence 1000 wide, view inset 10 each side, 10 cols.
