@@ -42,6 +42,7 @@ pub struct Config {
     pub light_theme: bool,
     pub win_d_hide: bool,
     pub layouts: std::collections::HashMap<String, Vec<Fence>>,
+    pub migrated: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -86,6 +87,7 @@ impl Default for Config {
             light_theme: false,
             win_d_hide: false,
             layouts: std::collections::HashMap::new(),
+            migrated: false,
         }
     }
 }

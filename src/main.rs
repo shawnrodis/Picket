@@ -208,7 +208,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         win::set_desktop_icons_visible(true);
     }
-    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [0.09, 0.09, 0.11, 1.0] }
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] } // fence viewports are transparent; opaque clear made them solid black
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -477,8 +477,13 @@ impl App {
         let burger = egui::Rect::from_min_size(rect.min, egui::vec2(26.0, 30.0));
         let burger_resp = ui.interact(burger, ui.id().with("burger"),
             egui::Sense::click());
-        ui.painter().text(burger.center(), egui::Align2::CENTER_CENTER, "☰",
-            egui::FontId::proportional(13.0), egui::Color32::from_white_alpha(200));
+        // Drawn hamburger (the glyph is tofu in the bundled font).
+        for dy in [-4.0, 0.0, 4.0] {
+            let c = burger.center() + egui::vec2(0.0, dy);
+            ui.painter().line_segment(
+                [c - egui::vec2(6.0, 0.0), c + egui::vec2(6.0, 0.0)],
+                egui::Stroke::new(1.6, egui::Color32::from_white_alpha(200)));
+        }
         burger_resp.context_menu(|ui| {
             if ui.button("Rename fence").clicked() {
                 self.editing_title = Some(fence.id);
@@ -505,7 +510,7 @@ impl App {
             if ui.button(if fence.rolled_up { "Unroll" } else { "Roll up" }).clicked() {
                 act.toggle_rollup = true; ui.close();
             }
-            if ui.button("Configure Picket…").clicked() {
+            if ui.button("Configure Picket...").clicked() {
                 act.configure = true; ui.close();
             }
         });
@@ -519,10 +524,15 @@ impl App {
             egui::pos2(rect.max.x - 26.0, rect.min.y), egui::vec2(26.0, 30.0));
         let x_resp = ui.interact(x_rect, ui.id().with("close"),
             egui::Sense::click());
-        ui.painter().text(x_rect.center(), egui::Align2::CENTER_CENTER, "✕",
-            egui::FontId::proportional(12.0),
-            if x_resp.hovered() { egui::Color32::from_rgb(255, 120, 120) }
-            else { egui::Color32::from_white_alpha(170) });
+        // Drawn X (same tofu risk as the hamburger).
+        let xc = x_rect.center();
+        let xcol = if x_resp.hovered() { egui::Color32::from_rgb(255, 120, 120) }
+            else { egui::Color32::from_white_alpha(170) };
+        for (a, b) in [(-4.5, -4.5), (4.5, -4.5)] {
+            ui.painter().line_segment(
+                [xc + egui::vec2(a, b), xc - egui::vec2(a, b)],
+                egui::Stroke::new(1.6, xcol));
+        }
         if x_resp.clicked() { act.delete = true; }
         if title_resp.drag_started() {
             self.dragging_fence = Some(fence.id);
@@ -592,7 +602,7 @@ impl App {
             }
             if ui.button("Delete fence").clicked() { act.delete = true; ui.close(); }
             ui.separator();
-            if ui.button("Configure Picket…").clicked() {
+            if ui.button("Configure Picket...").clicked() {
                 act.configure = true; ui.close();
             }
         });
@@ -638,7 +648,7 @@ impl App {
                 egui::pos2(rect.min.x + 6.0, top), egui::vec2(rect.width() - 12.0, 22.0));
             let mut bar_ui = ui.new_child(egui::UiBuilder::new()
                 .max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            if cur != root && bar_ui.button("← Back").clicked() {
+            if cur != root && bar_ui.button("< Back").clicked() {
                 if let Some(parent) = cur.parent() {
                     if parent.starts_with(&root) {
                         self.portal_nav.insert(fence.id, parent.to_path_buf());
@@ -651,7 +661,7 @@ impl App {
                 .unwrap_or_default());
             let filter = self.portal_filter.entry(fence.id).or_default();
             bar_ui.add(egui::TextEdit::singleline(filter)
-                .hint_text("Filter…").desired_width(110.0));
+                .hint_text("Filter...").desired_width(110.0));
             if bar_ui.button("Open folder").clicked() {
                 win::open_path(&cur);
             }
@@ -767,7 +777,7 @@ impl App {
                 max_width: cell_w - 8.0,
                 max_rows: 2,
                 break_anywhere: false,
-                overflow_character: Some('…'),
+                overflow_character: Some('~'),
             };
             job.halign = if fence.list_view { egui::Align::LEFT }
                 else { egui::Align::Center };
@@ -1058,26 +1068,26 @@ impl App {
         ui.ctx().set_visuals(visuals);
         // Fences-style settings: left sidebar tabs.
         const TABS: [(&str, &str, &str); 11] = [
-            ("Welcome", "\u{1F5A5}", "Group icons on your desktop, access folders from your desktop, and scroll them smoothly."),
-            ("Personalization", "\u{1F3A8}", "Customize your fence groups' background color & style."),
-            ("Folder Portals", "\u{1F4C1}", "Access the contents of any folder directly from the desktop."),
-            ("Peek", "\u{1F441}", "Bring fences to the top instantly with hotkeys."),
-            ("Hide", "\u{1F648}", "Quickly hide & show desktop icons by double-clicking blank space."),
-            ("Rollup", "\u{1F53C}", "Collapse a fence into its titlebar; hover to reveal."),
-            ("Tabs", "\u{1F4D1}", "Combine multiple fence groups into one tabbed group."),
-            ("Pages", "\u{1F4C4}", "Multiple screens of icons, like pages on a phone."),
-            ("Rules", "\u{1F3AF}", "Automatically sort icons into groups by type, name, or criteria."),
-            ("Layout", "\u{1F9E9}", "Backups, snapping, and layout settings."),
-            ("About", "\u{2139}", "Picket — free forever, smooth scrolling."),
+            ("Welcome", "", "Group icons on your desktop, access folders from your desktop, and scroll them smoothly."),
+            ("Personalization", "", "Customize your fence groups' background color & style."),
+            ("Folder Portals", "", "Access the contents of any folder directly from the desktop."),
+            ("Peek", "", "Bring fences to the top instantly with hotkeys."),
+            ("Hide", "", "Quickly hide & show desktop icons by double-clicking blank space."),
+            ("Rollup", "", "Collapse a fence into its titlebar; hover to reveal."),
+            ("Tabs", "", "Combine multiple fence groups into one tabbed group."),
+            ("Pages", "", "Multiple screens of icons, like pages on a phone."),
+            ("Rules", "", "Automatically sort icons into groups by type, name, or criteria."),
+            ("Layout", "", "Backups, snapping, and layout settings."),
+            ("About", "", "Picket — free forever, smooth scrolling."),
         ];
         egui::Panel::left("settings-nav").exact_size(190.0)
             .frame(egui::Frame::new().fill(egui::Color32::from_rgb(24, 24, 30))
                 .inner_margin(egui::Margin::same(8)))
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
-                for (tab, icon, _) in TABS {
+                for (tab, _icon, _) in TABS {
                     let selected = self.settings_tab == tab;
-                    let label = egui::RichText::new(format!("{icon}  {tab}"))
+                    let label = egui::RichText::new(tab.to_string())
                         .size(14.0)
                         .color(if selected { egui::Color32::WHITE }
                                else { egui::Color32::from_rgb(190, 190, 200) });
@@ -1489,7 +1499,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui.button("Check for updates").clicked() {
                 self.update_rx = Some(updater::check_async());
-                self.status = "Checking…".into();
+                self.status = "Checking...".into();
             }
             if ui.button("Reinstall / patch").clicked() {
                 match &self.update {
@@ -1503,7 +1513,7 @@ impl App {
                     }
                     None => {
                         self.update_rx = Some(updater::check_async());
-                        self.status = "Checking for latest build…".into();
+                        self.status = "Checking for latest build...".into();
                     }
                 }
             }
@@ -1597,6 +1607,8 @@ fn save_screenshot(image: &egui::ColorImage) {
 /// Files/Folders fences sat expanded mid-screen instead of rolled
 /// up at the top edge. Edge-docked fences start rolled up.
 fn migrate(cfg: &mut Config) {
+    if cfg.migrated { return; } // once only: don't re-roll fences every launch
+    cfg.migrated = true;
     for f in &mut cfg.fences {
         let is_desktop_portal = matches!(f.kind(),
             FenceKind::Portal { path } if *path == model::desktop_dir());
