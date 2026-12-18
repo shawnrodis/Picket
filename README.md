@@ -19,7 +19,7 @@ Free and open source (GPL-3.0).
 - Drag to move with snapping, drag the corner to resize
 - Transparency, tint, and icon size settings
 - Daily layout backups (last 7 kept), restore from settings
-- Import your existing Stardock Fences layout from its backup
+- Import an existing layout from a backup file (XML)
 - Multi-monitor aware, tray icon
 
 ## Install
@@ -29,7 +29,7 @@ Download `Picket-Setup-*.exe` from the
 and run it. Unsigned personal project — SmartScreen may warn
 ("More info" -> "Run anyway").
 
-First run: open Settings, hit "Import from Stardock Fences backup"
+First run: open Settings, hit "Import from a backup file"
 to bring your fences over, or add your own.
 
 ## Donations

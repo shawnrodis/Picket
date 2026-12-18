@@ -342,3 +342,43 @@ pub fn screen_size() -> (i32, i32) {
     #[cfg(not(windows))]
     (0, 0)
 }
+
+/// Native file picker for a backup XML. `save` for export.
+pub fn pick_backup_file(save: bool, initial_dir: &Path) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PWSTR;
+        use windows::Win32::UI::Controls::Dialogs::*;
+        let mut buf = vec![0u16; 1024];
+        if save {
+            let name: Vec<u16> = "picket-backup.xml".encode_utf16().collect();
+            buf[..name.len()].copy_from_slice(&name);
+        }
+        let filter: Vec<u16> = "Backup files (*.xml)\0*.xml\0All files (*.*)\0*.*\0\0"
+            .encode_utf16().collect();
+        let dir: Vec<u16> = initial_dir.to_string_lossy()
+            .encode_utf16().chain([0]).collect();
+        let defext: Vec<u16> = "xml".encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = if save { "Export backup" } else { "Import from a backup file" }
+            .encode_utf16().chain([0]).collect();
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrInitialDir: windows::core::PCWSTR(dir.as_ptr()),
+            lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
+            lpstrDefExt: windows::core::PCWSTR(defext.as_ptr()),
+            Flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_OVERWRITEPROMPT,
+            ..Default::default()
+        };
+        let ok = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
+        if ok.as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..end])));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    { let _ = (save, initial_dir); None }
+}

@@ -146,3 +146,108 @@ mod tests {
         }
     }
 }
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Picket's own backup: readable XML, same shape family as the
+/// layout it can import (groups + icon membership).
+pub fn export_xml(cfg: &Config) -> String {
+    let mut s = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<PicketBackup version=\"1\">\n  <Fences>\n");
+    for f in &cfg.fences {
+        s += &format!("    <Fence title=\"{}\" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\" page=\"{}\" rolledUp=\"{}\">\n",
+            esc(&f.title), f.x, f.y, f.w, f.h, f.page, f.rolled_up);
+        for tab in &f.tabs {
+            match &tab.kind {
+                FenceKind::Portal { path } => {
+                    s += &format!("      <Tab title=\"{}\" portal=\"{}\" />\n",
+                        esc(&tab.title), esc(&path.to_string_lossy()));
+                }
+                FenceKind::Group { items } => {
+                    s += &format!("      <Tab title=\"{}\">\n", esc(&tab.title));
+                    for it in items {
+                        s += &format!("        <Icon>{}</Icon>\n",
+                            esc(&it.to_string_lossy()));
+                    }
+                    s += "      </Tab>\n";
+                }
+            }
+        }
+        s += "    </Fence>\n";
+    }
+    s += "  </Fences>\n</PicketBackup>\n";
+    s
+}
+
+fn attr(tag: &str, name: &str) -> String {
+    let pat = format!("{name}=\"");
+    tag.find(&pat).map(|i| {
+        let rest = &tag[i + pat.len()..];
+        unescape(rest.split('"').next().unwrap_or(""))
+    }).unwrap_or_default()
+}
+
+/// Import either a Picket XML backup or a Fences XML backup.
+pub fn import_any_xml(xml: &str) -> ImportReport {
+    if !xml.contains("<PicketBackup") {
+        return import_fences_xml(xml);
+    }
+    let mut fences = Vec::new();
+    let mut rest = xml;
+    while let Some(a) = rest.find("<Fence ") {
+        let after = &rest[a..];
+        let Some(tag_end) = after.find('>') else { break };
+        let tag = &after[..tag_end];
+        let body_end = after.find("</Fence>").unwrap_or(after.len());
+        let body = &after[tag_end..body_end];
+        let title = attr(tag, "title");
+        let num = |n: &str| attr(tag, n).parse::<f32>().unwrap_or(0.0);
+        let mut fence = Fence::group(&title, num("x"), num("y"),
+            num("w").max(220.0), num("h").max(120.0));
+        fence.page = attr(tag, "page").parse().unwrap_or(0);
+        fence.rolled_up = attr(tag, "rolledUp") == "true";
+        fence.tabs.clear();
+        let mut trest = body;
+        while let Some(ta) = trest.find("<Tab ") {
+            let tafter = &trest[ta..];
+            let Some(tt_end) = tafter.find('>') else { break };
+            let ttag = &tafter[..tt_end];
+            let ttitle = attr(ttag, "title");
+            let portal = attr(ttag, "portal");
+            if !portal.is_empty() {
+                fence.tabs.push(Tab { title: ttitle,
+                    kind: FenceKind::Portal { path: PathBuf::from(portal) } });
+                trest = &tafter[tt_end..];
+            } else {
+                let tend = tafter.find("</Tab>").unwrap_or(tafter.len());
+                let tbody = &tafter[tt_end..tend];
+                let mut items = Vec::new();
+                let mut irest = tbody;
+                while let Some(ia) = irest.find("<Icon>") {
+                    let iafter = &irest[ia + 6..];
+                    let Some(ie) = iafter.find("</Icon>") else { break };
+                    items.push(PathBuf::from(unescape(&iafter[..ie])));
+                    irest = &iafter[ie..];
+                }
+                fence.tabs.push(Tab { title: ttitle,
+                    kind: FenceKind::Group { items } });
+                trest = &tafter[tend..];
+            }
+        }
+        if fence.tabs.is_empty() {
+            fence.tabs.push(Tab { title: title.clone(),
+                kind: FenceKind::Group { items: vec![] } });
+        }
+        fence.title = title;
+        fences.push(fence);
+        rest = &after[body_end..];
+    }
+    let notes = if fences.is_empty() {
+        vec!["No fences recognised in that backup file.".into()]
+    } else {
+        vec![format!("Imported {} fence(s) from backup file.", fences.len())]
+    };
+    ImportReport { fences, notes }
+}

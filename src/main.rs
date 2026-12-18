@@ -1143,6 +1143,23 @@ impl App {
         if ui.checkbox(flag, label).changed() { *dirty = true; }
     }
 
+    fn import_from_picker(&mut self) {
+        if let Some(path) = win::pick_backup_file(false,
+            &import::fences_backup_dir()) {
+            match std::fs::read_to_string(&path) {
+                Ok(xml) => {
+                    let notes = import::apply_import(&mut self.cfg,
+                        import::import_any_xml(&xml));
+                    self.desktop_items = model::desktop_items();
+                    self.status = notes.join(" ");
+                    self.first_launch = false;
+                    self.dirty = true;
+                }
+                Err(e) => self.status = format!("Could not read that file: {e}"),
+            }
+        }
+    }
+
     fn tab_welcome(&mut self, ui: &mut egui::Ui) {
         ui.label("Group icons on your desktop, access folders from your \
                   desktop, and scroll them smoothly.");
@@ -1177,11 +1194,11 @@ impl App {
         // right here (first launch or leftover starter layout).
         if import::has_backup() {
             ui.add_space(8.0);
-            ui.strong("Stardock Fences backup found");
-            ui.label("Import your Fences layout — fence positions, \
-                      titles, and which icons go where. This replaces \
-                      the current fences.");
-            if ui.button("Import my Fences backup").clicked() {
+            ui.strong("Backup file found");
+            ui.label("Import a layout from a backup file - fence \
+                      positions, titles, and which icons go where. \
+                      This replaces the current fences.");
+            if ui.button("Import from a backup file").clicked() {
                 let notes = import::apply_import(&mut self.cfg,
                     import::import_latest_backup());
                 self.desktop_items = model::desktop_items();
@@ -1189,6 +1206,9 @@ impl App {
                 self.first_launch = false;
                 self.dirty = true;
             }
+        }
+        if ui.button("Choose backup file...").clicked() {
+            self.import_from_picker();
         }
         if self.first_launch {
             ui.add_space(8.0);
@@ -1432,12 +1452,26 @@ impl App {
         ui.strong("Layout backups");
         Self::check(ui, &mut self.cfg.daily_backups, &mut self.dirty,
             "Maintain daily backups (most recent 7 days will be kept)");
-        if ui.button("Import from Stardock Fences backup").clicked() {
-            let notes = import::apply_import(&mut self.cfg,
-                import::import_latest_backup());
-            self.status = notes.join(" ");
-            self.dirty = true;
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Import from a backup file").clicked() {
+                let notes = import::apply_import(&mut self.cfg,
+                    import::import_latest_backup());
+                self.status = notes.join(" ");
+                self.dirty = true;
+            }
+            if ui.button("Choose backup file...").clicked() {
+                self.import_from_picker();
+            }
+            if ui.button("Export backup...").clicked() {
+                if let Some(path) = win::pick_backup_file(true,
+                    &model::config_dir().join("Backups")) {
+                    match std::fs::write(&path, import::export_xml(&self.cfg)) {
+                        Ok(()) => self.status = format!("Backup exported to {}.", path.display()),
+                        Err(e) => self.status = format!("Export failed: {e}"),
+                    }
+                }
+            }
+        });
         ui.label(format!("Backups: {}",
             model::config_dir().join("Backups").display()));
         for b in list_backups() {
@@ -1445,7 +1479,12 @@ impl App {
                 .to_string_lossy().to_string();
             if ui.button(format!("Restore {name}")).clicked() {
                 if let Ok(s) = std::fs::read_to_string(&b) {
-                    if let Ok(cfg) = serde_json::from_str::<Config>(&s) {
+                    if s.contains("<PicketBackup") || s.contains("<Groups>") {
+                        let notes = import::apply_import(&mut self.cfg,
+                            import::import_any_xml(&s));
+                        self.status = notes.join(" ");
+                        self.dirty = true;
+                    } else if let Ok(cfg) = serde_json::from_str::<Config>(&s) {
                         self.cfg = cfg;
                         self.dirty = true;
                         self.status = "Layout restored.".into();

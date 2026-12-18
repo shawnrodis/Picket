@@ -155,9 +155,8 @@ impl Config {
         self.last_backup_day = today.clone();
         let dir = config_dir().join("Backups");
         let _ = std::fs::create_dir_all(&dir);
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(dir.join(format!("layout-{today}.json")), s);
-        }
+        let _ = std::fs::write(dir.join(format!("layout-{today}.xml")),
+            crate::import::export_xml(self));
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             files.sort();
