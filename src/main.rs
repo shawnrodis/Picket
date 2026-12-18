@@ -141,6 +141,7 @@ struct App {
     drag_item: Option<(u64, PathBuf)>,
     pending_fences: Vec<Fence>,
     dragging_fence: Option<u64>,
+    resizing_fence: Option<u64>,
     menu_open: Option<u64>,
     typeahead: String,
     typeahead_at: Option<Instant>,
@@ -203,6 +204,7 @@ impl App {
             drag_item: None,
             pending_fences: Vec::new(),
             dragging_fence: None,
+            resizing_fence: None,
             menu_open: None,
             typeahead: String::new(),
             typeahead_at: None,
@@ -463,11 +465,16 @@ impl App {
         let Some(idx) = self.cfg.fences.iter().position(|f| f.id == id) else { return };
         let fence = self.cfg.fences[idx].clone();
         let expanded = !fence.rolled_up || !self.cfg.rollup_enabled
-            || self.hover_expanded.contains(&fence.id);
+            || self.hover_expanded.contains(&fence.id)
+            || self.resizing_fence == Some(fence.id);
         let target_h = if expanded { fence.h } else { 34.0 };
         let cur = self.anim_h.entry(fence.id).or_insert(target_h);
-        if self.dragging_fence == Some(fence.id) {
-            *cur = target_h; // no height animation fighting OS drag
+        if self.dragging_fence == Some(fence.id)
+            || self.resizing_fence == Some(fence.id) {
+            // No height animation fighting a drag/resize: lagging
+            // height lets the pointer outrun the bottom edge,
+            // which read as hover-leave and rolled the picket up.
+            *cur = target_h;
         }
         let k = 1.0 - (-dt / 0.09).exp();
         *cur += (target_h - *cur) * k;
@@ -512,8 +519,19 @@ impl App {
         let rect = ui.max_rect();
         // Rolled-up fences expand on hover, collapse after the
         // pointer leaves (small grace so it doesn't flicker).
+        // Resize drag owns the picket: never hover-collapse
+        // mid-resize (pointer can leave the rect while pulling
+        // an edge past the current bounds).
+        if self.resizing_fence == Some(fence.id)
+            && !ui.input(|i| i.pointer.primary_down()) {
+            self.resizing_fence = None;
+            self.hover_seen.insert(fence.id, Instant::now());
+        }
         if fence.rolled_up && self.cfg.rollup_enabled {
-            if ui.rect_contains_pointer(rect) {
+            if self.resizing_fence == Some(fence.id) {
+                self.hover_seen.insert(fence.id, Instant::now());
+                self.hover_expanded.insert(fence.id);
+            } else if ui.rect_contains_pointer(rect) {
                 self.hover_seen.insert(fence.id, Instant::now());
                 if self.hover_expanded.insert(fence.id) {
                     ui.ctx().request_repaint();
@@ -521,7 +539,7 @@ impl App {
             } else if self.hover_expanded.contains(&fence.id) {
                 let seen = self.hover_seen.get(&fence.id).copied()
                     .unwrap_or_else(Instant::now);
-                if seen.elapsed() > Duration::from_millis(350) {
+                if hover_should_collapse(false, seen.elapsed()) {
                     self.hover_expanded.remove(&fence.id);
                     ui.ctx().request_repaint();
                 } else {
@@ -760,7 +778,7 @@ impl App {
             }
         });
         if !expanded {
-            if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, &mut act); }
+            if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, fence.id, &mut act); }
             return act;
         }
 
@@ -1027,12 +1045,12 @@ impl App {
         let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter()
             .filter_map(|f| Some(f.path().to_path_buf())).collect());
         if !dropped.is_empty() { act.dropped = dropped; }
-        if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, &mut act); }
+        if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, fence.id, &mut act); }
         act
     }
 
     /// Drag any edge or corner to resize, with matching cursors.
-    fn resize_zones(&self, ui: &mut egui::Ui, rect: egui::Rect, act: &mut FenceAction) {
+    fn resize_zones(&mut self, ui: &mut egui::Ui, rect: egui::Rect, fence_id: u64, act: &mut FenceAction) {
         use egui::CursorIcon as C;
         let e = 8.0;   // edge hit zone
         let c = 16.0;  // corner hit zone
@@ -1053,8 +1071,21 @@ impl App {
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(cursor);
             }
+            if resp.drag_started() {
+                self.resizing_fence = Some(fence_id);
+                self.hover_expanded.insert(fence_id);
+                self.hover_seen.insert(fence_id, Instant::now());
+            }
             if resp.dragged() {
+                self.resizing_fence = Some(fence_id);
+                self.hover_seen.insert(fence_id, Instant::now());
                 act.resize_edge = Some((dx, dy, resp.drag_delta()));
+            }
+            if resp.drag_stopped() {
+                self.resizing_fence = None;
+                // Grace period restarts at release, not at the
+                // last frame the pointer was inside the rect.
+                self.hover_seen.insert(fence_id, Instant::now());
             }
         }
     }
@@ -1831,6 +1862,12 @@ struct FenceAction {
     list_view: Option<bool>,
 }
 
+/// Hover-leave collapse decision: never while a resize drag
+/// is active, however long the pointer has been outside.
+fn hover_should_collapse(resizing: bool, since_seen: Duration) -> bool {
+    !resizing && since_seen > Duration::from_millis(350)
+}
+
 /// Cell rect for (col,row) in the icon grid. Origin is the
 /// view's top-left (already inset from the fence edge); scroll
 /// offset shifts rows up only, never columns.
@@ -1946,7 +1983,8 @@ fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
 
 #[cfg(test)]
 mod grid_tests {
-    use super::{grid_cell, snap_pos};
+    use super::{grid_cell, hover_should_collapse, snap_pos};
+    use std::time::Duration;
 
     #[test]
     fn snap_edges_and_neighbors() {
@@ -1961,6 +1999,12 @@ mod grid_tests {
         // out of range: unchanged
         assert_eq!(snap_pos(100.0, 100.0, 300.0, 200.0, 2560.0, 1440.0, &[]),
                    (100.0, 100.0));
+    }
+    #[test]
+    fn resize_drag_never_hover_collapses() {
+        assert!(!hover_should_collapse(true, Duration::from_secs(10)));
+        assert!(!hover_should_collapse(false, Duration::from_millis(100)));
+        assert!(hover_should_collapse(false, Duration::from_millis(400)));
     }
     #[test]
     fn first_column_inside_view() {
