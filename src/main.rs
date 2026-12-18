@@ -34,6 +34,9 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // One frame in flight: fewer swapchain buffers per picket
+    // viewport (RAM), still vsync-paced.
+    options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     // PdfCraft's proven Windows wgpu setup: Direct3D 12 only
     // (never load Vulkan drivers), presenting through a
     // DirectComposition visual so resize/drag doesn't stretch
@@ -609,6 +612,11 @@ impl App {
                             act.toggle_rollup = true;
                             self.menu_open = None;
                         }
+                        if ui.button(if fence.locked { "Unlock position" }
+                                     else { "Lock position" }).clicked() {
+                            act.toggle_lock = true;
+                            self.menu_open = None;
+                        }
                         if ui.button("Configure Picket...").clicked() {
                             act.configure = true;
                             self.menu_open = None;
@@ -641,7 +649,7 @@ impl App {
                 egui::Stroke::new(1.6, xcol));
         }
         if x_resp.clicked() { act.delete = true; }
-        if title_resp.drag_started() {
+        if title_resp.drag_started() && !fence.locked && !self.cfg.lock_all {
             self.dragging_fence = Some(fence.id);
             // OS window drag (WM_NCLBUTTONDOWN/HTCAPTION via
             // winit): the OS moves the window with the pointer.
@@ -720,6 +728,10 @@ impl App {
             if self.cfg.tabs_enabled && ui.button("Add tab (group)").clicked() {
                 act.add_tab = true; ui.close();
             }
+            if ui.button(if fence.locked { "Unlock position" }
+                         else { "Lock position" }).clicked() {
+                act.toggle_lock = true; ui.close();
+            }
             if ui.button("Delete picket").clicked() { act.delete = true; ui.close(); }
             ui.separator();
             if ui.button("Configure Picket...").clicked() {
@@ -727,7 +739,7 @@ impl App {
             }
         });
         if !expanded {
-            self.resize_zones(ui, rect, &mut act);
+            if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, &mut act); }
             return act;
         }
 
@@ -973,7 +985,7 @@ impl App {
         let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter()
             .filter_map(|f| Some(f.path().to_path_buf())).collect());
         if !dropped.is_empty() { act.dropped = dropped; }
-        self.resize_zones(ui, rect, &mut act);
+        if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, &mut act); }
         act
     }
 
@@ -1065,7 +1077,10 @@ impl App {
         if let Some(t) = self.icons.get(path) {
             return t.clone();
         }
+        if self.icons.len() > 256 { self.icons.clear(); }
         let tex = win::file_icon_rgba(path).map(|(w, h, px)| {
+            // Downscale to display size (<=64px) before upload.
+            let (w, h, px) = downscale_rgba(w, h, px, 64);
             let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
             ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)
         });
@@ -1092,6 +1107,7 @@ impl App {
             .filter(|(i, _)| *i != idx).map(|(_, f)| (f.x, f.y, f.w, f.h)).collect();
         let f = &mut self.cfg.fences[idx];
         if act.toggle_rollup { f.rolled_up = !f.rolled_up; self.dirty = true; }
+        if act.toggle_lock { f.locked = !f.locked; self.dirty = true; }
         if let Some(t) = act.set_tab { f.active_tab = t; self.dirty = true; }
         if let Some(ti) = act.detach_tab {
             if f.tabs.len() > 1 && ti < f.tabs.len() {
@@ -1615,6 +1631,9 @@ impl App {
         ui.label("Maintain backups, adjust layout snapping, and other \
                   layout settings.");
         ui.add_space(8.0);
+        Self::check(ui, &mut self.cfg.lock_all, &mut self.dirty,
+            "Lock all pickets in place");
+        ui.add_space(8.0);
         ui.strong("Layout backups");
         Self::check(ui, &mut self.cfg.daily_backups, &mut self.dirty,
             "Maintain daily backups (most recent 7 days will be kept)");
@@ -1754,6 +1773,7 @@ struct FenceAction {
     snap: bool,
     resize_edge: Option<(i8, i8, egui::Vec2)>,
     toggle_rollup: bool,
+    toggle_lock: bool,
     delete: bool,
     add_tab: bool,
     set_tab: Option<usize>,
@@ -1926,4 +1946,20 @@ mod grid_tests {
         assert_eq!(a.min.x, b.min.x);
         assert_eq!(a.min.y - b.min.y, 137.0);
     }
+}
+
+/// Box-downscale RGBA to at most `max` px per side.
+fn downscale_rgba(w: usize, h: usize, px: Vec<u8>, max: usize)
+    -> (usize, usize, Vec<u8>) {
+    if w <= max && h <= max { return (w, h, px); }
+    let scale = max as f32 / w.max(h) as f32;
+    let nw = ((w as f32 * scale) as usize).max(1);
+    let nh = ((h as f32 * scale) as usize).max(1);
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh { for x in 0..nw {
+        let sx = x * w / nw; let sy = y * h / nh;
+        out[(y * nw + x) * 4..(y * nw + x) * 4 + 4]
+            .copy_from_slice(&px[(sy * w + sx) * 4..(sy * w + sx) * 4 + 4]);
+    } }
+    (nw, nh, out)
 }
