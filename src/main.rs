@@ -840,19 +840,13 @@ impl App {
                 self.typeahead_at = Some(now);
                 for ch in typed.chars().filter(|c| c.is_alphanumeric()) {
                     let c = ch.to_ascii_lowercase();
-                    // Repeated same letter cycles single-letter.
-                    let prefix = if self.typeahead.len() == 1
-                        && self.typeahead.starts_with(c) {
-                        c.to_string()
-                    } else {
-                        self.typeahead.push(c);
-                        self.typeahead.clone()
-                    };
+                    // Single-letter only: each press cycles to
+                    // the next item starting with that letter.
+                    self.typeahead = c.to_string();
+                    let prefix = self.typeahead.clone();
                     let cur = self.selected.as_ref()
                         .and_then(|sel| items.iter().position(|p| p == sel));
-                    let start = if prefix.len() == 1 {
-                        cur.map(|i| i + 1).unwrap_or(0)
-                    } else { 0 };
+                    let start = cur.map(|i| i + 1).unwrap_or(0);
                     let found = (0..items.len()).map(|k| (start + k) % items.len())
                         .find(|&i| display_name(&items[i])
                             .to_lowercase().starts_with(&prefix));
