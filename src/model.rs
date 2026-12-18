@@ -51,8 +51,8 @@ impl Default for Config {
             // offer or importing a Fences backup — never hardcoded.
             fences: vec![],
             rules: default_rules(),
-            opacity: 0.38,
-            tint: [18, 18, 24],
+            opacity: 0.55,
+            tint: [10, 10, 14],
             icon_size: 40.0,
             show_titles: true,
             hidden: false,

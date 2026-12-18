@@ -125,7 +125,8 @@ struct App {
     tray_rx: Option<std::sync::mpsc::Receiver<String>>,
     dirty: bool,
     last_frame: Instant,
-    pin_counter: u32,
+    last_pin: Instant,
+    last_icon_hide: Instant,
     peek_key_was_down: bool,
     hover_expanded: HashSet<u64>,
     hover_seen: HashMap<u64, Instant>,
@@ -181,7 +182,8 @@ impl App {
             tray_rx,
             dirty: false,
             last_frame: Instant::now(),
-            pin_counter: 0,
+            last_pin: Instant::now(),
+            last_icon_hide: Instant::now(),
             peek_key_was_down: false,
             hover_expanded: HashSet::new(),
             hover_seen: HashMap::new(),
@@ -404,15 +406,18 @@ impl eframe::App for App {
             }
             // Re-pin to desktop bottom periodically (Explorer restarts,
             // focus changes can raise windows).
-            self.pin_counter += 1;
-            // Re-pinning (SetWindowPos) every 2 s made fences
-            // flicker; Explorer restarts are rare, 30 s is plenty.
-            if self.pin_counter % 120 == 0 {
+            // Time-based, not frame-count: % 120 frames at high
+            // refresh was under a second, and SetWindowPos that
+            // often made small pickets wobble. 30 s is plenty.
+            if self.last_pin.elapsed() > Duration::from_secs(30) {
+                self.last_pin = Instant::now();
                 for f in &self.cfg.fences {
                     win::pin_to_desktop(&format!("Picket fence {}", f.id));
                 }
             }
-            if self.pin_counter % 8 == 0 && self.cfg.hide_desktop_icons {
+            if self.cfg.hide_desktop_icons
+                && self.last_icon_hide.elapsed() > Duration::from_secs(2) {
+                self.last_icon_hide = Instant::now();
                 win::set_desktop_icons_visible(false);
             }
         }
@@ -436,6 +441,9 @@ impl App {
             || self.hover_expanded.contains(&fence.id);
         let target_h = if expanded { fence.h } else { 34.0 };
         let cur = self.anim_h.entry(fence.id).or_insert(target_h);
+        if self.dragging_fence == Some(fence.id) {
+            *cur = target_h; // no height animation fighting OS drag
+        }
         let k = 1.0 - (-dt / 0.09).exp();
         *cur += (target_h - *cur) * k;
         if (target_h - *cur).abs() < 1.0 { *cur = target_h; }
@@ -1753,9 +1761,10 @@ fn migrate(cfg: &mut Config) {
         let key = (f.title.to_lowercase(), f.x as i32 / 40, f.y as i32 / 40);
         if seen.contains(&key) { false } else { seen.push(key); true }
     });
-    // First build's 0.55 read as opaque black; Fences is lighter.
-    if (cfg.opacity - 0.55).abs() < 0.001 {
-        cfg.opacity = 0.38;
+    // 0.38 over bright wallpaper washed out grey; with working
+    // alpha, Fences-style dark at mid transparency is ~0.55.
+    if (cfg.opacity - 0.38).abs() < 0.001 {
+        cfg.opacity = 0.55;
     }
 }
 
