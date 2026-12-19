@@ -59,6 +59,7 @@ struct Host {
     win_d_was_down: bool,
     icon_cache: HashMap<PathBuf, String>,
     respawn_after: HashMap<String, Instant>,
+    pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
 }
 
 fn window_exe() -> PathBuf {
@@ -193,6 +194,7 @@ fn main() {
         win_d_was_down: false,
         icon_cache: HashMap::new(),
         respawn_after: HashMap::new(),
+        pending_combine: None,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -332,6 +334,9 @@ impl Host {
                     }
                 }
                 self.last_screen = key;
+                // Scaled/restored layouts can land pickets on top
+                // of each other (Parsec resolution); re-seat all.
+                self.enforce_no_overlap();
                 self.dirty = true;
             }
         }
@@ -574,10 +579,15 @@ impl Host {
                 "rollup_enabled": self.cfg.rollup_enabled,
                 "tabs_enabled": self.cfg.tabs_enabled,
                 "tabs_mouseover": self.cfg.tabs_mouseover,
+                "tabs_confirm": self.cfg.tabs_confirm,
                 "lock_all": self.cfg.lock_all,
                 "snap_enabled": self.cfg.snap_enabled,
                 "diagnostics_enabled": self.cfg.diagnostics_enabled,
             },
+            "pendingCombine": self.pending_combine
+                .filter(|(src, ..)| *src == fence.id)
+                .and_then(|(_, dst, ..)| self.cfg.fences.iter()
+                    .find(|f| f.id == dst).map(|f| f.title.clone())),
             "visible": !self.cfg.hidden,
             "peek": self.peeking(),
         }).to_string())
@@ -648,6 +658,36 @@ impl Host {
                     f.active_tab = tab.min(f.tabs.len().saturating_sub(1));
                 });
             }
+            "confirmCombine" => {
+                if let Some((src, dst, ..)) = self.pending_combine.take() {
+                    if src == id {
+                        if let Some(pos) = self.cfg.fences.iter()
+                            .position(|f| f.id == src) {
+                            let s = self.cfg.fences.remove(pos);
+                            if let Some(d) = self.cfg.fences.iter_mut()
+                                .find(|f| f.id == dst) {
+                                d.tabs.extend(s.tabs);
+                                d.active_tab = d.tabs.len() - 1;
+                            }
+                            self.enforce_no_overlap();
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+            "cancelCombine" => {
+                if let Some((src, _dst, x, y, w, h)) =
+                    self.pending_combine.take() {
+                    if src == id {
+                        // Seat beside the would-be host, no overlap.
+                        self.with_fence(id, |f| {
+                            f.x = x; f.y = y; f.w = w; f.h = h;
+                        });
+                        self.enforce_no_overlap();
+                        self.dirty = true;
+                    }
+                }
+            }
             "addTab" => self.with_fence(id, |f| {
                 let n = f.tabs.len() + 1;
                 f.tabs.push(Tab { title: format!("Tab {n}"),
@@ -671,6 +711,9 @@ impl Host {
                 }
                 if let Some(nf) = detached {
                     self.cfg.fences.push(nf);
+                    // Detached tab starts offset over its parent;
+                    // seat it beside, never overlapping.
+                    self.enforce_no_overlap();
                     self.dirty = true;
                 }
             }
@@ -777,6 +820,25 @@ impl Host {
         }
     }
 
+    /// Re-seat every picket so none overlap (per page), fully on
+    /// a work area. Run after anything that can move pickets in
+    /// bulk: resolution change, tab detach/merge, import.
+    fn enforce_no_overlap(&mut self) {
+        let areas = win::work_areas();
+        let mut placed: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
+        for f in &mut self.cfg.fences {
+            let others: Vec<(f32, f32, f32, f32)> = placed.iter()
+                .filter(|(page, ..)| *page == f.page)
+                .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
+                .collect();
+            let (rx, ry) = geom::recover_position(f.x, f.y, f.w, f.h, &areas);
+            let (nx, ny, nw, nh) =
+                geom::resolve_overlap_fit(rx, ry, f.w, f.h, &areas, &others);
+            f.x = nx; f.y = ny; f.w = nw; f.h = nh;
+            placed.push((f.page, f.x, f.y, f.w, f.h));
+        }
+    }
+
     fn apply_geometry(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
         let Some(fence) = self.cfg.fences.iter().find(|f| f.id == id).cloned()
         else { return };
@@ -792,6 +854,14 @@ impl Host {
                 && cy >= o.y && cy <= o.y + TITLEBAR_H)
             .map(|o| o.id);
         if let Some(dst) = combine_dst {
+            if self.cfg.tabs_confirm {
+                // His Fences setting: confirm before creating a
+                // tab. Dart shows the dialog; src stays put until
+                // confirm/cancel comes back.
+                self.pending_combine = Some((id, dst, x, y, w, h));
+                self.dirty = true;
+                return;
+            }
             if let Some(pos) = self.cfg.fences.iter().position(|f| f.id == id) {
                 let src = self.cfg.fences.remove(pos);
                 if let Some(d) = self.cfg.fences.iter_mut().find(|f| f.id == dst) {
@@ -1107,6 +1177,7 @@ impl Host {
     }
 
     fn after_import(&mut self, notes: Vec<String>) {
+        self.enforce_no_overlap();
         self.desktop_items = model::desktop_items();
         self.status = notes.join(" ");
         self.first_launch = false;

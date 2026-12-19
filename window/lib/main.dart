@@ -1061,6 +1061,7 @@ class _PicketPageState extends State<PicketPage>
   bool _hover = false;
   bool _hoverExpanded = false;
   bool _menuOpen = false;
+  String? _combinePromptFor;
   Timer? _collapseTimer;
   Timer? _filterTimer;
   Timer? _settleTimer;
@@ -1150,6 +1151,7 @@ class _PicketPageState extends State<PicketPage>
         if (mounted) {
           _syncFromState();
           _precacheIcons();
+          _maybePromptCombine();
         }
       });
     }
@@ -1577,6 +1579,11 @@ class _PicketPageState extends State<PicketPage>
       case 'rollup':
         _toggleRollup();
       case 'addTab':
+        if (asBool(_style['tabs_confirm'], true)) {
+          final ok = await _confirmDialog(
+              'Create a new tab in this picket?');
+          if (!ok) break;
+        }
         _send(<String, dynamic>{'type': 'addTab'});
       case 'lock':
         _send(<String, dynamic>{'type': 'toggleLock'});
@@ -1597,6 +1604,52 @@ class _PicketPageState extends State<PicketPage>
           });
         }
     }
+  }
+
+  Future<bool> _confirmDialog(String message) async {
+    _menuOpen = true;
+    try {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (BuildContext context) => AlertDialog(
+          backgroundColor: const Color.fromRGBO(30, 30, 38, 1),
+          content: Text(message),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: kAccent),
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Create tab'),
+            ),
+          ],
+        ),
+      );
+      return ok ?? false;
+    } finally {
+      _menuOpen = false;
+      if (!_hover) _scheduleCollapse();
+    }
+  }
+
+  void _maybePromptCombine() {
+    final dst = _state['pendingCombine'];
+    if (dst is! String || dst.isEmpty) {
+      _combinePromptFor = null;
+      return;
+    }
+    if (_combinePromptFor == dst) return;
+    _combinePromptFor = dst;
+    unawaited(() async {
+      final ok = await _confirmDialog(
+          'Combine into "$dst" as a tab?');
+      _combinePromptFor = null;
+      _send(<String, dynamic>{
+        'type': ok ? 'confirmCombine' : 'cancelCombine',
+      });
+    }());
   }
 
   Future<void> _renameDialog() async {
