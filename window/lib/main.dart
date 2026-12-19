@@ -2565,6 +2565,9 @@ class RecyclePage extends StatefulWidget {
 
 class _RecyclePageState extends State<RecyclePage> {
   bool _placed = false;
+  bool _userMoved = false;
+  double? _placedX;
+  double? _placedY;
   bool _selected = false;
   Offset? _downPos;
   DateTime? _lastTapAt;
@@ -2577,12 +2580,19 @@ class _RecyclePageState extends State<RecyclePage> {
   }
 
   void _place() {
-    if (_placed || widget.state == null) return;
+    if (widget.state == null || _userMoved) return;
+    final x = asDouble(widget.state?['x'], 14);
+    final y = asDouble(widget.state?['y'], 14);
+    // Re-place when the primary work area changes (resolution /
+    // Parsec session), unless the user dragged it somewhere.
+    if (_placed && _placedX == x && _placedY == y) return;
     _placed = true;
+    _placedX = x;
+    _placedY = y;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       nativeCall('setGeometry', <String, dynamic>{
-        'x': asDouble(widget.state?['x'], 14),
-        'y': asDouble(widget.state?['y'], 14),
+        'x': x,
+        'y': y,
         'w': 84,
         'h': 104,
       });
@@ -2628,6 +2638,7 @@ class _RecyclePageState extends State<RecyclePage> {
           if (down == null || _dragStarted) return;
           if ((e.localPosition - down).distance > 6) {
             _dragStarted = true;
+            _userMoved = true;
             nativeCall('startDrag');
           }
         },
