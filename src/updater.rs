@@ -1,7 +1,7 @@
 //! Smooth silent updates, same pattern as File Namer AI v1.4.12:
 //! patch detection via asset fingerprint (name|size|updated_at|
 //! digest), download verified by size + MZ + SHA-256 when GitHub
-//! provides a digest, then a batch helper waits for this process
+//! provides a digest, then a helper copy of this exe waits for this process
 //! to exit, runs the NSIS installer silently (/S) into the current
 //! install folder, promotes the pending marker, and relaunches.
 //! No installer UI walkthrough.
@@ -74,11 +74,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn path_safe(p: &str) -> bool {
-    !p.is_empty() && !p.contains('"') && !p.contains('%')
-        && !p.contains('\n') && !p.contains('\r')
-}
-
 /// Download, verify, stage silent install + relaunch helper.
 /// Caller exits the app after Ok.
 pub fn download_and_install(info: &UpdateInfo) -> Result<(), String> {
@@ -107,44 +102,28 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<(), String> {
     {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let install_dir = exe.parent().ok_or("no install dir")?.to_path_buf();
-        let paths = [installer.to_string_lossy().to_string(),
-            install_dir.to_string_lossy().to_string(),
-            exe.to_string_lossy().to_string(),
-            pending.to_string_lossy().to_string(),
-            installed.to_string_lossy().to_string()];
-        if paths.iter().all(|p| path_safe(p)) {
-            let bat = format!(
-                "@echo off\r\nsetlocal\r\n\
-                 set \"PID={}\"\r\nset \"INSTALLER={}\"\r\nset \"INSTDIR={}\"\r\n\
-                 set \"EXE={}\"\r\nset \"PENDING={}\"\r\nset \"MARKER={}\"\r\n\
-                 powershell -NoProfile -Command \"try {{ Wait-Process -Id %PID% -Timeout 60 -ErrorAction Stop }} catch {{}}\" >nul 2>&1\r\n\
-                 timeout /t 1 /nobreak >nul\r\n\
-                 start /wait \"\" \"%INSTALLER%\" /S /D=%INSTDIR%\r\n\
-                 if errorlevel 1 goto failed\r\n\
-                 move /Y \"%PENDING%\" \"%MARKER%\" >nul 2>&1\r\n\
-                 del \"%INSTALLER%\" >nul 2>&1\r\n\
-                 goto relaunch\r\n:failed\r\n\
-                 del \"%PENDING%\" >nul 2>&1\r\n:relaunch\r\n\
-                 start \"\" \"%EXE%\" --tray\r\n\
-                 del \"%~f0\"\r\n",
-                std::process::id(), paths[0], paths[1], paths[2], paths[3], paths[4]);
-            let bat_path = std::env::temp_dir().join("picket-update.bat");
-            std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
-            // Hidden console: CREATE_NO_WINDOW, no `start /min`
-            // wrapper (that flashed a minimized prompt).
-            let mut cmd = std::process::Command::new("cmd");
-            cmd.arg("/C").arg(&bat_path)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            cmd.spawn().map_err(|e| e.to_string())?;
-            return Ok(());
+        // No batch helper: a self-deleting .bat made cmd print
+        // "The batch file cannot be found." and left a console
+        // window open (field failure 2026-12-19). Instead copy
+        // this exe to temp and relaunch it in --apply-update
+        // mode; it waits for us, installs, relaunches.
+        let helper = std::env::temp_dir().join("picket-update-helper.exe");
+        std::fs::copy(&exe, &helper).map_err(|e| e.to_string())?;
+        let mut cmd = std::process::Command::new(&helper);
+        cmd.arg("--apply-update")
+            .arg(std::process::id().to_string())
+            .arg(&installer).arg(&install_dir).arg(&exe)
+            .arg(&pending).arg(&installed)
+            .current_dir(std::env::temp_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        cmd.spawn().map_err(|e| e.to_string())?;
+        return Ok(());
     }
     Err("Update staged but could not start silently".into())
 }
@@ -168,3 +147,64 @@ mod tests {
         assert!(!is_newer("v0.1.0", "0.2.0"));
     }
 }
+
+/// --apply-update <pid> <installer> <instdir> <exe> <pending> <marker>
+/// Runs from a temp copy of the exe. Returns true if handled.
+pub fn apply_update_mode() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a.as_str()) != Some("--apply-update") {
+        return false;
+    }
+    let (Some(pid), Some(installer), Some(instdir), Some(exe),
+         Some(pending), Some(marker)) =
+        (args.get(2), args.get(3), args.get(4), args.get(5),
+         args.get(6), args.get(7)) else { return true };
+    // Wait for the old host to exit (max 60s).
+    if let Ok(pid) = pid.parse::<u32>() {
+        for _ in 0..120 {
+            if !process_alive(pid) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let ok = std::process::Command::new(installer)
+        .arg("/S").arg(format!("/D={instdir}"))
+        .status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        let _ = std::fs::rename(pending, marker);
+        let _ = std::fs::remove_file(installer);
+    } else {
+        let _ = std::fs::remove_file(pending);
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--tray");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let _ = cmd.spawn();
+    true
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let mut code = 0u32;
+                let alive = GetExitCodeProcess(h, &mut code).is_ok()
+                    && code == 259; // STILL_ACTIVE
+                let _ = CloseHandle(h);
+                alive
+            }
+            Err(_) => false,
+        }
+    }
+}
+#[cfg(not(windows))]
+fn process_alive(_pid: u32) -> bool { false }

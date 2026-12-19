@@ -102,6 +102,7 @@ fn window_exe() -> PathBuf {
 }
 
 fn main() {
+    if updater::apply_update_mode() { return; }
     win::init_dpi();
     // Jump-list / taskbar commands: --settings, --toggle, --quit.
     // Boot launch (Start with Windows passes --tray): pickets +
