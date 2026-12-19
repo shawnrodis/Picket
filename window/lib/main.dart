@@ -1176,7 +1176,7 @@ class _PicketPageState extends State<PicketPage>
     SchedulerBinding.instance.addTimingsCallback(_diag.addTimings);
     _heightAnim = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 280),
+      duration: const Duration(milliseconds: 220),
     )..addListener(_heightAnimTick);
     kWindowChannel.setMethodCallHandler(_onNativeCall);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1423,8 +1423,7 @@ class _PicketPageState extends State<PicketPage>
       begin: _revealH ?? (expand ? _titlebarPhysical : _fullHeight),
       end: expand ? _fullHeight : _titlebarPhysical,
     ).animate(
-      CurvedAnimation(parent: _heightAnim!,
-          curve: expand ? Curves.easeOutQuart : Curves.easeInOutCubic),
+      CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
     );
     _diag.mark('anim-start');
     unawaited(_heightAnim!.forward(from: 0));
@@ -2783,21 +2782,7 @@ class _PicketPageState extends State<PicketPage>
               // No separate fade stage while opening/closing:
               // the whole picket animates as one unit.
               fade && !_revealAnimating,
-              AnimatedBuilder(
-                animation: _heightAnim ?? const AlwaysStoppedAnimation(0),
-                builder: (context, child) {
-                  if (!_revealAnimating || _heightTween == null) {
-                    return child!;
-                  }
-                  final scaleY = ((_heightTween!.value) / _fullHeight)
-                      .clamp(0.05, 1.0).toDouble();
-                  return Transform(
-                    alignment: Alignment.topCenter,
-                    transform: Matrix4.diagonal3Values(1, scaleY, 1),
-                    child: child,
-                  );
-                },
-                child: Stack(
+              Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
                   Container(
@@ -2822,7 +2807,6 @@ class _PicketPageState extends State<PicketPage>
                   ..._glowEdges(_settleSides, _settleOpacity),
                   ..._resizeZones(),
                 ],
-                ),
               ),
             ),
           ),

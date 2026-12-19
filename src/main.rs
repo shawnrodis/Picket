@@ -845,9 +845,9 @@ impl Host {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64).unwrap_or(0);
-                    // Closing animation (280ms) must finish before
+                    // Closing animation (220ms) must finish before
                     // another picket's opening initiates.
-                    self.expand_gate_until_ms = now + 300;
+                    self.expand_gate_until_ms = now + 230;
                 }
             }
             "configure" => self.show_settings = true,
