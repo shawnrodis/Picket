@@ -1,13 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod import;
 mod model;
+mod native;
 mod scroll;
 mod updater;
 mod win;
 
-use model::{Config, Fence, FenceKind, Rule, RuleKind, SortMode, Tab};
-use scroll::SmoothScroll;
-use std::collections::{HashMap, HashSet};
+use model::{Config, Fence, FenceKind, Rule, RuleKind, Tab};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -20,12 +20,8 @@ fn main() -> eframe::Result {
                 width: 64,
                 height: 64,
             })
-            // Transparent root: eframe's wgpu integration reads
-            // transparent-backbuffer support from the ROOT viewport
-            // only. Without this, fence viewports got an opaque
-            // alpha mode and rendered solid black. Settings panel
-            // fills its own background, so it stays opaque-looking.
-            .with_transparent(true)
+            // Settings is a normal opaque window; pickets
+            // are native layered windows (see native.rs).
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([720.0, 520.0]),
         // Wgpu, not the default Glow renderer: Homestead learned
@@ -34,8 +30,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
-    // One frame in flight: fewer swapchain buffers per picket
-    // viewport (RAM), still vsync-paced.
+    // One frame in flight for the settings window.
     options.wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     // PdfCraft's proven Windows wgpu setup: Direct3D 12 only
     // (never load Vulkan drivers), presenting through a
@@ -110,8 +105,6 @@ fn preview_mockup(ui: &mut egui::Ui, tab: &str) {
 
 struct App {
     cfg: Config,
-    scrolls: HashMap<u64, SmoothScroll>,
-    icons: HashMap<PathBuf, Option<egui::TextureHandle>>,
     desktop_items: Vec<PathBuf>,
     last_scan: Instant,
     dblclick_rx: std::sync::mpsc::Receiver<win::DesktopEvent>,
@@ -130,32 +123,18 @@ struct App {
     tray_rx: Option<std::sync::mpsc::Receiver<String>>,
     dirty: bool,
     last_frame: Instant,
-    last_pin: Instant,
     last_update_check: Instant,
     last_icon_hide: Instant,
     peek_key_was_down: bool,
-    hover_expanded: HashSet<u64>,
-    hover_seen: HashMap<u64, Instant>,
-    anim_h: HashMap<u64, f32>,
     settings_tab: &'static str,
-    selected: Option<PathBuf>,
-    editing_title: Option<u64>,
-    edit_text: String,
-    drag_item: Option<(u64, PathBuf)>,
     pending_fences: Vec<Fence>,
-    dragging_fence: Option<u64>,
-    resizing_fence: Option<u64>,
-    menu_open: Option<u64>,
-    typeahead: String,
-    typeahead_at: Option<Instant>,
-    typeahead_fence: Option<u64>,
-    fling_vel: f32,
     first_launch: bool,
     page_key_was_down: bool,
     portal_nav: HashMap<u64, PathBuf>,
     portal_filter: HashMap<u64, String>,
     last_screen: String,
     win_d_was_down: bool,
+    native: native::Manager,
 }
 
 impl App {
@@ -177,15 +156,12 @@ impl App {
             let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
             for f in &mut cfg.fences {
                 let vh = if f.rolled_up { 34.0 } else { f.h };
-                let (nx, ny) = resolve_overlap(f.x, f.y, f.w, vh,
+                let (nx, ny) = native::resolve_overlap(f.x, f.y, f.w, vh,
                     &areas, &placed);
                 f.x = nx; f.y = ny;
                 placed.push((f.x, f.y, f.w, vh));
             }
         }
-        // Create the snap-preview overlay now, hidden: creating
-        // any window mid-drag breaks the OS drag (see win.rs).
-        win::snap_preview_init();
         win::set_start_with_windows(cfg.start_with_windows);
         cfg.daily_backup();
         if cfg.hide_desktop_icons {
@@ -194,8 +170,6 @@ impl App {
         let (tray, tray_rx) = make_tray();
         Self {
             cfg,
-            scrolls: HashMap::new(),
-            icons: HashMap::new(),
             desktop_items: model::desktop_items(),
             last_scan: Instant::now(),
             dblclick_rx: win::desktop_events(),
@@ -214,39 +188,21 @@ impl App {
             tray_rx,
             dirty: false,
             last_frame: Instant::now(),
-            last_pin: Instant::now(),
             last_update_check: Instant::now(),
             last_icon_hide: Instant::now(),
             peek_key_was_down: false,
-            hover_expanded: HashSet::new(),
-            hover_seen: HashMap::new(),
-            anim_h: HashMap::new(),
             settings_tab: "Welcome",
-            selected: None,
-            editing_title: None,
-            edit_text: String::new(),
-            drag_item: None,
             pending_fences: Vec::new(),
-            dragging_fence: None,
-            resizing_fence: None,
-            menu_open: None,
-            typeahead: String::new(),
-            typeahead_at: None,
-            typeahead_fence: None,
-            fling_vel: 0.0,
             first_launch,
             page_key_was_down: false,
             portal_nav: HashMap::new(),
             portal_filter: HashMap::new(),
             last_screen: String::new(),
             win_d_was_down: false,
+            native: native::Manager::new(),
         }
     }
     fn save(&mut self) {
-        // Never write config / toggle the desktop icon layer
-        // mid-drag: sync_pos marked dirty every frame, so this
-        // ran per frame and flickered Explorer under the drag.
-        if self.dragging_fence.is_some() { return; }
         if self.dirty {
             win::set_desktop_icons_visible(!self.cfg.hide_desktop_icons);
             self.cfg.save();
@@ -287,9 +243,9 @@ mod tray_icon {
 
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        self.native.shutdown();
         win::set_desktop_icons_visible(true);
     }
-    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] } // fence viewports are transparent; opaque clear made them solid black
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -299,7 +255,6 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.show_settings = false;
         }
-        let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0001, 0.1);
         self.last_frame = Instant::now();
 
         // Desktop double-click toggles fences; left+right drag
@@ -316,26 +271,10 @@ impl eframe::App for App {
                     if self.cfg.create_gesture {
                         let mut f = Fence::group("New picket", x, y, w, h);
                         f.page = self.cfg.page;
-                        self.editing_title = Some(f.id);
-                        self.edit_text = f.title.clone();
                         self.cfg.fences.push(f);
                         self.dirty = true;
                     }
                 }
-            }
-        }
-        // Icon drag between fences / to desktop completes on release.
-        if self.drag_item.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(30));
-            if !win::key_down(win::VK_LBUTTON) {
-                let (src_id, path) = self.drag_item.take().unwrap();
-                let (cx, cy) = win::cursor_pos();
-                let target = self.cfg.fences.iter().find(|f| {
-                    let h = if f.rolled_up
-                        && !self.hover_expanded.contains(&f.id) { 34.0 } else { f.h };
-                    cx >= f.x && cx <= f.x + f.w && cy >= f.y && cy <= f.y + h
-                }).map(|f| f.id);
-                self.drop_item(src_id, target, path);
             }
         }
         // Peek hotkeys: Win+Space toggles peek, Win+Ctrl+Space holds.
@@ -380,9 +319,7 @@ impl eframe::App for App {
             self.last_update_check = Instant::now();
             self.update_rx = Some(updater::check_async());
         }
-        if self.dragging_fence.is_some() {
-            self.last_scan = Instant::now();
-        } else if self.last_scan.elapsed() > Duration::from_secs(2) {
+        if self.last_scan.elapsed() > Duration::from_secs(2) {
             self.desktop_items = model::desktop_items();
             self.last_scan = Instant::now();
         }
@@ -442,72 +379,14 @@ impl eframe::App for App {
         let peeking = self.peek_until.map(|t| Instant::now() < t).unwrap_or(false);
         if peeking { ctx.request_repaint(); }
 
-        // Fence viewports.
-        if !self.cfg.hidden {
-            let page = self.cfg.page;
-            let fence_ids: Vec<u64> = self.cfg.fences.iter()
-                .filter(|f| f.page == page).map(|f| f.id).collect();
-            for id in fence_ids {
-                self.show_fence(&ctx, id, dt, peeking);
-            }
-            // Live snap preview: ghost outline where the dragged
-            // picket will land (corner/edge/neighbour), so the
-            // snap is visible before release. Native layered
-            // overlay (win::snap_preview_*), NOT an egui viewport:
-            // spawning a viewport mid-OS-drag broke drag capture
-            // and painted an opaque white bar. The overlay is
-            // pre-created, colour-key transparent, mouse-
-            // passthrough and never activates.
-            let mut preview_shown = false;
-            if let Some(drag_id) = self.dragging_fence {
-                if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
-                    if let Some(f) = self.cfg.fences.iter()
-                        .find(|f| f.id == drag_id).cloned() {
-                        let cur_h = if f.rolled_up { 34.0 } else { f.h };
-                        let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter()
-                            .filter(|o| o.id != drag_id)
-                            .map(|o| (o.x, o.y, o.w,
-                                if o.rolled_up { 34.0 } else { o.h }))
-                            .collect();
-                        let (nx, ny) = snap_target(f.x, f.y, f.w, cur_h,
-                            &win::work_areas(), &others);
-                        let (nx, ny) = resolve_overlap(nx, ny, f.w, cur_h,
-                            &win::work_areas(), &others);
-                        if (nx - f.x).abs() > 1.0 || (ny - f.y).abs() > 1.0 {
-                            win::snap_preview_show(nx, ny, f.w, cur_h);
-                            preview_shown = true;
-                        }
-                    }
-                }
-                ctx.request_repaint();
-            }
-            if !preview_shown {
-                win::snap_preview_hide();
-            }
-            // Re-pin to desktop bottom periodically (Explorer restarts,
-            // focus changes can raise windows).
-            // Time-based, not frame-count: % 120 frames at high
-            // refresh was under a second, and SetWindowPos that
-            // often made small pickets wobble. 30 s is plenty.
-            if self.dragging_fence.is_some() {
-                // No re-pin SetWindowPos anywhere near a drag,
-                // and none immediately on release either.
-                self.last_pin = Instant::now();
-                self.last_icon_hide = Instant::now();
-            }
-            if self.last_pin.elapsed() > Duration::from_secs(30)
-                && self.dragging_fence.is_none()
-                && self.resizing_fence.is_none() {
-                self.last_pin = Instant::now();
-                for f in &self.cfg.fences {
-                    win::pin_to_desktop(&format!("Picket picket {}", f.id));
-                }
-            }
-            if self.cfg.hide_desktop_icons
-                && self.last_icon_hide.elapsed() > Duration::from_secs(2) {
-                self.last_icon_hide = Instant::now();
-                win::set_desktop_icons_visible(false);
-            }
+        // Picket windows are native Win32 layered windows;
+        // egui only runs settings. Sync state out, drain
+        // events back in.
+        self.sync_native(peeking);
+        if self.cfg.hide_desktop_icons
+            && self.last_icon_hide.elapsed() > Duration::from_secs(2) {
+            self.last_icon_hide = Instant::now();
+            win::set_desktop_icons_visible(false);
         }
 
         // Settings in the root window.
@@ -527,644 +406,226 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn show_fence(&mut self, ctx: &egui::Context, id: u64, dt: f32, peeking: bool) {
-        let Some(idx) = self.cfg.fences.iter().position(|f| f.id == id) else { return };
-        let fence = self.cfg.fences[idx].clone();
-        let expanded = !fence.rolled_up || !self.cfg.rollup_enabled
-            || self.hover_expanded.contains(&fence.id)
-            || self.resizing_fence == Some(fence.id);
-        let target_h = if expanded { fence.h } else { 34.0 };
-        let any_drag = self.dragging_fence.is_some();
-        let cur = self.anim_h.entry(fence.id).or_insert(target_h);
-        if any_drag {
-            // Height frozen for every picket during a drag: no
-            // animation step, no size change, nothing for the
-            // OS drag to fight.
-        } else if self.resizing_fence == Some(fence.id) {
-            // No height animation fighting a drag/resize: lagging
-            // height lets the pointer outrun the bottom edge,
-            // which read as hover-leave and rolled the picket up.
-            *cur = target_h;
+    /// Push picket state to the native windows and apply the
+    /// events they send back (drag/resize finished, menus,
+    /// rename, drops...).
+    fn sync_native(&mut self, peeking: bool) {
+        for ev in self.native.drain() {
+            self.apply_native_event(ev);
         }
-        if !any_drag {
-            let k = 1.0 - (-dt / 0.09).exp();
-            *cur += (target_h - *cur) * k;
-            if (target_h - *cur).abs() < 1.0 { *cur = target_h; }
-            else { ctx.request_repaint(); }
-        }
-        let height = *cur;
-        let mut builder = egui::ViewportBuilder::default()
-            .with_title(format!("Picket picket {}", fence.id));
-        if !any_drag {
-            // Position, size and window level are only asserted
-            // when nothing is being dragged. Re-applying them
-            // every frame during an OS drag (SetWindowPos for
-            // every picket, HWND_BOTTOM for the dragged one)
-            // fought the drag and wobbled, worst at fractional
-            // DPI where logical->physical rounding oscillates.
-            // During a drag the builder carries no geometry at
-            // all: pure OS drag, zero app repositioning until
-            // release, when snap/overlap apply once.
-            builder = builder
-                .with_position([fence.x, fence.y])
-                .with_inner_size([fence.w, height])
-                .with_window_level(if peeking {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::AlwaysOnBottom
-                });
-        }
-        let builder = builder
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_has_shadow(false);
-        let vid = egui::ViewportId::from_hash_of(("picket", fence.id));
-        let mut action = FenceAction::default();
-        ctx.show_viewport_immediate(vid, builder, |ui, _class| {
-            action = self.fence_ui(ui, &fence, dt, expanded);
-        });
-        self.apply_fence_action(idx, action);
+        let style = native::Style {
+            opacity: self.cfg.opacity,
+            tint: self.cfg.tint,
+            titlebar_tint: self.cfg.titlebar_tint,
+            icon_size: self.cfg.icon_size,
+            show_titles: self.cfg.show_titles,
+            hide_scrollbars: self.cfg.hide_scrollbars,
+            corner_radius: self.cfg.corner_radius,
+            fade_until_mouseover: self.cfg.fade_until_mouseover,
+            rollup_enabled: self.cfg.rollup_enabled,
+            tabs_enabled: self.cfg.tabs_enabled,
+            tabs_mouseover: self.cfg.tabs_mouseover,
+            lock_all: self.cfg.lock_all,
+            snap_enabled: self.cfg.snap_enabled,
+            snap_even_multiples: self.cfg.snap_even_multiples,
+        };
+        let page = self.cfg.page;
+        let data: Vec<native::PicketData> = self.cfg.fences.iter()
+            .filter(|f| f.page == page)
+            .map(|f| {
+                let (portal_root, portal_dir) = match f.kind() {
+                    FenceKind::Portal { path } => {
+                        let dir = self.portal_nav.get(&f.id).cloned()
+                            .unwrap_or_else(|| path.clone());
+                        (Some(path.clone()), dir)
+                    }
+                    _ => (None, PathBuf::new()),
+                };
+                let mut items = match f.kind() {
+                    FenceKind::Portal { .. } => model::list_dir(&portal_dir),
+                    _ => f.items(&self.desktop_items, &self.cfg.rules),
+                };
+                let filter = self.portal_filter.get(&f.id)
+                    .cloned().unwrap_or_default();
+                if !filter.is_empty() {
+                    let needle = filter.to_lowercase();
+                    items.retain(|p| p.file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase()
+                            .contains(&needle))
+                        .unwrap_or(false));
+                }
+                native::PicketData {
+                    fence: f.clone(), items, portal_root, portal_dir,
+                    filter,
+                }
+            }).collect();
+        self.native.sync(data, style, !self.cfg.hidden, peeking);
     }
 
-    fn fence_ui(&mut self, ui: &mut egui::Ui, fence: &Fence, dt: f32, expanded: bool) -> FenceAction {
-        let mut act = FenceAction::default();
-        let mut opacity = fence.opacity.unwrap_or(self.cfg.opacity);
-        if self.cfg.fade_until_mouseover
-            && !ui.rect_contains_pointer(ui.max_rect()) {
-            opacity *= 0.3;
-        }
-        let tint = fence.tint.unwrap_or(self.cfg.tint);
-        let panel = egui::Color32::from_rgba_unmultiplied(
-            tint[0], tint[1], tint[2], (opacity * 255.0) as u8);
-        let rect = ui.max_rect();
-        // Rolled-up pickets expand on hover, collapse after the
-        // pointer leaves (small grace so it doesn't flicker).
-        // Resize drag owns the picket: never hover-collapse
-        // mid-resize (pointer can leave the rect while pulling
-        // an edge past the current bounds).
-        if self.resizing_fence == Some(fence.id)
-            && !ui.input(|i| i.pointer.primary_down()) {
-            self.resizing_fence = None;
-            self.hover_seen.insert(fence.id, Instant::now());
-        }
-        if fence.rolled_up && self.cfg.rollup_enabled
-            && self.dragging_fence != Some(fence.id) {
-            if self.resizing_fence == Some(fence.id) {
-                self.hover_seen.insert(fence.id, Instant::now());
-                self.hover_expanded.insert(fence.id);
-            } else if ui.rect_contains_pointer(rect) {
-                self.hover_seen.insert(fence.id, Instant::now());
-                if self.hover_expanded.insert(fence.id) {
-                    ui.ctx().request_repaint();
-                }
-            } else if self.hover_expanded.contains(&fence.id) {
-                let seen = self.hover_seen.get(&fence.id).copied()
-                    .unwrap_or_else(Instant::now);
-                if hover_should_collapse(false, seen.elapsed()) {
-                    self.hover_expanded.remove(&fence.id);
-                    ui.ctx().request_repaint();
-                } else {
-                    ui.ctx().request_repaint_after(Duration::from_millis(60));
+    fn apply_native_event(&mut self, ev: native::Event) {
+        use native::Event as E;
+        match ev {
+            E::Geometry { id, x, y, w, h } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.x = x; f.y = y; f.w = w; f.h = h;
+                    self.dirty = true;
                 }
             }
-        }
-        ui.painter().rect_filled(rect, self.cfg.corner_radius, panel);
-        ui.painter().rect_stroke(rect, self.cfg.corner_radius,
-            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)),
-            egui::StrokeKind::Inside);
-
-        // Dark titlebar strip (not grey): slightly more opaque
-        // than the panel, same family.
-        let tb = self.cfg.titlebar_tint;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 30.0)),
-            self.cfg.corner_radius,
-            egui::Color32::from_rgba_unmultiplied(tb[0], tb[1], tb[2],
-                ((opacity + 0.3).min(1.0) * 255.0) as u8));
-        // Title bar: drag to move, double-click to roll up.
-        let title_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 30.0));
-        let title_resp = ui.interact(title_rect, ui.id().with("title"),
-            egui::Sense::click_and_drag());
-        if self.editing_title == Some(fence.id) {
-            let edit_rect = egui::Rect::from_min_size(
-                rect.min + egui::vec2(6.0, 4.0), egui::vec2(rect.width() - 12.0, 22.0));
-            let resp = ui.put(edit_rect,
-                egui::TextEdit::singleline(&mut self.edit_text));
-            resp.request_focus();
-            if resp.lost_focus()
-                || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                act.rename_to = Some(self.edit_text.trim().to_string());
-                self.editing_title = None;
-            }
-        } else if self.cfg.show_titles {
-            ui.painter().with_clip_rect(egui::Rect::from_min_max(
-                rect.min + egui::vec2(34.0, 0.0),
-                egui::pos2(rect.max.x - 30.0, rect.min.y + 30.0)))
-                .text(rect.min + egui::vec2(40.0, 15.0),
-                egui::Align2::LEFT_CENTER, &fence.title,
-                egui::FontId::proportional(14.0), egui::Color32::from_white_alpha(220));
-        }
-        // Hamburger menu (top-left) and X remove (top-right).
-        let burger = egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 0.0), egui::vec2(26.0, 30.0));
-        let burger_resp = ui.interact(burger, ui.id().with("burger"),
-            egui::Sense::click());
-        // Drawn hamburger (the glyph is tofu in the bundled font).
-        for dy in [-4.0, 0.0, 4.0] {
-            let c = burger.center() + egui::vec2(0.0, dy);
-            ui.painter().line_segment(
-                [c - egui::vec2(6.0, 0.0), c + egui::vec2(6.0, 0.0)],
-                egui::Stroke::new(1.6, egui::Color32::from_white_alpha(200)));
-        }
-        burger_resp.context_menu(|ui| {
-            if ui.button("Rename picket").clicked() {
-                self.editing_title = Some(fence.id);
-                self.edit_text = fence.title.clone();
-                ui.close();
-            }
-            ui.menu_button("View", |ui| {
-                if ui.selectable_label(!fence.list_view, "Icons").clicked() {
-                    act.list_view = Some(false); ui.close();
+            E::Combine { src, dst } => {
+                if let Some(pos) = self.cfg.fences.iter()
+                    .position(|f| f.id == src) {
+                    let src_f = self.cfg.fences.remove(pos);
+                    if let Some(dst_f) = self.cfg.fences.iter_mut()
+                        .find(|f| f.id == dst) {
+                        dst_f.tabs.extend(src_f.tabs);
+                        dst_f.active_tab = dst_f.tabs.len() - 1;
+                    }
+                    self.dirty = true;
                 }
-                if ui.selectable_label(fence.list_view, "List").clicked() {
-                    act.list_view = Some(true); ui.close();
+            }
+            E::Delete(id) => {
+                self.cfg.fences.retain(|f| f.id != id);
+                self.dirty = true;
+            }
+            E::ToggleRollup(id) => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.rolled_up = !f.rolled_up;
+                    self.dirty = true;
                 }
-            });
-            ui.menu_button("Sort by", |ui| {
-                for (label, mode) in [("Name", SortMode::Name),
-                                      ("Type", SortMode::Type),
-                                      ("Date modified", SortMode::Date)] {
-                    if ui.selectable_label(fence.sort == mode, label).clicked() {
-                        act.sort = Some(mode); ui.close();
+            }
+            E::ToggleLock(id) => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.locked = !f.locked;
+                    self.dirty = true;
+                }
+            }
+            E::Configure => {
+                self.show_settings = true;
+                self.settings_tab = "Welcome";
+            }
+            E::Rename { id, title } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.title = title;
+                    self.dirty = true;
+                }
+            }
+            E::SetTab { id, tab } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.active_tab = tab.min(f.tabs.len().saturating_sub(1));
+                    self.dirty = true;
+                }
+            }
+            E::AddTab(id) => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    let n = f.tabs.len() + 1;
+                    f.tabs.push(Tab { title: format!("Tab {n}"),
+                        kind: FenceKind::Group { items: vec![] } });
+                    f.active_tab = f.tabs.len() - 1;
+                    self.dirty = true;
+                }
+            }
+            E::DetachTab { id, tab } => {
+                let mut detached = None;
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    if f.tabs.len() > 1 && tab < f.tabs.len() {
+                        let t = f.tabs.remove(tab);
+                        f.active_tab = 0;
+                        let mut nf = Fence::group(&t.title,
+                            f.x + 40.0, f.y + 40.0, f.w, f.h);
+                        nf.tabs = vec![t];
+                        nf.page = f.page;
+                        detached = Some(nf);
                     }
                 }
-            });
-            if ui.button(if fence.rolled_up { "Unroll" } else { "Roll up" }).clicked() {
-                act.toggle_rollup = true; ui.close();
+                if let Some(nf) = detached {
+                    self.pending_fences.push(nf);
+                    self.dirty = true;
+                }
             }
-            if ui.button("Configure Picket...").clicked() {
-                act.configure = true; ui.close();
+            E::Sort { id, mode } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.sort = mode;
+                    self.dirty = true;
+                }
             }
-        });
-        if burger_resp.clicked() {
-            self.menu_open = if self.menu_open == Some(fence.id) {
-                None
-            } else { Some(fence.id) };
-        }
-        if self.menu_open == Some(fence.id) {
-            let pos = rect.min + egui::vec2(4.0, 32.0);
-            egui::Area::new(ui.id().with("burger-menu"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pos)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(170.0);
-                        if ui.button(if fence.rolled_up { "Unroll" }
-                                     else { "Roll up" }).clicked() {
-                            act.toggle_rollup = true;
-                            self.menu_open = None;
+            E::IconSize { id, size } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.icon_size = Some(size);
+                    self.dirty = true;
+                }
+            }
+            E::ToggleTitles => {
+                self.cfg.show_titles = !self.cfg.show_titles;
+                self.dirty = true;
+            }
+            E::Opacity { id, opacity } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.opacity = opacity;
+                    self.dirty = true;
+                }
+            }
+            E::Tint { id, tint } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.tint = tint;
+                    self.dirty = true;
+                }
+            }
+            E::ListView { id, list } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    f.list_view = list;
+                    self.dirty = true;
+                }
+            }
+            E::Dropped { id, files } => {
+                if let Some(f) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == id) {
+                    let ti = f.active_tab.min(f.tabs.len() - 1);
+                    match &mut f.tabs[ti].kind {
+                        FenceKind::Group { items } => {
+                            for p in files {
+                                f.excluded.retain(|e| e != &p);
+                                if !items.contains(&p) { items.push(p); }
+                            }
                         }
-                        if ui.button(if fence.locked { "Unlock position" }
-                                     else { "Lock position" }).clicked() {
-                            act.toggle_lock = true;
-                            self.menu_open = None;
+                        FenceKind::Portal { path: folder } => {
+                            for p in files {
+                                if let Some(name) = p.file_name() {
+                                    let dest = folder.join(name);
+                                    if dest != p && !dest.exists() {
+                                        let _ = std::fs::rename(&p, &dest);
+                                    }
+                                }
+                            }
                         }
-                        if ui.button("Configure Picket...").clicked() {
-                            act.configure = true;
-                            self.menu_open = None;
-                        }
-                        if ui.button("Delete picket").clicked() {
-                            act.delete = true;
-                            self.menu_open = None;
-                        }
-                    });
-                });
-            if ui.input(|i| i.pointer.primary_pressed())
-                && !burger_resp.hovered()
-                && ui.input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| p.x > rect.min.x + 190.0
-                                  || p.y > rect.min.y + 170.0) {
-                self.menu_open = None;
-            }
-        }
-        let x_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.max.x - 26.0, rect.min.y), egui::vec2(26.0, 30.0));
-        let x_resp = ui.interact(x_rect, ui.id().with("close"),
-            egui::Sense::click());
-        // Drawn X (same tofu risk as the hamburger).
-        let xc = x_rect.center();
-        let xcol = if x_resp.hovered() { egui::Color32::from_rgb(255, 120, 120) }
-            else { egui::Color32::from_white_alpha(170) };
-        for (a, b) in [(-4.5, -4.5), (4.5, -4.5)] {
-            ui.painter().line_segment(
-                [xc + egui::vec2(a, b), xc - egui::vec2(a, b)],
-                egui::Stroke::new(1.6, xcol));
-        }
-        if x_resp.clicked() { act.delete = true; }
-        if title_resp.drag_started() && !fence.locked && !self.cfg.lock_all {
-            self.dragging_fence = Some(fence.id);
-            // OS window drag (WM_NCLBUTTONDOWN/HTCAPTION via
-            // winit): the OS moves the window with the pointer.
-            // Per-frame drag_delta + SetWindowPos fed back on
-            // itself (window moves -> pointer-relative delta
-            // flips) and wobbled.
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        // Sync stored position from the real window rect (the OS
-        // owns it during drag); snap once the pointer releases.
-        if let Some(outer) = ui.input(|i| i.viewport().outer_rect) {
-            act.sync_pos = Some(outer.min);
-        }
-        if self.dragging_fence == Some(fence.id)
-            && !ui.input(|i| i.pointer.primary_down()) {
-            self.dragging_fence = None;
-            act.snap = true;
-        }
-        // Touch tap on titlebar toggles open/closed.
-        let touch_tap = ui.input(|i| i.events.iter().any(|e| matches!(e,
-            egui::Event::Touch { phase: egui::TouchPhase::End, pos, .. }
-            if title_rect.contains(*pos))));
-        if touch_tap {
-            act.toggle_rollup = true;
-            if fence.rolled_up { self.hover_expanded.insert(fence.id); }
-        } else if title_resp.double_clicked() && self.cfg.rollup_double_click {
-            act.toggle_rollup = true;
-        }
-        // Left-click title = drag only. Rename lives in the
-        // right-click menu so it never fights dragging.
-        title_resp.context_menu(|ui| {
-            if ui.button("Rename picket").clicked() {
-                self.editing_title = Some(fence.id);
-                self.edit_text = fence.title.clone();
-                ui.close();
-            }
-            ui.menu_button("View", |ui| {
-                for (label, size) in [("Small icons", 32.0),
-                                      ("Medium icons", 40.0),
-                                      ("Large icons", 56.0)] {
-                    if ui.selectable_label(self.cfg.icon_size == size, label).clicked() {
-                        act.icon_size = Some(size);
-                        ui.close();
                     }
-                }
-                if ui.selectable_label(self.cfg.show_titles, "Show title").clicked() {
-                    act.toggle_titles = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Sort by", |ui| {
-                for (label, mode) in [("Name", SortMode::Name),
-                                      ("Type", SortMode::Type),
-                                      ("Date modified", SortMode::Date)] {
-                    if ui.selectable_label(fence.sort == mode, label).clicked() {
-                        act.sort = Some(mode);
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("Opacity / color", |ui| {
-                let mut op = fence.opacity.unwrap_or(self.cfg.opacity);
-                if ui.add(egui::Slider::new(&mut op, 0.2..=1.0)
-                    .text("Opacity")).changed() {
-                    act.opacity = Some(op);
-                }
-                let t = fence.tint.unwrap_or(self.cfg.tint);
-                let mut col = egui::Color32::from_rgb(t[0], t[1], t[2]);
-                if ui.color_edit_button_srgba(&mut col).changed() {
-                    act.tint = Some([col.r(), col.g(), col.b()]);
-                }
-                if ui.button("Reset to global").clicked() {
-                    act.opacity = Some(-1.0);
-                    ui.close();
-                }
-            });
-            ui.separator();
-            if ui.button(if fence.rolled_up { "Unroll" } else { "Roll up" }).clicked() {
-                act.toggle_rollup = true; ui.close();
-            }
-            if self.cfg.tabs_enabled && ui.button("Add tab (group)").clicked() {
-                act.add_tab = true; ui.close();
-            }
-            if ui.button(if fence.locked { "Unlock position" }
-                         else { "Lock position" }).clicked() {
-                act.toggle_lock = true; ui.close();
-            }
-            if ui.button("Delete picket").clicked() { act.delete = true; ui.close(); }
-            ui.separator();
-            if ui.button("Configure Picket...").clicked() {
-                act.configure = true; ui.close();
-            }
-        });
-        if !expanded {
-            if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, fence.id, &mut act); }
-            return act;
-        }
-
-        // Tabs.
-        let mut top = rect.min.y + 32.0;
-        if fence.tabs.len() > 1 {
-            let mut x = rect.min.x + 8.0;
-            for (i, tab) in fence.tabs.iter().enumerate() {
-                let w = 14.0 + tab.title.len() as f32 * 7.0;
-                let r = egui::Rect::from_min_size(egui::pos2(x, top), egui::vec2(w, 20.0));
-                let resp = ui.interact(r, ui.id().with(("tab", i)),
-                    egui::Sense::click_and_drag());
-                if resp.drag_started() && win::key_down(win::VK_SHIFT) {
-                    act.detach_tab = Some(i);
-                }
-                let col = if i == fence.active_tab {
-                    egui::Color32::from_white_alpha(60)
-                } else { egui::Color32::from_white_alpha(24) };
-                ui.painter().rect_filled(r, 4.0, col);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, &tab.title,
-                    egui::FontId::proportional(12.0), egui::Color32::from_white_alpha(220));
-                if resp.clicked() || (self.cfg.tabs_mouseover && resp.hovered()) {
-                    act.set_tab = Some(i);
-                }
-                x += w + 4.0;
-            }
-            top += 24.0;
-        }
-
-        if matches!(fence.kind(), FenceKind::Portal { .. }) {
-            let root = match fence.kind() {
-                FenceKind::Portal { path } => path.clone(),
-                _ => PathBuf::new(),
-            };
-            let cur = self.portal_nav.get(&fence.id).cloned()
-                .unwrap_or_else(|| root.clone());
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.min.x + 6.0, top), egui::vec2(rect.width() - 12.0, 22.0));
-            let mut bar_ui = ui.new_child(egui::UiBuilder::new()
-                .max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            if cur != root && bar_ui.button("< Back").clicked() {
-                if let Some(parent) = cur.parent() {
-                    if parent.starts_with(&root) {
-                        self.portal_nav.insert(fence.id, parent.to_path_buf());
-                    } else {
-                        self.portal_nav.remove(&fence.id);
-                    }
+                    self.dirty = true;
                 }
             }
-            bar_ui.label(cur.file_name().map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default());
-            let filter = self.portal_filter.entry(fence.id).or_default();
-            bar_ui.add(egui::TextEdit::singleline(filter)
-                .hint_text("Filter...").desired_width(110.0));
-            if bar_ui.button("Open folder").clicked() {
-                win::open_path(&cur);
+            E::DropItem { src, path, cursor } => {
+                let target = self.cfg.fences.iter().find(|f| {
+                    let h = if f.rolled_up { 34.0 } else { f.h };
+                    cursor.0 >= f.x && cursor.0 <= f.x + f.w
+                        && cursor.1 >= f.y && cursor.1 <= f.y + h
+                }).map(|f| f.id);
+                self.drop_item(src, target, path);
             }
-            top += 26.0;
-        }
-        // Icon grid with smooth scrolling.
-        let mut items = match fence.kind() {
-            FenceKind::Portal { .. } => {
-                let dir = self.portal_nav.get(&fence.id).cloned()
-                    .unwrap_or_else(|| match fence.kind() {
-                        FenceKind::Portal { path } => path.clone(),
-                        _ => PathBuf::new(),
-                    });
-                model::list_dir(&dir)
+            E::PortalNav { id, dir } => {
+                self.portal_nav.insert(id, dir);
             }
-            _ => fence.items(&self.desktop_items, &self.cfg.rules),
-        };
-        if let Some(f) = self.portal_filter.get(&fence.id) {
-            if !f.is_empty() {
-                let needle = f.to_lowercase();
-                items.retain(|p| display_name(p).to_lowercase().contains(&needle));
-            }
-        }
-        let icon = fence.icon_size.unwrap_or(self.cfg.icon_size);
-        let view = egui::Rect::from_min_max(
-            egui::pos2(rect.min.x + 10.0, top),
-            egui::pos2(rect.max.x - 10.0, rect.max.y - 8.0));
-        let cols = if fence.list_view { 1 } else {
-            ((view.width() / (icon + 56.0).max(96.0)).floor() as usize).max(1)
-        };
-        let (cell_w, cell_h) = if fence.list_view {
-            (view.width(), 26.0)
-        } else {
-            (view.width() / cols as f32, icon + 50.0)
-        };
-        let rows = items.len().div_ceil(cols);
-        let content_h = rows as f32 * cell_h + 8.0; // bottom padding
-        // Type-ahead: typing jumps selection+scroll to first item
-        // with that prefix; same letter cycles; buffer resets ~1 s.
-        {
-            let typed: String = ui.input(|i| i.events.iter().filter_map(|e| {
-                if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }
-            }).collect());
-            let focused = ui.rect_contains_pointer(rect)
-                || self.selected.as_ref().is_some_and(|sel| items.contains(sel));
-            if focused && !typed.is_empty()
-                && self.editing_title.is_none() {
-                let now = Instant::now();
-                if self.typeahead_fence != Some(fence.id)
-                    || self.typeahead_at.is_none_or(|t| {
-                        now.duration_since(t) > Duration::from_millis(1000)
-                    }) {
-                    self.typeahead.clear();
-                }
-                self.typeahead_fence = Some(fence.id);
-                self.typeahead_at = Some(now);
-                for ch in typed.chars().filter(|c| c.is_alphanumeric()) {
-                    let c = ch.to_ascii_lowercase();
-                    // Single-letter only: each press cycles to
-                    // the next item starting with that letter.
-                    self.typeahead = c.to_string();
-                    let prefix = self.typeahead.clone();
-                    let cur = self.selected.as_ref()
-                        .and_then(|sel| items.iter().position(|p| p == sel));
-                    let start = cur.map(|i| i + 1).unwrap_or(0);
-                    let found = (0..items.len()).map(|k| (start + k) % items.len())
-                        .find(|&i| display_name(&items[i])
-                            .to_lowercase().starts_with(&prefix));
-                    if let Some(i) = found {
-                        self.selected = Some(items[i].clone());
-                        let row = (i / cols) as f32;
-                        let scroll = self.scrolls.entry(fence.id).or_default();
-                        scroll.max = (content_h - view.height()).max(0.0);
-                        scroll.target = (row * cell_h).clamp(0.0, scroll.max);
-                        ui.ctx().request_repaint();
-                    }
-                }
-            }
-        }
-        let hovered = ui.rect_contains_pointer(view);
-        let (offset, scroll_max) = {
-            let scroll = self.scrolls.entry(fence.id).or_default();
-            scroll.max = (content_h - view.height()).max(0.0);
-            if hovered {
-                let delta = ui.input(|i| i.smooth_scroll_delta.y);
-                if delta != 0.0 { scroll.wheel(delta); }
-            }
-            if scroll.tick(dt) {
-                ui.ctx().request_repaint(); // vsync-paced while moving
-            }
-            (scroll.offset, scroll.max)
-        };
-
-        // Touch/mouse drag on grid scrolls with fling momentum
-        // (app-drawer feel for Moonlight/Parsec streaming).
-        {
-            let drag = ui.interact(view, ui.id().with("grid-drag"),
-                egui::Sense::drag());
-            if drag.dragged() {
-                let dy = drag.drag_delta().y;
-                let scroll = self.scrolls.entry(fence.id).or_default();
-                scroll.max = scroll_max;
-                scroll.jump_to(scroll.offset - dy);
-                self.fling_vel = -dy / dt.max(0.001);
-            }
-            if drag.drag_stopped() && self.fling_vel.abs() > 50.0 {
-                let scroll = self.scrolls.entry(fence.id).or_default();
-                scroll.max = scroll_max;
-                scroll.target = (scroll.offset + self.fling_vel * 0.35)
-                    .clamp(0.0, scroll_max);
-                self.fling_vel = 0.0;
-                ui.ctx().request_repaint();
-            }
-        }
-        let painter = ui.painter().with_clip_rect(view);
-        for (i, path) in items.iter().enumerate() {
-            let (col, row) = (i % cols, i / cols);
-            let cell = grid_cell(view, col, row, cell_w, cell_h, offset);
-            if cell.max.y < view.min.y || cell.min.y > view.max.y { continue; }
-            let resp = ui.interact(cell, ui.id().with(("item", i)),
-                egui::Sense::click_and_drag());
-            if self.selected.as_deref() == Some(path.as_path()) {
-                painter.rect_filled(cell.shrink(2.0), 6.0,
-                    egui::Color32::from_rgba_unmultiplied(80, 140, 255, 90));
-            } else if resp.hovered() {
-                painter.rect_filled(cell.shrink(2.0), 6.0,
-                    egui::Color32::from_white_alpha(28));
-            }
-            if resp.clicked() {
-                self.selected = Some(path.clone());
-            }
-            if resp.drag_started() {
-                self.drag_item = Some((fence.id, path.clone()));
-                self.selected = Some(path.clone());
-            }
-            if resp.double_clicked() {
-                if path.is_dir()
-                    && matches!(fence.kind(), FenceKind::Portal { .. }) {
-                    self.portal_nav.insert(fence.id, path.clone());
-                } else {
-                    win::open_path(path);
-                }
-            }
-            // Icon texture (cached).
-            let tex = self.icon_texture(ui.ctx(), path);
-            let icon_rect = if fence.list_view {
-                egui::Rect::from_min_size(cell.min + egui::vec2(4.0, 3.0),
-                    egui::vec2(20.0, 20.0))
-            } else {
-                egui::Rect::from_center_size(
-                    egui::pos2(cell.center().x, cell.min.y + icon / 2.0 + 4.0),
-                    egui::vec2(icon, icon))
-            };
-            match tex {
-                Some(t) => {
-                    painter.image(t.id(), icon_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE);
-                }
-                None => {
-                    painter.rect_filled(icon_rect.shrink(6.0), 4.0,
-                        egui::Color32::from_white_alpha(70));
-                }
-            }
-            let label = display_name(path);
-            let mut job = egui::text::LayoutJob::single_section(
-                label,
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(12.0),
-                    color: egui::Color32::from_white_alpha(225),
-                    ..Default::default()
-                },
-            );
-            job.wrap = egui::text::TextWrapping {
-                max_width: (cell_w - 16.0).max(40.0),
-                max_rows: 2,
-                break_anywhere: false, // word-wrap, never mid-word
-                overflow_character: Some('\u{2026}'),
-            };
-            job.halign = if fence.list_view { egui::Align::LEFT }
-                else { egui::Align::Center };
-            let galley = ui.fonts_mut(|f| f.layout_job(job));
-            painter.galley(
-                if fence.list_view {
-                    egui::pos2(cell.min.x + 30.0, cell.center().y - 7.0)
-                } else {
-                    // halign=Center: galley is centered ON this
-                    // point, so anchor at the cell center.
-                    egui::pos2(cell.center().x,
-                               cell.min.y + icon + 6.0)
-                },
-                galley,
-                egui::Color32::from_white_alpha(225),
-            );
-        }
-        // Scrollbar.
-        if scroll_max > 0.0 && (!self.cfg.hide_scrollbars || hovered) {
-            let track = egui::Rect::from_min_max(
-                egui::pos2(view.max.x - 4.0, view.min.y),
-                egui::pos2(view.max.x, view.max.y));
-            let frac = view.height() / content_h.max(1.0);
-            let thumb_h = (track.height() * frac).max(24.0);
-            let thumb_y = track.min.y
-                + (track.height() - thumb_h) * (offset / scroll_max);
-            painter.rect_filled(
-                egui::Rect::from_min_size(egui::pos2(track.min.x, thumb_y),
-                    egui::vec2(4.0, thumb_h)),
-                2.0, egui::Color32::from_white_alpha(90));
-        }
-        let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter()
-            .filter_map(|f| Some(f.path().to_path_buf())).collect());
-        if !dropped.is_empty() { act.dropped = dropped; }
-        if !fence.locked && !self.cfg.lock_all { self.resize_zones(ui, rect, fence.id, &mut act); }
-        act
-    }
-
-    /// Drag any edge or corner to resize, with matching cursors.
-    fn resize_zones(&mut self, ui: &mut egui::Ui, rect: egui::Rect, fence_id: u64, act: &mut FenceAction) {
-        use egui::CursorIcon as C;
-        let e = 8.0;   // edge hit zone
-        let c = 16.0;  // corner hit zone
-        let (x0, y0, x1, y1) = (rect.min.x, rect.min.y, rect.max.x, rect.max.y);
-        let zones: [(egui::Rect, i8, i8, C); 8] = [
-            (egui::Rect::from_min_max(egui::pos2(x0 + c, y0), egui::pos2(x1 - c, y0 + e)), 0, -1, C::ResizeNorth),
-            (egui::Rect::from_min_max(egui::pos2(x0 + c, y1 - e), egui::pos2(x1 - c, y1)), 0, 1, C::ResizeSouth),
-            (egui::Rect::from_min_max(egui::pos2(x0, y0 + c), egui::pos2(x0 + e, y1 - c)), -1, 0, C::ResizeWest),
-            (egui::Rect::from_min_max(egui::pos2(x1 - e, y0 + c), egui::pos2(x1, y1 - c)), 1, 0, C::ResizeEast),
-            (egui::Rect::from_min_size(rect.min, egui::vec2(c, c)), -1, -1, C::ResizeNorthWest),
-            (egui::Rect::from_min_size(egui::pos2(x1 - c, y0), egui::vec2(c, c)), 1, -1, C::ResizeNorthEast),
-            (egui::Rect::from_min_size(egui::pos2(x0, y1 - c), egui::vec2(c, c)), -1, 1, C::ResizeSouthWest),
-            (egui::Rect::from_min_size(egui::pos2(x1 - c, y1 - c), egui::vec2(c, c)), 1, 1, C::ResizeSouthEast),
-        ];
-        for (zone, dx, dy, cursor) in zones {
-            let resp = ui.interact(zone, ui.id().with(("resize", dx, dy)),
-                egui::Sense::drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(cursor);
-            }
-            if resp.drag_started() {
-                self.resizing_fence = Some(fence_id);
-                self.hover_expanded.insert(fence_id);
-                self.hover_seen.insert(fence_id, Instant::now());
-            }
-            if resp.dragged() {
-                self.resizing_fence = Some(fence_id);
-                self.hover_seen.insert(fence_id, Instant::now());
-                act.resize_edge = Some((dx, dy, resp.drag_delta()));
-            }
-            if resp.drag_stopped() {
-                self.resizing_fence = None;
-                // Grace period restarts at release, not at the
-                // last frame the pointer was inside the rect.
-                self.hover_seen.insert(fence_id, Instant::now());
+            E::PortalFilter { id, filter } => {
+                self.portal_filter.insert(id, filter);
             }
         }
     }
@@ -1222,234 +683,6 @@ impl App {
             }
         }
         self.dirty = true;
-    }
-
-    fn icon_texture(&mut self, ctx: &egui::Context, path: &PathBuf)
-        -> Option<egui::TextureHandle> {
-        if let Some(t) = self.icons.get(path) {
-            return t.clone();
-        }
-        if self.icons.len() > 256 { self.icons.clear(); }
-        let tex = win::file_icon_rgba(path).map(|(w, h, px)| {
-            // Downscale to display size (<=64px) before upload.
-            let (w, h, px) = downscale_rgba(w, h, px, 64);
-            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
-            ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)
-        });
-        self.icons.insert(path.clone(), tex.clone());
-        tex
-    }
-
-    fn apply_fence_action(&mut self, idx: usize, act: FenceAction) {
-
-        if act.toggle_titles {
-            self.cfg.show_titles = !self.cfg.show_titles;
-            self.dirty = true;
-        }
-        if act.configure {
-            self.show_settings = true;
-            self.settings_tab = "Welcome";
-        }
-        if act.delete {
-            self.cfg.fences.remove(idx);
-            self.dirty = true;
-            return;
-        }
-        // Drag-release is owned here (fence_ui clears
-        // dragging_fence and sets act.snap). The root UI used
-        // to also watch for button-up and clear dragging_fence
-        // first, re-enabling builder positioning while the OS
-        // drag was still finishing — a jump/wobble on release,
-        // and snap sometimes never fired.
-        if act.snap && self.cfg.tabs_enabled {
-            let (cx, cy) = win::cursor_pos();
-            let target = self.cfg.fences.iter().enumerate()
-                .find(|(i, o)| *i != idx
-                    && cx >= o.x && cx <= o.x + o.w
-                    && cy >= o.y && cy <= o.y + 34.0)
-                .map(|(_, o)| o.id);
-            if let Some(tid) = target {
-                let src = self.cfg.fences.remove(idx);
-                if let Some(dst) = self.cfg.fences.iter_mut()
-                    .find(|f| f.id == tid) {
-                    dst.tabs.extend(src.tabs);
-                    dst.active_tab = dst.tabs.len() - 1;
-                }
-                self.dirty = true;
-                return;
-            }
-        }
-        let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter().enumerate()
-            .filter(|(i, _)| *i != idx)
-            .map(|(_, f)| (f.x, f.y, f.w,
-                if f.rolled_up && !self.hover_expanded.contains(&f.id)
-                    { 34.0 } else { f.h }))
-            .collect();
-        let f = &mut self.cfg.fences[idx];
-        if act.toggle_rollup { f.rolled_up = !f.rolled_up; self.dirty = true; }
-        if act.toggle_lock { f.locked = !f.locked; self.dirty = true; }
-        if let Some(t) = act.set_tab { f.active_tab = t; self.dirty = true; }
-        if let Some(ti) = act.detach_tab {
-            if f.tabs.len() > 1 && ti < f.tabs.len() {
-                let tab = f.tabs.remove(ti);
-                f.active_tab = 0;
-                let mut nf = Fence::group(&tab.title, f.x + 40.0, f.y + 40.0, f.w, f.h);
-                nf.tabs = vec![tab];
-                nf.page = f.page;
-                // push after borrow ends via pending list
-                self.pending_fences.push(nf);
-                self.dirty = true;
-            }
-        }
-        if act.add_tab {
-            let n = f.tabs.len() + 1;
-            f.tabs.push(Tab { title: format!("Tab {n}"),
-                kind: FenceKind::Group { items: vec![] } });
-            f.active_tab = f.tabs.len() - 1;
-            self.dirty = true;
-        }
-        if let Some(pos) = act.sync_pos {
-            if (f.x - pos.x).abs() > 0.5 || (f.y - pos.y).abs() > 0.5 {
-                f.x = pos.x;
-                f.y = pos.y;
-                // In-memory only mid-drag (snap preview reads
-                // it); dirty/save happens once on release.
-                if self.dragging_fence.is_none() {
-                    self.dirty = true;
-                }
-            }
-        }
-        if act.snap {
-            // Snap on release (OS drag owns the window live):
-            // screen edges/corners + adjacent picket edges,
-            // 12 px threshold, Shift disables snapping.
-            // Overlap resolution always applies: a picket stops
-            // at its neighbour's edge, titlebars never overlap,
-            // and it is clamped back on-screen (a picket partly
-            // off the left edge clipped its title).
-            let cur_h = if f.rolled_up { 34.0 } else { f.h };
-            if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
-                let (nx, ny) = snap_target(f.x, f.y, f.w, cur_h,
-                    &win::work_areas(), &others);
-                f.x = nx; f.y = ny;
-            }
-            let (nx, ny) = resolve_overlap(f.x, f.y, f.w, cur_h,
-                &win::work_areas(), &others);
-            f.x = nx; f.y = ny;
-            self.dirty = true;
-        }
-        if let Some((dx, dy, d)) = act.resize_edge {
-            if dx < 0 {
-                let nw = (f.w - d.x).max(220.0);
-                f.x += f.w - nw;
-                f.w = nw;
-            } else if dx > 0 {
-                f.w = (f.w + d.x).max(220.0);
-            }
-            if dy < 0 {
-                let nh = (f.h - d.y).max(120.0);
-                f.y += f.h - nh;
-                f.h = nh;
-            } else if dy > 0 {
-                f.h = (f.h + d.y).max(120.0);
-            }
-            // Growing into a neighbour stops at its edge
-            // instead of overlapping it.
-            // Stop at the work-area edge (taskbar), not the
-            // raw screen edge: growing under the taskbar made
-            // Windows shove the window back up every frame
-            // while the builder re-applied the stored rect —
-            // the lower-screen wobble.
-            let areas = win::work_areas();
-            if let Some((ax, ay, aw, ah)) = areas.iter().copied()
-                .max_by(|a, b| {
-                    let ov = |r: &(f32, f32, f32, f32)|
-                        ((f.x + f.w).min(r.0 + r.2) - f.x.max(r.0)).max(0.0)
-                        * ((f.y + f.h).min(r.1 + r.3) - f.y.max(r.1)).max(0.0);
-                    ov(a).partial_cmp(&ov(b)).unwrap()
-                }) {
-                f.w = f.w.min((ax + aw - f.x).max(220.0));
-                f.h = f.h.min((ay + ah - f.y).max(120.0));
-            }
-            for (ox, oy, ow, oh) in &others {
-                let x_overlap = f.x < ox + ow && f.x + f.w > *ox;
-                let y_overlap = f.y < oy + oh && f.y + f.h > *oy;
-                if x_overlap && y_overlap {
-                    if dx > 0 && *ox >= f.x {
-                        f.w = (ox - f.x).max(220.0);
-                    }
-                    if dy > 0 && *oy >= f.y {
-                        f.h = (oy - f.y).max(120.0);
-                    }
-                    if dx < 0 && ox + ow <= f.x + f.w {
-                        let right = f.x + f.w;
-                        f.x = (ox + ow).min(right - 220.0);
-                        f.w = right - f.x;
-                    }
-                    if dy < 0 && oy + oh <= f.y + f.h {
-                        let bottom = f.y + f.h;
-                        f.y = (oy + oh).min(bottom - 120.0);
-                        f.h = bottom - f.y;
-                    }
-                }
-            }
-            self.dirty = true;
-        }
-        if !act.dropped.is_empty() {
-            let ti = f.active_tab.min(f.tabs.len() - 1);
-            let tab = &mut f.tabs[ti];
-            match &mut tab.kind {
-                FenceKind::Group { items } => {
-                    for p in act.dropped {
-                        f.excluded.retain(|e| e != &p);
-                        if !items.contains(&p) { items.push(p); }
-                    }
-                }
-                FenceKind::Portal { path: folder } => {
-                    for p in act.dropped {
-                        if let Some(name) = p.file_name() {
-                            let dest = folder.join(name);
-                            if dest != p && !dest.exists() {
-                                let _ = std::fs::rename(&p, &dest);
-                            }
-                        }
-                    }
-                }
-            }
-            if self.cfg.snap_enabled && self.cfg.snap_even_multiples
-                && !win::key_down(win::VK_SHIFT) {
-                let cell = self.cfg.icon_size + 48.0;
-                f.w = ((f.w / cell).round() * cell).max(220.0);
-            }
-            self.dirty = true;
-        }
-        if let Some(name) = act.rename_to {
-            if !name.is_empty() {
-                f.title = name;
-                self.dirty = true;
-            }
-        }
-        if let Some(mode) = act.sort {
-            f.sort = mode;
-            self.dirty = true;
-        }
-        if let Some(size) = act.icon_size {
-            f.icon_size = Some(size);
-            self.dirty = true;
-        }
-        if let Some(op) = act.opacity {
-            if op < 0.0 { f.opacity = None; f.tint = None; }
-            else { f.opacity = Some(op); }
-            self.dirty = true;
-        }
-        if let Some(lv) = act.list_view {
-            f.list_view = lv;
-            self.dirty = true;
-        }
-        if let Some(t) = act.tint {
-            f.tint = Some(t);
-            self.dirty = true;
-        }
     }
 
     fn apply_visuals(&self, ctx: &egui::Context) {
@@ -2020,54 +1253,6 @@ impl App {
 
 }
 
-#[derive(Default)]
-struct FenceAction {
-    sync_pos: Option<egui::Pos2>,
-    snap: bool,
-    resize_edge: Option<(i8, i8, egui::Vec2)>,
-    toggle_rollup: bool,
-    toggle_lock: bool,
-    delete: bool,
-    add_tab: bool,
-    set_tab: Option<usize>,
-    rename_to: Option<String>,
-    sort: Option<SortMode>,
-    icon_size: Option<f32>,
-    toggle_titles: bool,
-    configure: bool,
-    opacity: Option<f32>,
-    tint: Option<[u8; 3]>,
-    detach_tab: Option<usize>,
-    dropped: Vec<PathBuf>,
-    list_view: Option<bool>,
-}
-
-/// Hover-leave collapse decision: never while a resize drag
-/// is active, however long the pointer has been outside.
-fn hover_should_collapse(resizing: bool, since_seen: Duration) -> bool {
-    !resizing && since_seen > Duration::from_millis(350)
-}
-
-/// Cell rect for (col,row) in the icon grid. Origin is the
-/// view's top-left (already inset from the fence edge); scroll
-/// offset shifts rows up only, never columns.
-fn grid_cell(view: egui::Rect, col: usize, row: usize,
-             cell_w: f32, cell_h: f32, offset: f32) -> egui::Rect {
-    egui::Rect::from_min_size(
-        egui::pos2(view.min.x + col as f32 * cell_w,
-                   view.min.y + row as f32 * cell_h - offset),
-        egui::vec2(cell_w, cell_h))
-}
-
-fn display_name(p: &std::path::Path) -> String {
-    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-    for ext in [".lnk", ".url"] {
-        if let Some(stripped) = name.to_lowercase().strip_suffix(ext) {
-            return name[..stripped.len()].to_string();
-        }
-    }
-    name
-}
 fn rule_label(k: &RuleKind) -> String {
     match k {
         RuleKind::Folders => "Folders".into(),
@@ -2142,195 +1327,6 @@ fn migrate(cfg: &mut Config) {
     }
 }
 
-
-/// Snap a picket position to screen edges/corners and adjacent
-/// picket edges within 12 px. Pure for testing.
-fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
-            others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
-    const T: f32 = 28.0;
-    let mut xs = vec![0.0, sw - w];
-    let mut ys = vec![0.0, sh - h];
-    for (ox, oy, ow, oh) in others {
-        xs.extend([*ox, ox + ow, ox - w, ox + ow - w]);
-        ys.extend([*oy, oy + oh, oy - h, oy + oh - h]);
-    }
-    let snap = |v: f32, cands: &[f32]| cands.iter().copied()
-        .filter(|c| (v - c).abs() <= T)
-        .min_by(|a, b| (v - a).abs().partial_cmp(&(v - b).abs()).unwrap())
-        .unwrap_or(v);
-    (snap(x, &xs), snap(y, &ys))
-}
-
-/// Snap target against every monitor work area (corners = both
-/// edges, top = highest point of that monitor) plus neighbour
-/// edges. Dragging to a corner lands in the corner; dragging
-/// to the top lands at the top without overlapping neighbours
-/// (resolve_overlap runs after).
-fn snap_target(x: f32, y: f32, w: f32, h: f32,
-               areas: &[(f32, f32, f32, f32)],
-               others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
-    const T: f32 = 28.0;
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    for (ax, ay, aw, ah) in areas {
-        xs.extend([*ax, ax + aw - w]);
-        ys.extend([*ay, ay + ah - h]);
-    }
-    for (ox, oy, ow, oh) in others {
-        xs.extend([*ox, ox + ow, ox - w, ox + ow - w]);
-        ys.extend([*oy, oy + oh, oy - h, oy + oh - h]);
-    }
-    let snap = |v: f32, cands: &[f32]| cands.iter().copied()
-        .filter(|c| (v - c).abs() <= T)
-        .min_by(|a, b| (v - a).abs().partial_cmp(&(v - b).abs()).unwrap())
-        .unwrap_or(v);
-    (snap(x, &xs), snap(y, &ys))
-}
-
-/// Clamp a rect fully inside one monitor work area: the one
-/// it overlaps most (crossing to an adjacent monitor works —
-/// majority overlap picks the destination; straddling the
-/// taskbar/off-screen does not). No areas = unchanged.
-fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
-                       areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
-    let mut best: Option<((f32, f32, f32, f32), f32)> = None;
-    for a in areas {
-        let ix = ((x + w).min(a.0 + a.2) - x.max(a.0)).max(0.0);
-        let iy = ((y + h).min(a.1 + a.3) - y.max(a.1)).max(0.0);
-        let area = ix * iy;
-        if best.is_none_or(|(_, ba)| area > ba) { best = Some((*a, area)); }
-    }
-    match best {
-        Some(((ax, ay, aw, ah), _)) => (
-            x.clamp(ax, (ax + aw - w).max(ax)),
-            y.clamp(ay, (ay + ah - h).max(ay)),
-        ),
-        None => (x, y),
-    }
-}
-
-/// Push a rect out of any overlap with `others` along the
-/// smallest penetration axis (stops at the adjacent edge),
-/// then clamp fully on-screen. Iterates for chains.
-fn resolve_overlap(x: f32, y: f32, w: f32, h: f32,
-                   areas: &[(f32, f32, f32, f32)],
-                   others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
-    let (mut x, mut y) = (x, y);
-    for _ in 0..8 {
-        let mut moved = false;
-        for (ox, oy, ow, oh) in others {
-            let pen_x = (x + w).min(ox + ow) - x.max(*ox);
-            let pen_y = (y + h).min(oy + oh) - y.max(*oy);
-            if pen_x > 0.0 && pen_y > 0.0 {
-                moved = true;
-                if pen_x < pen_y {
-                    x = if x + w / 2.0 < ox + ow / 2.0 { ox - w } else { ox + ow };
-                } else {
-                    y = if y + h / 2.0 < oy + oh / 2.0 { oy - h } else { oy + oh };
-                }
-            }
-        }
-        let (cx, cy) = clamp_to_work_areas(x, y, w, h, areas);
-        x = cx; y = cy;
-        if !moved { break; }
-    }
-    (x, y)
-}
-
-#[cfg(test)]
-mod grid_tests {
-    use super::{grid_cell, hover_should_collapse, resolve_overlap, snap_pos};
-    use std::time::Duration;
-
-    #[test]
-    fn snap_edges_and_neighbors() {
-        // screen corner
-        assert_eq!(snap_pos(8.0, 5.0, 300.0, 34.0, 2560.0, 1440.0, &[]), (0.0, 0.0));
-        // right/bottom screen edge
-        assert_eq!(snap_pos(2255.0, 1400.0, 300.0, 34.0, 2560.0, 1440.0, &[]),
-                   (2260.0, 1406.0));
-        // adjacent picket right edge
-        assert_eq!(snap_pos(505.0, 100.0, 300.0, 200.0, 2560.0, 1440.0,
-                            &[(200.0, 0.0, 300.0, 200.0)]).0, 500.0);
-        // out of range: unchanged
-        assert_eq!(snap_pos(100.0, 100.0, 300.0, 200.0, 2560.0, 1440.0, &[]),
-                   (100.0, 100.0));
-    }
-    #[test]
-    fn overlap_pushed_to_adjacent_edge_and_onscreen() {
-        // Files & Documents dropped over Programs titlebar:
-        // pushed below it, no overlap.
-        let others = [(0.0, 0.0, 760.0, 34.0)];
-        let areas = [(0.0, 0.0, 2560.0, 1392.0)];
-        let (x, y) = resolve_overlap(700.0, 10.0, 520.0, 34.0,
-                                     &areas, &others);
-        assert!(y >= 34.0 || x >= 760.0, "still overlapping: {x},{y}");
-        // Partly off left edge (clipped title) clamps on-screen.
-        assert_eq!(resolve_overlap(-30.0, 5.0, 300.0, 34.0,
-                                   &areas, &[]), (0.0, 5.0));
-        // Below work area (into taskbar) clamps up.
-        assert_eq!(resolve_overlap(100.0, 1400.0, 300.0, 34.0,
-                                   &areas, &[]), (100.0, 1358.0));
-        // No overlap: unchanged.
-        assert_eq!(resolve_overlap(800.0, 100.0, 300.0, 34.0,
-                                   &areas, &others), (800.0, 100.0));
-        // Crossing to adjacent monitor: majority overlap wins.
-        let two = [(0.0, 0.0, 2560.0, 1392.0),
-                   (2560.0, 0.0, 1440.0, 2512.0)];
-        assert_eq!(resolve_overlap(2700.0, 100.0, 300.0, 34.0,
-                                   &two, &[]), (2700.0, 100.0));
-        assert_eq!(resolve_overlap(3900.0, 100.0, 300.0, 34.0,
-                                   &two, &[]), (3700.0, 100.0));
-    }
-    #[test]
-    fn resize_drag_never_hover_collapses() {
-        assert!(!hover_should_collapse(true, Duration::from_secs(10)));
-        assert!(!hover_should_collapse(false, Duration::from_millis(100)));
-        assert!(hover_should_collapse(false, Duration::from_millis(400)));
-    }
-    #[test]
-    fn first_column_inside_view() {
-        // Fence 1000 wide, view inset 10 each side, 10 cols.
-        let view = egui::Rect::from_min_max(
-            egui::pos2(10.0, 32.0), egui::pos2(990.0, 600.0));
-        let cell_w = view.width() / 10.0;
-        for col in 0..10 {
-            let c = grid_cell(view, col, 0, cell_w, 90.0, 0.0);
-            assert!(c.min.x >= view.min.x, "col {col} starts left of view");
-            assert!(c.max.x <= view.max.x + 0.01, "col {col} past view");
-            // Label anchor (cell center) inside the view.
-            assert!(c.center().x > view.min.x && c.center().x < view.max.x);
-        }
-        let first = grid_cell(view, 0, 0, cell_w, 90.0, 0.0);
-        assert_eq!(first.min.x, view.min.x);
-    }
-
-    #[test]
-    fn scroll_offset_never_shifts_columns() {
-        let view = egui::Rect::from_min_max(
-            egui::pos2(10.0, 32.0), egui::pos2(990.0, 600.0));
-        let a = grid_cell(view, 0, 2, 98.0, 90.0, 0.0);
-        let b = grid_cell(view, 0, 2, 98.0, 90.0, 137.0);
-        assert_eq!(a.min.x, b.min.x);
-        assert_eq!(a.min.y - b.min.y, 137.0);
-    }
-}
-
-/// Box-downscale RGBA to at most `max` px per side.
-fn downscale_rgba(w: usize, h: usize, px: Vec<u8>, max: usize)
-    -> (usize, usize, Vec<u8>) {
-    if w <= max && h <= max { return (w, h, px); }
-    let scale = max as f32 / w.max(h) as f32;
-    let nw = ((w as f32 * scale) as usize).max(1);
-    let nh = ((h as f32 * scale) as usize).max(1);
-    let mut out = vec![0u8; nw * nh * 4];
-    for y in 0..nh { for x in 0..nw {
-        let sx = x * w / nw; let sy = y * h / nh;
-        out[(y * nw + x) * 4..(y * nw + x) * 4 + 4]
-            .copy_from_slice(&px[(sy * w + sx) * 4..(sy * w + sx) * 4 + 4]);
-    } }
-    (nw, nh, out)
-}
 
 /// Scale a rect between resolutions, anchored to nearest corner
 /// (right/bottom margins preserved proportionally).

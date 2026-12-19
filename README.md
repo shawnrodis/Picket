@@ -17,7 +17,10 @@ Free and open source (GPL-3.0).
 - Rules that route new desktop icons into pickets by type, name,
   target, time, or size
 - Rollup, peek (Win+Space), optional quick-hide
-- Drag to move with snapping, drag the corner to resize
+- Drag to move with magnetic snapping (edge glow shows where it
+  lands), drag any edge or corner to resize
+- Lock pickets in place, touch scrolling for streamed desktops,
+  per-resolution layouts
 - Transparency, tint, and icon size settings
 - Daily layout backups (last 7 kept), restore from settings
 - Import an existing layout from a backup file (XML)

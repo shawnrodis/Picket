@@ -1,6 +1,6 @@
 ; Picket installer (NSIS 3.x), per-user, no admin needed.
 !define APP_NAME "Picket"
-!define APP_VERSION "0.1.1"
+!define APP_VERSION "0.2.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Picket"
 

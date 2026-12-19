@@ -1,6 +1,6 @@
 [package]
 name = "picket"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Picket - desktop icon groups with smooth scrolling"
@@ -26,6 +26,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader", "Win32_System_Registry",
   "Win32_System_Threading", "Win32_Storage_FileSystem",
+  "Win32_UI_Input_Touch", "Win32_Graphics_Dwm",
 ] }
 tray-icon = "0.19"
 
