@@ -39,23 +39,27 @@ fn check() -> Option<UpdateInfo> {
         .user_agent("Picket").timeout(std::time::Duration::from_secs(15)).build().ok()?;
     let v: serde_json::Value = client.get(LATEST).send().ok()?.json().ok()?;
     let tag = v["tag_name"].as_str()?.to_string();
+    // Exact asset only: an any-.exe fallback could fingerprint (and
+    // install) some other file attached to the release.
     let expected = format!("Picket-Setup-{}.exe", tag);
     let asset = v["assets"].as_array()?.iter()
-        .find(|a| a["name"].as_str() == Some(expected.as_str()))
-        .or_else(|| v["assets"].as_array()?.iter()
-            .find(|a| a["name"].as_str().map(|n| n.ends_with(".exe")).unwrap_or(false)))?;
+        .find(|a| a["name"].as_str() == Some(expected.as_str()))?;
     let name = asset["name"].as_str().unwrap_or_default();
     let size = asset["size"].as_u64().unwrap_or(0);
     let updated = asset["updated_at"].as_str().unwrap_or_default();
     let digest = asset["digest"].as_str().unwrap_or_default().to_string();
     let fingerprint = format!("{name}|{size}|{updated}|{digest}");
-    let installed = read_marker("installed-update.txt");
+    let mut installed = read_marker("installed-update.txt");
     let newer = is_newer(&tag, VERSION);
     let same = !newer && !is_newer(VERSION, tag.trim_start_matches('v'));
-    // First run with patch detection: record baseline, don't offer.
-    if installed.is_empty() && same {
+    if needs_baseline(VERSION, &tag, &installed) {
+        // First run with patch detection, or this version was
+        // installed by hand (marker still describes the old
+        // version): record the current asset as the baseline
+        // instead of offering it as a phantom patch.
         let _ = std::fs::create_dir_all(crate::model::config_dir());
         let _ = std::fs::write(marker("installed-update.txt"), &fingerprint);
+        installed = fingerprint.clone();
     }
     let patch = same && !installed.is_empty() && fingerprint != installed;
     Some(UpdateInfo {
@@ -128,23 +132,70 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<(), String> {
     Err("Update staged but could not start silently".into())
 }
 
+fn parse_version(v: &str) -> Vec<u64> {
+    v.trim_start_matches('v').split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap_or(0)).collect()
+}
+
 pub fn is_newer(tag: &str, current: &str) -> bool {
-    fn parse(v: &str) -> Vec<u64> {
-        v.trim_start_matches('v').split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse().unwrap_or(0)).collect()
-    }
-    parse(tag) > parse(current)
+    parse_version(tag) > parse_version(current)
+}
+
+/// Version named by a fingerprint's asset name
+/// ("Picket-Setup-v1.1.0.exe|size|updated|digest" -> "1.1.0").
+fn fingerprint_version(fingerprint: &str) -> Option<String> {
+    let name = fingerprint.split('|').next()?;
+    let v = name.strip_prefix("Picket-Setup-v")?.strip_suffix(".exe")?;
+    if v.is_empty() { None } else { Some(v.to_string()) }
+}
+
+/// True when the recorded installed fingerprint cannot describe the
+/// running build (never recorded, or recorded for another version —
+/// e.g. the update was installed by hand), so the current release
+/// asset becomes the new baseline instead of a phantom "patch".
+/// Same pattern as Utility Closet.
+fn needs_baseline(current: &str, latest: &str, installed: &str) -> bool {
+    parse_version(current) == parse_version(latest)
+        && fingerprint_version(installed)
+            .map(|v| parse_version(&v) != parse_version(current))
+            .unwrap_or(true)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{fingerprint_version, is_newer, needs_baseline};
     #[test]
     fn version_compare() {
         assert!(!is_newer("v0.1.0", "0.1.0"));
         assert!(is_newer("v0.1.1", "0.1.0"));
         assert!(!is_newer("v0.1.0", "0.2.0"));
+        // Downgrade guard used by the reinstall handler.
+        assert!(is_newer("1.1.0", "v1.0.0"));
+        assert!(!is_newer("1.1.0", "v1.1.0"));
+    }
+
+    #[test]
+    fn baseline_rules() {
+        // No record yet, junk record, or a record from another
+        // version (hand-installed update): baseline, no phantom
+        // patch offer.
+        assert!(needs_baseline("1.1.0", "v1.1.0", ""));
+        assert!(needs_baseline("1.1.0", "v1.1.0", "junk"));
+        assert!(needs_baseline("1.1.0", "v1.1.0",
+            "Picket-Setup-v1.0.0.exe|1|t|sha256:a"));
+        // Same-version record: a changed fingerprint is a real
+        // patch, not a baseline reset.
+        assert!(!needs_baseline("1.1.0", "v1.1.0",
+            "Picket-Setup-v1.1.0.exe|1|t|sha256:a"));
+        // A newer (or older) latest release is never baselined.
+        assert!(!needs_baseline("1.1.0", "v1.2.0", ""));
+        assert!(!needs_baseline("1.1.0", "v1.0.0", ""));
+        assert_eq!(
+            fingerprint_version("Picket-Setup-v1.1.0.exe|1|t|sha256:a")
+                .as_deref(),
+            Some("1.1.0"));
+        assert_eq!(fingerprint_version("Other.exe|1|t|sha256:a"), None);
     }
 }
 
