@@ -374,6 +374,57 @@ impl Fence {
     }
 }
 
+fn same_item(a: &Path, b: &Path) -> bool {
+    a == b || a.file_name().map(|n| n.to_string_lossy().to_lowercase())
+        == b.file_name().map(|n| n.to_string_lossy().to_lowercase())
+}
+
+/// The one picket a desktop item belongs in. Explicit membership
+/// plus rule routing could put the same icon in two pickets
+/// (Startup: filed manually in Programs, routed to Folders once
+/// folder shortcuts resolved). The rule target wins — unless the
+/// item was deliberately dragged elsewhere, which records an
+/// exclusion in the rule-target picket; that override is kept.
+pub fn assigned_fence(p: &Path, fences: &[Fence], rules: &[Rule])
+    -> Option<usize>
+{
+    let eligible = |f: &Fence| !f.widget
+        && matches!(f.kind(), FenceKind::Group { .. });
+    let manual: Vec<usize> = fences.iter().enumerate()
+        .filter(|(_, f)| eligible(f)
+            && !f.excluded.iter().any(|q| same_item(q, p))
+            && matches!(f.kind(), FenceKind::Group { items }
+                if items.iter().any(|q| same_item(q, p))))
+        .map(|(i, _)| i).collect();
+    let routed = route(p, rules).and_then(|t| fences.iter().position(|f|
+        eligible(f) && title_matches(&t, &f.title)));
+    match routed {
+        Some(r) => {
+            let override_holder = manual.iter().copied().find(|&i| i != r);
+            let dragged_out = fences[r].excluded.iter()
+                .any(|q| same_item(q, p));
+            if dragged_out {
+                override_holder.or(Some(r))
+            } else {
+                Some(r)
+            }
+        }
+        None => manual.first().copied(),
+    }
+}
+
+/// Items for one picket with single assignment enforced across
+/// all pickets (see assigned_fence). Portal listings pass through.
+pub fn visible_items(idx: usize, fences: &[Fence],
+                     desktop: &[PathBuf], rules: &[Rule]) -> Vec<PathBuf> {
+    let mut out = fences[idx].items(desktop, rules);
+    if matches!(fences[idx].kind(), FenceKind::Group { .. }) {
+        out.retain(|p| !desktop.iter().any(|d| same_item(d, p))
+            || assigned_fence(p, fences, rules) == Some(idx));
+    }
+    out
+}
+
 /// Rule targets match fence titles, with the Documents /
 /// Files & Documents names treated as the same fence (the
 /// first build created one name, rules used the other, and
@@ -539,6 +590,35 @@ mod tests {
         assert_eq!(fences.len(), 3);
         assert!(fences.iter().all(|f| f.locked && f.rolled_up
             && f.icon_size == Some(56.0)));
+    }
+    #[test]
+    fn single_assignment_rule_wins_over_stale_manual() {
+        // Startup-Shortcut: explicit membership in Programs from
+        // before folder shortcuts routed, rule target Folders.
+        let dir = std::env::temp_dir().join("picket-dedupe-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let item = dir.join("Startup-Shortcut");
+        std::fs::create_dir_all(&item).unwrap();
+        let mut programs = Fence::group("Programs", 0.0, 0.0, 100.0, 100.0);
+        if let FenceKind::Group { items } = &mut programs.tabs[0].kind {
+            items.push(item.clone());
+        }
+        let folders = Fence::group("Folders", 0.0, 0.0, 100.0, 100.0);
+        let fences = vec![programs, folders];
+        let rules = default_rules();
+        let desktop = vec![item.clone()];
+        assert_eq!(assigned_fence(&item, &fences, &rules), Some(1));
+        assert!(visible_items(0, &fences, &desktop, &rules).is_empty());
+        assert_eq!(visible_items(1, &fences, &desktop, &rules),
+                   vec![item.clone()]);
+        // Deliberate drag to Programs records an exclusion in
+        // Folders; that override keeps it in Programs only.
+        let mut fences = fences;
+        fences[1].excluded.push(item.clone());
+        assert_eq!(assigned_fence(&item, &fences, &rules), Some(0));
+        assert_eq!(visible_items(0, &fences, &desktop, &rules),
+                   vec![item]);
+        assert!(visible_items(1, &fences, &desktop, &rules).is_empty());
     }
     #[test]
     fn name_rule_first() {

@@ -1144,7 +1144,12 @@ impl Host {
                     }
                 }
             }
-            _ => fence.items(&self.desktop_items, &self.cfg.rules),
+            _ => {
+                let idx = self.cfg.fences.iter()
+                    .position(|f| f.id == id).unwrap_or(0);
+                model::visible_items(idx, &self.cfg.fences,
+                    &self.desktop_items, &self.cfg.rules)
+            }
         };
         let filter = self.portal_filter.get(&id).cloned().unwrap_or_default();
         if !filter.is_empty() {
@@ -1998,7 +2003,8 @@ impl Host {
                     || matches!(f.kind(), FenceKind::Portal { .. }) {
                     continue;
                 }
-                for p in f.items(desktop, &cfg.rules) {
+                for p in model::visible_items(i, &cfg.fences,
+                                              desktop, &cfg.rules) {
                     map.entry(key(&p)).or_default().push(i);
                 }
             }
