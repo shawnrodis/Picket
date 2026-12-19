@@ -2530,6 +2530,10 @@ class _PicketPageState extends State<PicketPage>
                 ),
               ),
             ),
+            // Pin shortcut: tap to keep open / let roll up. Neutral
+            // color like the lock beside it; state reads from fill
+            // and opacity: pinned is a solid white pin, unpinned a
+            // dim outline.
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () => _send(<String, dynamic>{'type': 'toggleKeepOpen'}),
@@ -2537,7 +2541,10 @@ class _PicketPageState extends State<PicketPage>
                 padding: EdgeInsets.symmetric(
                     horizontal: 6 * ts, vertical: 7 * ts),
                 child: Icon(_keepOpen ? Icons.push_pin : Icons.push_pin_outlined,
-                    size: 16 * ts, color: _keepOpen ? kAccent : const Color.fromRGBO(190,190,205,1)),
+                    size: 16 * ts,
+                    color: _keepOpen
+                        ? Colors.white
+                        : const Color.fromRGBO(180, 180, 180, 0.65)),
               ),
             ),
             // Lock shortcut: tap to lock/unlock position. Neutral
