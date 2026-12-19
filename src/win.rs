@@ -598,6 +598,34 @@ pub fn work_areas() -> Vec<(f32, f32, f32, f32)> {
     #[cfg(not(windows))]
     Vec::new()
 }
+/// Primary monitor work area (x, y, w, h), physical pixels.
+/// SPI_GETWORKAREA is primary-only; screen_size() is the whole
+/// virtual desktop, which put the Recycle Bin at the bottom of
+/// the tall portrait monitor instead of the main screen.
+pub fn primary_work_area() -> (f32, f32, f32, f32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETWORKAREA,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut r = RECT::default();
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA, 0,
+            Some(&mut r as *mut RECT as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        if ok.is_ok() && r.right > r.left {
+            return (r.left as f32, r.top as f32,
+                    (r.right - r.left) as f32,
+                    (r.bottom - r.top) as f32);
+        }
+        (0.0, 0.0, 1920.0, 1080.0)
+    }
+    #[cfg(not(windows))]
+    (0.0, 0.0, 1920.0, 1080.0)
+}
+
 pub fn screen_size() -> (i32, i32) {
     #[cfg(windows)]
     unsafe {

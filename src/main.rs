@@ -503,12 +503,12 @@ impl Host {
 
     fn recycle_state(&mut self) -> String {
         let icon = self.icon_png(&PathBuf::from("shell:RecycleBinFolder"));
-        let (_, sh) = win::screen_size();
+        let (px, py, _pw, ph) = win::primary_work_area();
         json!({
             "type": "state",
             "icon": icon,
-            "x": 14,
-            "y": (sh - 160).max(0),
+            "x": px + 14.0,
+            "y": (py + ph - 120.0).max(py),
             "visible": !self.cfg.hidden,
         }).to_string()
     }
