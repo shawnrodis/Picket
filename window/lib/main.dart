@@ -1231,6 +1231,13 @@ class _PicketPageState extends State<PicketPage>
           final nonce = asInt(_state['collapseNonce'], 0);
           if (nonce != _collapseNonce) {
             _collapseNonce = nonce;
+            // Empty-desktop click closes the hamburger menu
+            // too: its barrier only covers this window, so
+            // clicks outside never reached it.
+            if (_menuOpen && Navigator.of(context).canPop()) {
+              _diag.event('menu-close-desktop-click');
+              Navigator.of(context).pop();
+            }
             if (_hoverExpanded && !_keepOpen) {
               setState(() => _hoverExpanded = false);
               _syncHeightOnly();
