@@ -545,32 +545,6 @@ class PreviewPainter extends CustomPainter {
 class SlatsPainter extends CustomPainter {
   const SlatsPainter();
 
-  void _keycap(Canvas canvas, Rect r, String text) {
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(r, const Radius.circular(6)),
-      Paint()..color = const Color.fromRGBO(30, 30, 42, 1),
-    );
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(r, const Radius.circular(6)),
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.35)
-        ..style = PaintingStyle.stroke,
-    );
-    _label(canvas, r.center, text);
-  }
-
-  void _arrow(Canvas canvas, Offset a, Offset b) {
-    final paint = Paint()
-      ..color = kAccent
-      ..strokeWidth = 2.5
-      ..strokeCap = StrokeCap.round;
-    canvas.drawLine(a, b, paint);
-    final dir = (b - a) / (b - a).distance;
-    final perp = Offset(-dir.dy, dir.dx);
-    canvas.drawLine(b, b - dir * 10 + perp * 5, paint);
-    canvas.drawLine(b, b - dir * 10 - perp * 5, paint);
-  }
-
   @override
   void paint(Canvas canvas, Size size) {
     final w = size.width;
