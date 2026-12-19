@@ -2461,8 +2461,9 @@ class _PicketPageState extends State<PicketPage>
         // Bottom strip is the resize zone: never treat a
         // press there as a titlebar move/tap, or dragging a
         // rolled picket down moves it instead of expanding.
-        if (!_locked &&
-            e.localPosition.dy > _titlebarHeight - 8) return;
+        // Even when position-locked: bottom strip is the
+        // vertical pull handle (height-only resize).
+        if (e.localPosition.dy > _titlebarHeight - 8) return;
         _titleDownPos = e.localPosition;
         _titleDownAt = DateTime.now();
         _titleDragStarted = false;
@@ -2906,9 +2907,18 @@ class _PicketPageState extends State<PicketPage>
   }
 
   List<Widget> _resizeZones() {
-    if (_locked) return const <Widget>[];
     const e = 8.0; // edge thickness
     const c = 16.0; // corner size
+    // Position lock pins x/y/width, but the bottom pull
+    // handle stays live: height-only resize must work on a
+    // locked picket (main PC bars are locked; server's
+    // aren't, which hid the handle there only).
+    if (_locked) {
+      return <Widget>[
+        _resizeZone('bottom', SystemMouseCursors.resizeUpDown,
+            bottom: 0, left: c, right: c, height: e),
+      ];
+    }
     return <Widget>[
       _resizeZone('left', SystemMouseCursors.resizeLeftRight,
           left: 0, top: c, bottom: c, width: e),
@@ -3091,6 +3101,28 @@ class _PicketPageState extends State<PicketPage>
                   ..._glowEdges(_snapSides, 0.95),
                   ..._glowEdges(_settleSides, _settleOpacity),
                   ..._resizeZones(),
+                  // Visible pull handle on hover so the
+                  // bottom resize affordance is discoverable.
+                  if (_hover)
+                    Positioned(
+                      bottom: 2,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: Center(
+                          child: Container(
+                            width: 44,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Colors.white
+                                  .withValues(alpha: 0.45),
+                              borderRadius:
+                                  BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),

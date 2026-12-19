@@ -666,12 +666,14 @@ void FlutterWindow::SetupMethodChannel() {
             ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
           }
         } else if (method == "startResize") {
-          if (locked_) {
+          const std::string edge =
+              arguments ? GetString(*arguments, "edge") : std::string();
+          // Locked = position pinned, but bottom pull handle
+          // (height-only) stays live.
+          if (locked_ && edge != "bottom") {
             result->Success();
             return;
           }
-          const std::string edge =
-              arguments ? GetString(*arguments, "edge") : std::string();
           const WPARAM hit_test = HitTestForEdge(edge);
           if (hit_test == 0) {
             result->Error("bad_edge", "Unknown resize edge: " + edge);
@@ -1021,7 +1023,18 @@ void FlutterWindow::HandleMoving(RECT* rect) {
 
 void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
   if (locked_) {
-    ::GetWindowRect(GetHandle(), rect);
+    // Bottom pull handle only: pin left/right/top, let
+    // the bottom edge move.
+    RECT cur{};
+    ::GetWindowRect(GetHandle(), &cur);
+    if (edge != WMSZ_BOTTOM) {
+      *rect = cur;
+      return;
+    }
+    rect->left = cur.left;
+    rect->right = cur.right;
+    rect->top = cur.top;
+    if (rect->bottom < cur.top + 1) rect->bottom = cur.top + 1;
     return;
   }
 

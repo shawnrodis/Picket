@@ -1453,7 +1453,18 @@ impl Host {
     fn apply_geometry(&mut self, id: u64, x: f32, y: f32, w: f32, h: f32) {
         let Some(fence) = self.cfg.fences.iter().find(|f| f.id == id).cloned()
         else { return };
-        if fence.locked || self.cfg.lock_all { return; }
+        if fence.locked || self.cfg.lock_all {
+            // Height-only change from the bottom pull handle:
+            // keep x/y/w pinned, accept the new height.
+            let nh = model::expanded_height(h);
+            if (nh - fence.h).abs() > 0.5 {
+                self.diag_log(format!(
+                    "locked-height picket=\"{}\" h={:.0}->{:.0}",
+                    fence.title, fence.h, nh));
+                self.with_fence(id, |f| f.h = nh);
+            }
+            return;
+        }
         let w = w.max(220.0);
         let h = model::expanded_height(h);
         // Visible footprint: a rolled picket dragged by its
