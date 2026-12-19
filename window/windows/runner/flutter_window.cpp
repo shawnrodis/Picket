@@ -429,6 +429,63 @@ WPARAM HitTestForEdge(std::string edge) {
 
 }  // namespace
 
+namespace {
+
+// Glass snap-ghost: translucent violet rounded rect with a bright
+// border, click-through, never activates. Painted via layered
+// window alpha (whole-window), DWM rounds the corners.
+LRESULT CALLBACK SnapGhostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_PAINT) {
+    PAINTSTRUCT ps{};
+    HDC dc = ::BeginPaint(hwnd, &ps);
+    RECT rc{};
+    ::GetClientRect(hwnd, &rc);
+    HBRUSH fill = ::CreateSolidBrush(RGB(124, 92, 255));
+    ::FillRect(dc, &rc, fill);
+    ::DeleteObject(fill);
+    HPEN pen = ::CreatePen(PS_SOLID, 3, RGB(196, 181, 253));
+    HGDIOBJ old_pen = ::SelectObject(dc, pen);
+    HGDIOBJ old_brush = ::SelectObject(dc, ::GetStockObject(NULL_BRUSH));
+    ::RoundRect(dc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1,
+                16, 16);
+    ::SelectObject(dc, old_pen);
+    ::SelectObject(dc, old_brush);
+    ::DeleteObject(pen);
+    ::EndPaint(hwnd, &ps);
+    return 0;
+  }
+  if (msg == WM_NCHITTEST) {
+    return HTTRANSPARENT;
+  }
+  return ::DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+HWND CreateSnapGhost() {
+  static bool registered = [] {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = SnapGhostProc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"PicketSnapGhost";
+    return ::RegisterClassW(&wc) != 0;
+  }();
+  if (!registered) {
+    return nullptr;
+  }
+  HWND ghost = ::CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+          WS_EX_NOACTIVATE,
+      L"PicketSnapGhost", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+      ::GetModuleHandleW(nullptr), nullptr);
+  if (ghost != nullptr) {
+    ::SetLayeredWindowAttributes(ghost, 0, 0, LWA_ALPHA);
+    const DWORD corner = 2;  // DWMWCP_ROUND
+    ::DwmSetWindowAttribute(ghost, 33, &corner, sizeof(corner));
+  }
+  return ghost;
+}
+
+}  // namespace
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
                              WindowMode mode)
     : project_(project), mode_(mode) {
@@ -499,6 +556,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (snap_ghost_ != nullptr) {
+    ::DestroyWindow(snap_ghost_);
+    snap_ghost_ = nullptr;
+  }
   channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -753,6 +814,49 @@ int FlutterWindow::ComputeSnappedSides(const RECT& rect) const {
                              GetOtherPicketRects(GetHandle()));
 }
 
+void FlutterWindow::UpdateSnapGhost(const RECT& target, bool show) {
+  if (!show) {
+    HideSnapGhost();
+    return;
+  }
+  if (snap_ghost_ == nullptr) {
+    snap_ghost_ = CreateSnapGhost();
+    if (snap_ghost_ == nullptr) {
+      return;
+    }
+    snap_ghost_rect_ = target;
+    snap_ghost_alpha_ = 0;
+  }
+  // Animate: ease the ghost rect toward the snap target and fade
+  // in, both stepped on each WM_MOVING (vsync-paced by the drag).
+  auto ease = [](long from, long to) {
+    return from + static_cast<long>((to - from) * 0.45);
+  };
+  snap_ghost_rect_.left = ease(snap_ghost_rect_.left, target.left);
+  snap_ghost_rect_.top = ease(snap_ghost_rect_.top, target.top);
+  snap_ghost_rect_.right = ease(snap_ghost_rect_.right, target.right);
+  snap_ghost_rect_.bottom = ease(snap_ghost_rect_.bottom, target.bottom);
+  if (std::abs(snap_ghost_rect_.left - target.left) <= 1) {
+    snap_ghost_rect_ = target;
+  }
+  snap_ghost_alpha_ = std::min(110, snap_ghost_alpha_ + 28);
+  ::SetLayeredWindowAttributes(snap_ghost_, 0,
+                               static_cast<BYTE>(snap_ghost_alpha_),
+                               LWA_ALPHA);
+  ::SetWindowPos(snap_ghost_, HWND_TOPMOST, snap_ghost_rect_.left,
+                 snap_ghost_rect_.top, RectWidth(snap_ghost_rect_),
+                 RectHeight(snap_ghost_rect_),
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  ::InvalidateRect(snap_ghost_, nullptr, TRUE);
+}
+
+void FlutterWindow::HideSnapGhost() {
+  if (snap_ghost_ != nullptr) {
+    ::ShowWindow(snap_ghost_, SW_HIDE);
+    snap_ghost_alpha_ = 0;
+  }
+}
+
 void FlutterWindow::HandleMoving(RECT* rect) {
   if (locked_) {
     ::GetWindowRect(GetHandle(), rect);
@@ -776,6 +880,8 @@ void FlutterWindow::HandleMoving(RECT* rect) {
   }
 
   last_move_rect_ = *rect;
+  // Glass ghost at the exact snapped size/position while dragging.
+  UpdateSnapGhost(*rect, sides != 0);
   if (sides != last_sent_snap_) {
     SendSnap(sides);
   } else {
@@ -901,6 +1007,7 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
   last_move_rect_ = *rect;
   if (mode_ == WindowMode::kPicket) {
     const int sides = ComputeSnappedSides(*rect);
+    UpdateSnapGhost(*rect, sides != 0);
     if (sides != last_sent_snap_) {
       SendSnap(sides);
     } else {
@@ -911,6 +1018,7 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
 
 void FlutterWindow::HandleExitSizeMove() {
   in_size_move_ = false;
+  HideSnapGhost();
 
   if (mode_ == WindowMode::kPicket && !locked_) {
     HWND hwnd = GetHandle();

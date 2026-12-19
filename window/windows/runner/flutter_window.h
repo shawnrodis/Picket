@@ -50,6 +50,9 @@ class FlutterWindow : public Win32Window {
 
   // Drag/resize behaviour (picket mode unless noted).
   void HandleMoving(RECT* rect);
+  // Windows 11-style glass ghost preview of the snap target.
+  void UpdateSnapGhost(const RECT& target, bool show);
+  void HideSnapGhost();
   void HandleSizing(WPARAM edge, RECT* rect);
   void HandleExitSizeMove();
   int ComputeSnappedSides(const RECT& rect,
@@ -79,6 +82,9 @@ class FlutterWindow : public Win32Window {
   int last_sent_snap_ = -1;
   // Last rectangle applied during the current drag, for boundary resistance.
   RECT last_move_rect_{0, 0, 0, 0};
+  HWND snap_ghost_ = nullptr;
+  RECT snap_ghost_rect_{0, 0, 0, 0};
+  int snap_ghost_alpha_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
