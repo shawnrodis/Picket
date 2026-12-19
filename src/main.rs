@@ -72,24 +72,35 @@ fn window_exe() -> PathBuf {
 }
 
 fn main() {
-    // Single instance only: a second launch asks the running host
-    // to open settings and exits — never duplicate pickets/host.
+    // Jump-list / taskbar commands: --settings, --toggle, --quit.
+    let command = std::env::args().skip(1).find_map(|a| match a.as_str() {
+        "--settings" => Some("showSettings"),
+        "--toggle" => Some("toggle"),
+        "--quit" => Some("quit"),
+        _ => None,
+    }).unwrap_or("showSettings");
+    // Single instance only: a second launch forwards its command
+    // to the running host and exits — never duplicate pickets/host.
     if !win::acquire_single_instance() {
         if let Ok(text) = std::fs::read_to_string(
             model::config_dir().join("host-port")) {
             if let Ok(port) = text.trim().parse::<u16>() {
                 if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
                     use std::io::Write;
-                    let _ = s.write_all(
-                        b"{\"hello\":\"show-settings\"}\n{\"type\":\"showSettings\"}\n");
+                    let _ = s.write_all(format!(
+                        "{{\"hello\":\"show-settings\"}}\n{{\"type\":\"{command}\"}}\n"
+                    ).as_bytes());
                 }
             }
         }
-        // Give the host a moment to open settings, then focus it.
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        win::focus_settings_window();
+        if command == "showSettings" {
+            // Give the host a moment to open settings, then focus it.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            win::focus_settings_window();
+        }
         return;
     }
+    win::register_jump_list();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     let _ = std::fs::create_dir_all(model::config_dir());
@@ -602,8 +613,12 @@ impl Host {
             return;
         }
         if key == "host" {
-            // Second launch: open/focus settings on this instance.
-            self.show_settings = true;
+            // Second launch / jump-list task on this instance.
+            match ty {
+                "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
+                "quit" => self.quitting = true,
+                _ => self.show_settings = true,
+            }
             return;
         }
         let id: u64 = key.trim_start_matches("picket:").parse().unwrap_or(0);

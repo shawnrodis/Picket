@@ -1,3 +1,5 @@
+#include <shobjidl.h>
+
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
@@ -73,6 +75,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+  // Same AppUserModelID as the host, so the taskbar button carries
+  // the host's jump list (Settings / Show-hide / Quit).
+  ::SetCurrentProcessExplicitAppUserModelID(L"ShawnRodis.Picket");
 
   flutter::DartProject project(L"data");
   // Impeller hardware raster, pinned on: it has no software

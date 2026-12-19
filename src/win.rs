@@ -17,6 +17,14 @@ pub fn open_path(p: &Path) {
     let _ = p;
 }
 
+/// Taskbar jump list (right-click the taskbar button): Settings,
+/// Show/hide pickets, Quit. Tasks relaunch the host with a flag;
+/// the single-instance path forwards it to the running host.
+pub fn register_jump_list() {
+    #[cfg(windows)]
+    unsafe { imp::register_jump_list() }
+}
+
 pub fn open_recycle_bin() {
     open_path(Path::new("shell:RecycleBinFolder"));
 }
@@ -255,6 +263,57 @@ mod imp {
         if !ii.hbmColor.is_invalid() { let _ = DeleteObject(ii.hbmColor.into()); }
         if !ii.hbmMask.is_invalid() { let _ = DeleteObject(ii.hbmMask.into()); }
         let _ = DestroyIcon(icon);
+    }
+
+    pub unsafe fn register_jump_list() {
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
+        use windows::Win32::UI::Shell::{
+            DestinationList, EnumerableObjectCollection, ICustomDestinationList,
+            IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink,
+        };
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let app_id: Vec<u16> = "ShawnRodis.Picket".encode_utf16().chain([0]).collect();
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id.as_ptr()));
+        let Ok(list) = CoCreateInstance::<_, ICustomDestinationList>(
+            &DestinationList, None, CLSCTX_INPROC_SERVER) else { return };
+        if list.SetAppID(PCWSTR(app_id.as_ptr())).is_err() { return; }
+        let mut slots: u32 = 0;
+        let Ok(_removed) = list.BeginList::<IObjectArray>(&mut slots) else {
+            return;
+        };
+        let Ok(tasks) = CoCreateInstance::<_, IObjectCollection>(
+            &EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)
+        else { return };
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "Picket.exe".into());
+        for (title, args) in [
+            ("Settings", "--settings"),
+            ("Show / hide pickets", "--toggle"),
+            ("Quit Picket", "--quit"),
+        ] {
+            let Ok(link) = CoCreateInstance::<_, IShellLinkW>(
+                &ShellLink, None, CLSCTX_INPROC_SERVER) else { continue };
+            let w = |t: &str| -> Vec<u16> {
+                t.encode_utf16().chain([0]).collect()
+            };
+            let (we, wa, wt) = (w(&exe), w(args), w(title));
+            let _ = link.SetPath(PCWSTR(we.as_ptr()));
+            let _ = link.SetArguments(PCWSTR(wa.as_ptr()));
+            let _ = link.SetDescription(PCWSTR(wt.as_ptr()));
+            if let Ok(unk) = link.cast::<windows::core::IUnknown>() {
+                let _ = tasks.AddObject(&unk);
+            }
+        }
+        if let Ok(array) = tasks.cast::<IObjectArray>() {
+            let _ = list.AddUserTasks(&array);
+        }
+        let _ = list.CommitList();
     }
 
     pub unsafe fn set_desktop_icons_visible(visible: bool) {
