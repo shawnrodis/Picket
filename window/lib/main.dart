@@ -286,6 +286,32 @@ class PreviewPainter extends CustomPainter {
     tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
   }
 
+  void _keycap(Canvas canvas, Rect r, String text) {
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(r, const Radius.circular(6)),
+      Paint()..color = const Color.fromRGBO(30, 30, 42, 1),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(r, const Radius.circular(6)),
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.35)
+        ..style = PaintingStyle.stroke,
+    );
+    _label(canvas, r.center, text);
+  }
+
+  void _arrow(Canvas canvas, Offset a, Offset b) {
+    final paint = Paint()
+      ..color = kAccent
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(a, b, paint);
+    final dir = (b - a) / (b - a).distance;
+    final perp = Offset(-dir.dy, dir.dx);
+    canvas.drawLine(b, b - dir * 10 + perp * 5, paint);
+    canvas.drawLine(b, b - dir * 10 - perp * 5, paint);
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     // Designed on a 470x124 canvas. Scale uniformly (never stretch:
@@ -321,25 +347,65 @@ class PreviewPainter extends CustomPainter {
       case 'Rollup':
         _fence(canvas, const Rect.fromLTWH(30, 14, 170, 26),
             'Files & Documents', true);
+        _arrow(canvas, const Offset(115, 52), const Offset(115, 84));
         _fence(canvas, const Rect.fromLTWH(230, 14, 170, 96), 'Programs', false);
+        _label(canvas, const Offset(115, 104), 'hover');
       case 'Tabs':
-        _fence(canvas, const Rect.fromLTWH(60, 18, 220, 92),
-            'General  |  Archive', false);
+        _fence(canvas, const Rect.fromLTWH(50, 30, 240, 80),
+            'General', false);
+        // Tab strip above the picket.
+        for (var i = 0; i < 3; i++) {
+          final tab = Rect.fromLTWH(58 + i * 76.0, 12, 70, 20);
+          canvas.drawRRect(
+            RRect.fromRectAndCorners(tab,
+                topLeft: const Radius.circular(6),
+                topRight: const Radius.circular(6)),
+            Paint()
+              ..color = i == 0
+                  ? kAccent.withValues(alpha: 0.55)
+                  : const Color.fromRGBO(30, 30, 42, 1),
+          );
+        }
         _label(canvas, Offset(rect.center.dx + 130, rect.center.dy), 'Shift-click\nto detach');
       case 'Pages':
         const titles = <String>['Home', 'Work', 'Games'];
         for (var i = 0; i < 3; i++) {
-          _fence(canvas, Rect.fromLTWH(30 + i * 150.0, 24, 130, 80),
+          _fence(canvas, Rect.fromLTWH(30 + i * 150.0, 16, 130, 80),
               titles[i], false);
+          canvas.drawCircle(
+            Offset(235 + (i - 1) * 18.0, 112),
+            i == 0 ? 4 : 3,
+            Paint()
+              ..color = i == 0
+                  ? kAccent
+                  : Colors.white.withValues(alpha: 0.35),
+          );
         }
-      case 'Hide':
       case 'Peek':
-        _fence(canvas, const Rect.fromLTWH(60, 18, 180, 92), 'Programs', false);
-        _label(
-          canvas,
-          Offset(rect.center.dx + 120, rect.center.dy),
-          variant == 'Peek' ? 'Win + Space' : 'double-click desktop',
+        // Picket floating above stacked windows.
+        for (var i = 0; i < 2; i++) {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTWH(40 + i * 22.0, 34 + i * 18.0, 190, 72),
+              const Radius.circular(8),
+            ),
+            Paint()..color = const Color.fromRGBO(42, 42, 58, 1),
+          );
+        }
+        _fence(canvas, const Rect.fromLTWH(60, 14, 190, 72), 'Programs', false);
+        _keycap(canvas, const Rect.fromLTWH(300, 44, 58, 34), 'Win');
+        _label(canvas, const Offset(368, 61), '+');
+        _keycap(canvas, const Rect.fromLTWH(380, 44, 66, 34), 'Space');
+      case 'Hide':
+        // Faded pickets, double-click brings them back.
+        canvas.saveLayer(
+          rect,
+          Paint()..color = Colors.white.withValues(alpha: 0.3),
         );
+        _fence(canvas, const Rect.fromLTWH(40, 18, 190, 92), 'Programs', false);
+        _fence(canvas, const Rect.fromLTWH(250, 18, 190, 26), 'Folders', true);
+        canvas.restore();
+        _label(canvas, const Offset(345, 78), 'double-click\ndesktop');
       case 'Folder Portals':
         _fence(canvas, const Rect.fromLTWH(30, 16, 220, 92), 'Documents', false);
         // Portal path bar under the title.
@@ -385,9 +451,86 @@ class PreviewPainter extends CustomPainter {
             Paint()..color = kAccent,
           );
         }
-      default:
-        _fence(canvas, const Rect.fromLTWH(30, 16, 190, 92), 'Programs', false);
-        _fence(canvas, const Rect.fromLTWH(250, 16, 190, 26), 'Folders', true);
+      case 'Personalization':
+        _fence(canvas, const Rect.fromLTWH(30, 16, 200, 92), 'Programs', false);
+        // Colour swatches + transparency slider.
+        for (var i = 0; i < 4; i++) {
+          canvas.drawCircle(
+            Offset(282 + i * 42.0, 38),
+            14,
+            Paint()..color = kPreviewIconColors[i],
+          );
+        }
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(268, 76, 172, 6),
+            const Radius.circular(3),
+          ),
+          Paint()..color = Colors.white.withValues(alpha: 0.2),
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(268, 76, 100, 6),
+            const Radius.circular(3),
+          ),
+          Paint()..color = kAccent,
+        );
+        canvas.drawCircle(const Offset(368, 79), 9,
+            Paint()..color = Colors.white);
+      case 'Layout':
+        // Alignment guides between two pickets snapping flush.
+        _fence(canvas, const Rect.fromLTWH(40, 16, 180, 92), 'Programs', false);
+        _fence(canvas, const Rect.fromLTWH(240, 16, 180, 92), 'Folders', false);
+        final guide = Paint()
+          ..color = kAccent
+          ..strokeWidth = 1.5;
+        canvas.drawLine(const Offset(40, 8), const Offset(420, 8), guide);
+        canvas.drawLine(const Offset(230, 8), const Offset(230, 116), guide);
+        canvas.drawLine(const Offset(40, 116), const Offset(420, 116), guide);
+      case 'About':
+        // Logo mark, no mini-picket.
+        const logo = Rect.fromLTWH(185, 12, 100, 100);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(logo, const Radius.circular(20)),
+          Paint()
+            ..shader = ui.Gradient.linear(
+              logo.topLeft,
+              logo.bottomRight,
+              const <Color>[
+                Color.fromRGBO(38, 28, 74, 1),
+                Color.fromRGBO(12, 12, 20, 1),
+              ],
+            ),
+        );
+        for (var row = 0; row < 3; row++) {
+          for (var i = 0; i < 4; i++) {
+            canvas.drawRRect(
+              RRect.fromRectAndRadius(
+                Rect.fromLTWH(203 + i * 18.0, 30 + row * 26.0, 12, 12),
+                const Radius.circular(3),
+              ),
+              Paint()..color = kPreviewIconColors[(row + i) % 4],
+            );
+          }
+        }
+        _label(canvas, const Offset(110, 62), 'Picket');
+        _label(canvas, const Offset(365, 62), 'v1.0.0');
+      default: // Welcome: desktop with pickets + draw-to-create.
+        _fence(canvas, const Rect.fromLTWH(24, 16, 180, 92), 'Programs', false);
+        _fence(canvas, const Rect.fromLTWH(224, 16, 180, 26), 'Folders', true);
+        _fence(canvas, const Rect.fromLTWH(224, 56, 180, 26),
+            'Files & Documents', true);
+        // Dashed draw rectangle.
+        final dash = Paint()
+          ..color = kAccent
+          ..strokeWidth = 1.5
+          ..style = PaintingStyle.stroke;
+        const draw = Rect.fromLTWH(340, 92, 104, 24);
+        for (var x = draw.left; x < draw.right; x += 10) {
+          canvas.drawLine(Offset(x, draw.top), Offset(x + 6, draw.top), dash);
+          canvas.drawLine(
+              Offset(x, draw.bottom), Offset(x + 6, draw.bottom), dash);
+        }
     }
     canvas.restore();
   }
@@ -401,6 +544,32 @@ class PreviewPainter extends CustomPainter {
 /// drawn (no image asset ships with the Flutter window).
 class SlatsPainter extends CustomPainter {
   const SlatsPainter();
+
+  void _keycap(Canvas canvas, Rect r, String text) {
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(r, const Radius.circular(6)),
+      Paint()..color = const Color.fromRGBO(30, 30, 42, 1),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(r, const Radius.circular(6)),
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.35)
+        ..style = PaintingStyle.stroke,
+    );
+    _label(canvas, r.center, text);
+  }
+
+  void _arrow(Canvas canvas, Offset a, Offset b) {
+    final paint = Paint()
+      ..color = kAccent
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(a, b, paint);
+    final dir = (b - a) / (b - a).distance;
+    final perp = Offset(-dir.dy, dir.dx);
+    canvas.drawLine(b, b - dir * 10 + perp * 5, paint);
+    canvas.drawLine(b, b - dir * 10 - perp * 5, paint);
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -495,7 +664,7 @@ class PicketPage extends StatefulWidget {
 }
 
 class _PicketPageState extends State<PicketPage>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   final ScrollController _scroll = ScrollController();
   final FocusNode _focus = FocusNode();
   final TextEditingController _filter = TextEditingController();
@@ -523,6 +692,10 @@ class _PicketPageState extends State<PicketPage>
   double? _wheelTarget;
   Ticker? _chaseTicker;
   Duration? _lastChaseTick;
+
+  // Rollup expand/collapse height animation (ease, vsync-paced).
+  AnimationController? _heightAnim;
+  Animation<double>? _heightTween;
   double _gridWidth = 0;
 
   int _snapSides = 0;
@@ -553,6 +726,8 @@ class _PicketPageState extends State<PicketPage>
   bool get _locked =>
       asBool(_fence['locked'], false) || asBool(_style['lock_all'], false);
   bool get _expanded => !_rolled || _hoverExpanded;
+  bool get _displayExpanded =>
+      _expanded || (_heightAnim?.isAnimating ?? false);
   double get _fullHeight => asDouble(_fence['h'], 300);
   double get _targetHeight => _expanded ? _fullHeight : kTitlebarHeight;
 
@@ -562,6 +737,10 @@ class _PicketPageState extends State<PicketPage>
   void initState() {
     super.initState();
     _chaseTicker = createTicker(_chaseTick);
+    _heightAnim = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(_heightAnimTick);
     kWindowChannel.setMethodCallHandler(_onNativeCall);
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncFromState());
   }
@@ -582,6 +761,7 @@ class _PicketPageState extends State<PicketPage>
     _filterTimer?.cancel();
     _settleTimer?.cancel();
     _chaseTicker?.dispose();
+    _heightAnim?.dispose();
     _selected.dispose();
     _scroll.dispose();
     _focus.dispose();
@@ -722,23 +902,41 @@ class _PicketPageState extends State<PicketPage>
     }
   }
 
-  /// Hover expand/collapse changes height only; x/y/w stay as known.
-  void _syncHeightOnly() {
-    final h = _targetHeight;
-    if (_knownH != null && (_knownH! - h).abs() <= 0.5) return;
-    final x = _knownX ?? asDouble(_fence['x'], 0);
-    final y = _knownY ?? asDouble(_fence['y'], 0);
-    final w = _knownW ?? asDouble(_fence['w'], 400);
-    _knownX = x;
-    _knownY = y;
-    _knownW = w;
+  void _heightAnimTick() {
+    final h = _heightTween?.value;
+    if (h == null) return;
     _knownH = h;
     nativeCall('setGeometry', <String, dynamic>{
-      'x': x,
-      'y': y,
-      'w': w,
+      'x': _knownX ?? asDouble(_fence['x'], 0),
+      'y': _knownY ?? asDouble(_fence['y'], 0),
+      'w': _knownW ?? asDouble(_fence['w'], 400),
       'h': h,
     });
+    if (!(_heightAnim?.isAnimating ?? false) && mounted) {
+      setState(() {}); // drop _displayExpanded after collapse
+    }
+  }
+
+  /// Hover expand/collapse changes height only; x/y/w stay as known.
+  /// Height eases over 220 ms instead of snapping.
+  void _syncHeightOnly() {
+    final h = _targetHeight;
+    final from = _knownH;
+    if (from != null && (from - h).abs() <= 0.5) return;
+    _knownX ??= asDouble(_fence['x'], 0);
+    _knownY ??= asDouble(_fence['y'], 0);
+    _knownW ??= asDouble(_fence['w'], 400);
+    if (from == null || _heightAnim == null) {
+      _knownH = h;
+      nativeCall('setGeometry', <String, dynamic>{
+        'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': h,
+      });
+      return;
+    }
+    _heightTween = Tween<double>(begin: from, end: h).animate(
+      CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
+    );
+    unawaited(_heightAnim!.forward(from: 0));
   }
 
   void _onHoverEnter() {
@@ -1708,9 +1906,9 @@ class _PicketPageState extends State<PicketPage>
     final content = Column(
       children: <Widget>[
         _titlebar(titlebarTint, opacity),
-        if (_expanded && tabs.length > 1) _tabsRow(),
-        if (_expanded && portal != null) _portalBar(portal),
-        if (_expanded) Expanded(child: _itemsView()),
+        if (_displayExpanded && tabs.length > 1) _tabsRow(),
+        if (_displayExpanded && portal != null) _portalBar(portal),
+        if (_displayExpanded) Expanded(child: _itemsView()),
       ],
     );
 
