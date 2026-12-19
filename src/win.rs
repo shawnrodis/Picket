@@ -64,6 +64,25 @@ pub fn open_recycle_bin() {
     }
 }
 
+/// (item count, total bytes) across all drives, via
+/// SHQueryRecycleBinW. Cheap shell query; the host caches it
+/// for a few seconds so idle cost stays negligible.
+pub fn recycle_bin_info() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            ..Default::default()
+        };
+        SHQueryRecycleBinW(windows::core::PCWSTR::null(), &mut info).ok()?;
+        Some((info.i64NumItems.max(0) as u64,
+              info.i64Size.max(0) as u64))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 pub fn empty_recycle_bin() {
     #[cfg(windows)]
     unsafe {
@@ -246,7 +265,7 @@ mod imp {
         ensure_com();
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
-        if p.to_string_lossy() == "shell:RecycleBinFolder" {
+        if p.to_string_lossy().starts_with("shell:RecycleBinFolder") {
             return shell_icon(p).or_else(|| {
                 icon_from_location(r"C:\Windows\System32\shell32.dll", 31)
             });

@@ -208,6 +208,9 @@ struct Host {
     state_dirty: bool,
     was_peeking: bool,
     backups_cache: Option<(Instant, bool, Vec<String>)>,
+    /// (queried at, item count, total bytes); SHQueryRecycleBinW
+    /// at most every 5s, invalidated right after Empty.
+    recycle_cache: Option<(Instant, u64, u64)>,
     portal_cache: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
 }
 
@@ -424,6 +427,7 @@ fn main() {
         state_dirty: true,
         was_peeking: false,
         backups_cache: None,
+        recycle_cache: None,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -555,7 +559,10 @@ impl Host {
                 }
                 MenuKind::Recycle => match cmd {
                     Some(1) => win::open_recycle_bin(),
-                    Some(2) => win::empty_recycle_bin(),
+                    Some(2) => {
+                        win::empty_recycle_bin();
+                        self.recycle_cache = None;
+                    }
                     _ => {}
                 },
             }
@@ -1066,11 +1073,37 @@ impl Host {
     }
 
     fn recycle_state(&mut self) -> String {
-        let icon = self.icon_png(&PathBuf::from("shell:RecycleBinFolder"));
+        // Full/empty indication: item count + the shell's own
+        // full/empty icon variant. The query is cached 5s (state
+        // rebuilds every 2s at idle; only a changed count is
+        // sent to the bin window), so this adds no idle churn.
+        let fresh = self.recycle_cache
+            .filter(|(t, ..)| t.elapsed() < Duration::from_secs(5));
+        let (count, bytes) = match fresh {
+            Some((_, c, b)) => (c, b),
+            None => {
+                let (c, b) = win::recycle_bin_info().unwrap_or((0, 0));
+                if self.recycle_cache.map(|(_, oc, _)| oc) != Some(c) {
+                    self.diag_log(format!("bin items={c} bytes={b}"));
+                }
+                self.recycle_cache = Some((Instant::now(), c, b));
+                (c, b)
+            }
+        };
+        // Cache the two shell icon variants under separate keys;
+        // the shell returns whichever matches the bin's state.
+        let key = if count > 0 {
+            "shell:RecycleBinFolder#full"
+        } else {
+            "shell:RecycleBinFolder#empty"
+        };
+        let icon = self.icon_png(&PathBuf::from(key));
         let (px, py, _pw, ph) = win::primary_work_area();
         json!({
             "type": "state",
             "icon": icon,
+            "count": count,
+            "bytes": bytes,
             "x": px + 14.0,
             "y": (py + ph - 120.0).max(py),
             "visible": !self.cfg.hidden,
@@ -1253,6 +1286,7 @@ impl Host {
                 "emptyRecycle" => {
                     self.diag_log("bin empty".into());
                     win::empty_recycle_bin();
+                    self.recycle_cache = None;
                 }
                 "configure" => self.open_settings(),
                 _ => {}

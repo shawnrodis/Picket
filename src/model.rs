@@ -53,7 +53,7 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub diagnostics_enabled: bool,
     /// Homestead widgets: poll the local Homestead app for
-    /// weather/car/thermostat/camera/device data. Off by
+    /// weather/car/thermostat/camera/device data. On by
     /// default; harmless when Homestead is not running.
     #[serde(default)]
     pub homestead_widgets: bool,
@@ -104,9 +104,12 @@ impl Default for Config {
             // offer or importing a Fences backup — never hardcoded.
             fences: vec![],
             rules: default_rules(),
-            opacity: 0.55,
-            tint: [10, 10, 14],
-            titlebar_tint: [5, 5, 8],
+            // Defaults match my own setup (from my exported
+            // backup): fully opaque black bars, 72px title bars,
+            // Homestead widgets on.
+            opacity: 1.0,
+            tint: [0, 0, 0],
+            titlebar_tint: [0, 0, 0],
             lock_all: false,
             icon_size: 40.0,
             show_titles: true,
@@ -144,7 +147,7 @@ impl Default for Config {
             win_d_hide: false,
             start_with_windows: true,
             diagnostics_enabled: true,
-            homestead_widgets: false,
+            homestead_widgets: true,
             homestead_camera_fps_mode: default_cam_fps_mode(),
             layouts: std::collections::HashMap::new(),
             ui_scale: 1.0,
@@ -167,6 +170,7 @@ pub fn auto_group_fences() -> Vec<Fence> {
     let bar = |title: &str, x: f32, w: f32, h: f32| {
         let mut f = rolled(Fence::group(title, x, 0.0, w, h));
         f.locked = true;
+        f.icon_size = Some(56.0);
         f
     };
     vec![
@@ -435,10 +439,10 @@ pub fn default_rules() -> Vec<Rule> {
     let r = |kind, fence: &str| Rule { kind, fence_title: fence.into(), enabled: true };
     vec![
         r(RuleKind::Folders, "Folders"),
-        r(RuleKind::Documents, "Documents"),
-        r(RuleKind::Images, "Documents"),
-        r(RuleKind::MusicVideo, "Documents"),
-        r(RuleKind::Downloads, "Documents"),
+        r(RuleKind::Documents, "Files & Documents"),
+        r(RuleKind::Images, "Files & Documents"),
+        r(RuleKind::MusicVideo, "Files & Documents"),
+        r(RuleKind::Downloads, "Files & Documents"),
         r(RuleKind::WebLinks, "Programs"),
         r(RuleKind::ProgramShortcuts, "Programs"),
     ]
@@ -507,14 +511,30 @@ mod tests {
     #[test]
     fn routing() {
         let rules = default_rules();
-        assert_eq!(route(Path::new("C:/d/report.pdf"), &rules).as_deref(), Some("Documents"));
+        assert_eq!(route(Path::new("C:/d/report.pdf"), &rules).as_deref(), Some("Files & Documents"));
         assert_eq!(route(Path::new("C:/d/game.lnk"), &rules).as_deref(), Some("Programs"));
         assert_eq!(route(Path::new("C:/d/site.url"), &rules).as_deref(), Some("Programs"));
-        assert_eq!(route(Path::new("C:/d/pic.png"), &rules).as_deref(), Some("Documents"));
+        assert_eq!(route(Path::new("C:/d/pic.png"), &rules).as_deref(), Some("Files & Documents"));
         assert_eq!(route(Path::new("C:/d/thing.xyz"), &rules), None);
         assert!(title_matches("Documents", "Files & Documents"));
         assert!(title_matches("Programs", "programs"));
         assert!(!title_matches("Folders", "Programs"));
+    }
+    #[test]
+    fn defaults_match_my_setup() {
+        let cfg = Config::default();
+        assert_eq!(cfg.opacity, 1.0);
+        assert_eq!(cfg.tint, [0, 0, 0]);
+        assert_eq!(cfg.titlebar_tint, [0, 0, 0]);
+        assert_eq!(cfg.titlebar_height, 72.0);
+        assert!(cfg.homestead_widgets);
+        assert!(cfg.hide_desktop_icons && cfg.hide_scrollbars);
+        assert!(cfg.rollup_enabled && cfg.snap_enabled);
+        assert_eq!(cfg.corner_radius, 8.0);
+        let fences = auto_group_fences();
+        assert_eq!(fences.len(), 3);
+        assert!(fences.iter().all(|f| f.locked && f.rolled_up
+            && f.icon_size == Some(56.0)));
     }
     #[test]
     fn name_rule_first() {
@@ -525,4 +545,4 @@ mod tests {
     }
 }
 
-fn default_titlebar_tint() -> [u8; 3] { [5, 5, 8] }
+fn default_titlebar_tint() -> [u8; 3] { [0, 0, 0] }

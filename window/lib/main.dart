@@ -1818,7 +1818,7 @@ class _PicketPageState extends State<PicketPage>
           const PopupMenuDivider(),
           _menuHeader('Tint'),
           _menuItem('tintBlack', 'Black',
-              checked: tint != null && rgbEquals(tint, const [10, 10, 14])),
+              checked: tint != null && rgbEquals(tint, const [0, 0, 0])),
           _menuItem('tintViolet', 'Violet',
               checked: tint != null && rgbEquals(tint, const [38, 28, 64])),
           _menuItem('tintBlue', 'Blue',
@@ -1879,7 +1879,7 @@ class _PicketPageState extends State<PicketPage>
       case 'opacityReset':
         _send(<String, dynamic>{'type': 'opacity', 'opacity': null});
       case 'tintBlack':
-        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[10, 10, 14]});
+        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[0, 0, 0]});
       case 'tintViolet':
         _send(<String, dynamic>{'type': 'tint', 'tint': <int>[38, 28, 64]});
       case 'tintBlue':
@@ -3003,13 +3003,13 @@ class _PicketPageState extends State<PicketPage>
       );
     }
     final style = _style;
-    final opacity = asDouble(_fence['opacity'], asDouble(style['opacity'], 0.55))
+    final opacity = asDouble(_fence['opacity'], asDouble(style['opacity'], 1.0))
         .clamp(0.05, 1.0).toDouble();
     final tint = _fence['tint'] is List
-        ? asRgb(_fence['tint'], const [10, 10, 14])
-        : asRgb(style['tint'], const [10, 10, 14]);
-    final titlebarTint = asRgb(style['titlebar_tint'], const [5, 5, 8]);
-    final radius = asDouble(style['corner_radius'], 10).clamp(0, 32).toDouble();
+        ? asRgb(_fence['tint'], const [0, 0, 0])
+        : asRgb(style['tint'], const [0, 0, 0]);
+    final titlebarTint = asRgb(style['titlebar_tint'], const [0, 0, 0]);
+    final radius = asDouble(style['corner_radius'], 8).clamp(0, 32).toDouble();
     final tabs = asList(_fence['tabs']);
     final portal = _portal;
     final fade = asBool(style['fade_until_mouseover'], false);
@@ -3377,6 +3377,7 @@ class _RecyclePageState extends State<RecyclePage>
   Widget build(BuildContext context) {
     _place();
     final icon = asString(widget.state?['icon']);
+    final count = asInt(widget.state?['count'], 0);
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: Listener(
@@ -3431,12 +3432,43 @@ class _RecyclePageState extends State<RecyclePage>
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: <Widget>[
-              if (icon.isNotEmpty)
-                Image.file(File(icon),
-                    width: 48, height: 48, fit: BoxFit.contain)
-              else
-                const Icon(Icons.delete_outline,
-                    size: 48, color: Colors.white),
+              Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  if (icon.isNotEmpty)
+                    Image.file(File(icon),
+                        width: 48, height: 48, fit: BoxFit.contain)
+                  else
+                    Icon(count > 0 ? Icons.delete : Icons.delete_outline,
+                        size: 48, color: Colors.white),
+                  // Full indication: item-count badge, only when
+                  // the bin actually holds something.
+                  if (count > 0)
+                    Positioned(
+                      top: -4,
+                      right: -10,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: const Color.fromRGBO(0, 0, 0, 0.8),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                              color: const Color.fromRGBO(
+                                  255, 255, 255, 0.7)),
+                        ),
+                        child: Text(
+                          count > 99 ? '99+' : '$count',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
               const SizedBox(height: 4),
               const Text(
                 'Recycle Bin',
@@ -3811,7 +3843,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   static const List<List<int>> _swatches = <List<int>>[
-    <int>[10, 10, 14],
+    <int>[0, 0, 0],
     <int>[38, 28, 64],
     <int>[16, 32, 54],
     <int>[14, 42, 32],
@@ -4002,7 +4034,7 @@ class _SettingsPageState extends State<SettingsPage> {
           style: TextStyle(fontSize: 14, color: _text),
         ),
         const SizedBox(height: 8),
-        _cfgCheck('homestead_widgets', 'Enable Homestead widgets', false),
+        _cfgCheck('homestead_widgets', 'Enable Homestead widgets', true),
         const SizedBox(height: 8),
         Text(
           'Camera frame rate and quality are linked with Homestead: '
@@ -4051,8 +4083,8 @@ class _SettingsPageState extends State<SettingsPage> {
   List<Widget> _personalizationTab() {
     return <Widget>[
       _card('Background color', <Widget>[
-        _colorRow('Background', 'tint', const <int>[10, 10, 14]),
-        _slider('opacity', 'Transparency', 0.2, 1.0, 0.55,
+        _colorRow('Background', 'tint', const <int>[0, 0, 0]),
+        _slider('opacity', 'Transparency', 0.2, 1.0, 1.0,
             (double v) => '${(v * 100).round()}%'),
       ]),
       _card('Icons', <Widget>[
@@ -4060,17 +4092,17 @@ class _SettingsPageState extends State<SettingsPage> {
             (double v) => '${v.round()}px'),
       ]),
       _card('Titlebars', <Widget>[
-        _slider('titlebar_height', 'Title bar height', 28, 72, 34,
+        _slider('titlebar_height', 'Title bar height', 28, 72, 72,
             (double v) => '${v.round()}px'),
         _cfgCheck('show_titles', 'Always visible', true),
-        _colorRow('Titlebar color', 'titlebar_tint', const <int>[5, 5, 8]),
+        _colorRow('Titlebar color', 'titlebar_tint', const <int>[0, 0, 0]),
       ]),
       _card('Additional tweaks', <Widget>[
         _cfgCheck('hide_scrollbars', 'Hide scrollbars until mouseover', true),
         _cfgCheck('fade_until_mouseover', 'Fade pickets until mouseover', false),
         _cfgCheck('blur_background', 'Blur / frosted background', true),
         _cfgCheck('light_theme', 'Light theme', false),
-        _slider('corner_radius', 'Corner radius', 0, 24, 10,
+        _slider('corner_radius', 'Corner radius', 0, 24, 8,
             (double v) => '${v.round()}px'),
         _cfgCheck('hide_shortcut_arrows',
             'Hide shortcut arrows (needs Explorer restart)', false),
