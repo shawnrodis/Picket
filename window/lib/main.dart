@@ -1006,6 +1006,24 @@ class _PicketPageState extends State<PicketPage>
   void _open(String path) =>
       _send(<String, dynamic>{'type': 'open', 'path': path});
 
+  String? _lastTapPath;
+  DateTime? _lastTapAt;
+
+  void _itemTapDown(String path) {
+    _select(path);
+    final now = DateTime.now();
+    if (_lastTapPath == path &&
+        _lastTapAt != null &&
+        now.difference(_lastTapAt!) < const Duration(milliseconds: 400)) {
+      _lastTapPath = null;
+      _lastTapAt = null;
+      _open(path);
+    } else {
+      _lastTapPath = path;
+      _lastTapAt = now;
+    }
+  }
+
   Widget _draggableItem(Json item, Widget child) {
     final path = asString(item['path']);
     return Draggable<String>(
@@ -1095,8 +1113,10 @@ class _PicketPageState extends State<PicketPage>
     );
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => _select(path),
-      onDoubleTap: () => _open(path),
+      // Select on pointer-down, open on a manual double-click:
+      // GestureDetector's onTap waits out the double-tap timeout
+      // (~300 ms) when onDoubleTap is also registered.
+      onTapDown: (TapDownDetails d) => _itemTapDown(path),
       onSecondaryTapDown: (TapDownDetails d) {
         _select(path);
         _menuAnchor = d.globalPosition;
@@ -1141,8 +1161,10 @@ class _PicketPageState extends State<PicketPage>
     );
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onTap: () => _select(path),
-      onDoubleTap: () => _open(path),
+      // Select on pointer-down, open on a manual double-click:
+      // GestureDetector's onTap waits out the double-tap timeout
+      // (~300 ms) when onDoubleTap is also registered.
+      onTapDown: (TapDownDetails d) => _itemTapDown(path),
       onSecondaryTapDown: (TapDownDetails d) {
         _select(path);
         _menuAnchor = d.globalPosition;
