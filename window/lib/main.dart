@@ -895,6 +895,8 @@ class _PicketPageState extends State<PicketPage>
     _syncGeometry();
   }
 
+  bool _revealAnimating = false;
+
   void _syncGeometry() {
     if (widget.state == null) return;
     final x = asDouble(_fence['x'], 0);
@@ -903,58 +905,99 @@ class _PicketPageState extends State<PicketPage>
     final h = _targetHeight;
     bool differs(double? known, double want) =>
         known == null || (known - want).abs() > 0.5;
-    if (differs(_knownX, x) ||
-        differs(_knownY, y) ||
-        differs(_knownW, w) ||
-        differs(_knownH, h)) {
+    if (differs(_knownX, x) || differs(_knownY, y) || differs(_knownW, w)) {
       _knownX = x;
       _knownY = y;
       _knownW = w;
-      _knownH = h;
+      _knownH = _revealAnimating ? _fullHeight : h;
       nativeCall('setGeometry', <String, dynamic>{
         'x': x,
         'y': y,
         'w': w,
-        'h': h,
+        'h': _knownH,
+      });
+    } else if (differs(_knownH, h) && !_revealAnimating) {
+      // Pin/unpin from host state: same clip-reveal as hover.
+      if (_knownH == null) {
+        _knownH = h;
+        nativeCall('setGeometry', <String, dynamic>{
+          'x': x, 'y': y, 'w': w, 'h': h,
+        });
+      } else {
+        _animateReveal(_expanded);
+      }
+    }
+  }
+
+  /// Expand/collapse as a clip reveal, never a resize: the window
+  /// jumps to full height once and a native window region eases
+  /// open over it. Resizing the window per frame made the ANGLE
+  /// surface stretch icons vertically and step through relayouts;
+  /// a region clip costs nothing and content never distorts.
+  void _animateReveal(bool expand) {
+    _knownX ??= asDouble(_fence['x'], 0);
+    _knownY ??= asDouble(_fence['y'], 0);
+    _knownW ??= asDouble(_fence['w'], 400);
+    if (_heightAnim == null) return;
+    if (expand) {
+      _knownH = _fullHeight;
+      nativeCall('setGeometry', <String, dynamic>{
+        'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': _fullHeight,
+      });
+      nativeCall('setRevealHeight', <String, dynamic>{
+        'h': kTitlebarHeight,
       });
     }
+    _revealAnimating = true;
+    _heightTween = Tween<double>(
+      begin: expand ? kTitlebarHeight : _fullHeight,
+      end: expand ? _fullHeight : kTitlebarHeight,
+    ).animate(
+      CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
+    );
+    unawaited(_heightAnim!.forward(from: 0));
   }
 
   void _heightAnimTick() {
     final h = _heightTween?.value;
     if (h == null) return;
-    _knownH = h;
-    nativeCall('setGeometry', <String, dynamic>{
-      'x': _knownX ?? asDouble(_fence['x'], 0),
-      'y': _knownY ?? asDouble(_fence['y'], 0),
-      'w': _knownW ?? asDouble(_fence['w'], 400),
-      'h': h,
-    });
-    if (!(_heightAnim?.isAnimating ?? false) && mounted) {
-      setState(() {}); // drop _displayExpanded after collapse
+    final done = !(_heightAnim?.isAnimating ?? false);
+    if (!done) {
+      nativeCall('setRevealHeight', <String, dynamic>{'h': h});
+      return;
     }
+    _revealAnimating = false;
+    if (_expanded) {
+      nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
+      _knownH = _fullHeight;
+    } else {
+      _knownH = kTitlebarHeight;
+      nativeCall('setGeometry', <String, dynamic>{
+        'x': _knownX ?? asDouble(_fence['x'], 0),
+        'y': _knownY ?? asDouble(_fence['y'], 0),
+        'w': _knownW ?? asDouble(_fence['w'], 400),
+        'h': kTitlebarHeight,
+      });
+      nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
+    }
+    if (mounted) setState(() {}); // drop _displayExpanded after collapse
   }
 
-  /// Hover expand/collapse changes height only; x/y/w stay as known.
-  /// Height eases over 220 ms instead of snapping.
   void _syncHeightOnly() {
+    if (_revealAnimating) return;
     final h = _targetHeight;
-    final from = _knownH;
-    if (from != null && (from - h).abs() <= 0.5) return;
-    _knownX ??= asDouble(_fence['x'], 0);
-    _knownY ??= asDouble(_fence['y'], 0);
-    _knownW ??= asDouble(_fence['w'], 400);
-    if (from == null || _heightAnim == null) {
+    if (_knownH != null && (_knownH! - h).abs() <= 0.5) return;
+    if (_knownH == null) {
+      _knownX ??= asDouble(_fence['x'], 0);
+      _knownY ??= asDouble(_fence['y'], 0);
+      _knownW ??= asDouble(_fence['w'], 400);
       _knownH = h;
       nativeCall('setGeometry', <String, dynamic>{
         'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': h,
       });
       return;
     }
-    _heightTween = Tween<double>(begin: from, end: h).animate(
-      CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
-    );
-    unawaited(_heightAnim!.forward(from: 0));
+    _animateReveal(_expanded);
   }
 
   void _onHoverEnter() {

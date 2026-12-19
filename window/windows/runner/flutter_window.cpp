@@ -680,6 +680,30 @@ void FlutterWindow::SetupMethodChannel() {
             ::SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
           }
           result->Success();
+        } else if (method == "setRevealHeight") {
+          // Clip-reveal for rollup animation: a rounded window
+          // region eases over the full-height window. No resize,
+          // so the Flutter surface never stretches or relayouts.
+          // h <= 0 clears the region.
+          if (hwnd != nullptr && arguments != nullptr) {
+            const long h = static_cast<long>(
+                std::lround(GetDouble(*arguments, "h", 0)));
+            if (h <= 0) {
+              ::SetWindowRgn(hwnd, nullptr, TRUE);
+            } else {
+              RECT rect{};
+              ::GetWindowRect(hwnd, &rect);
+              const long w = rect.right - rect.left;
+              HRGN region = ::CreateRoundRectRgn(0, 0, w + 1, h + 1, 18, 18);
+              if (region != nullptr) {
+                // System owns the region after a successful call.
+                if (!::SetWindowRgn(hwnd, region, TRUE)) {
+                  ::DeleteObject(region);
+                }
+              }
+            }
+          }
+          result->Success();
         } else if (method == "setPeek") {
           peek_ = arguments ? GetBool(*arguments, "peek", false) : false;
           if (mode_ == WindowMode::kPicket && hwnd != nullptr) {
