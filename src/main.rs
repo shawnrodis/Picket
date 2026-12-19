@@ -456,7 +456,11 @@ impl Host {
         // Per-resolution layout memory.
         let (sw, sh) = win::screen_size();
         if sw > 0 {
-            let key = format!("{sw}x{sh}");
+            // Key includes DPI: Parsec can change display scale
+            // at the same resolution, which changes every
+            // picket's logical size unless geometry rescales.
+            let dpi = win::dpi_scale_at(sw as f32 / 2.0, sh as f32 / 2.0);
+            let key = format!("{sw}x{sh}@{:.2}", dpi);
             if self.last_screen.is_empty() {
                 self.last_screen = key;
             } else if key != self.last_screen {
@@ -464,14 +468,18 @@ impl Host {
                     self.cfg.fences.clone());
                 if let Some(saved) = self.cfg.layouts.get(&key).cloned() {
                     self.cfg.fences = saved;
-                } else if let Some((ow, oh)) = self.last_screen
-                    .split_once('x')
-                    .and_then(|(a, b)| Some((a.parse::<f32>().ok()?,
-                                             b.parse::<f32>().ok()?))) {
+                } else if let Some((ow, oh, odpi)) = parse_screen_key(
+                    &self.last_screen) {
+                    // Keep logical size constant across DPI:
+                    // physical size scales by the DPI ratio;
+                    // position scales with resolution.
+                    let dr = dpi / odpi.max(0.25);
                     for f in &mut self.cfg.fences {
-                        let (x, y, w, h) = scale_rect(f.x, f.y, f.w, f.h,
+                        let (x, y, _, _) = scale_rect(f.x, f.y, f.w, f.h,
                             ow, oh, sw as f32, sh as f32);
-                        f.x = x; f.y = y; f.w = w; f.h = h;
+                        f.x = x; f.y = y;
+                        f.w = (f.w * dr).max(220.0).min(sw as f32);
+                        f.h = (f.h * dr).max(34.0).min(sh as f32);
                     }
                 }
                 self.last_screen = key;
@@ -1690,4 +1698,13 @@ fn scale_rect(x: f32, y: f32, w: f32, h: f32,
     } else { y * sy };
     (x2.clamp(0.0, (nw - w2).max(0.0)),
      y2.clamp(0.0, (nh - h2).max(0.0)), w2, h2)
+}
+
+fn parse_screen_key(key: &str) -> Option<(f32, f32, f32)> {
+    let (res, dpi) = match key.split_once('@') {
+        Some((r, d)) => (r, d.parse::<f32>().ok()?),
+        None => (key, 1.0),
+    };
+    let (w, h) = res.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?, dpi))
 }
