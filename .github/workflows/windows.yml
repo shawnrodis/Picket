@@ -27,16 +27,25 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-gnu
       - name: Build Flutter window
         run: |
+          # Use the installed Flutter's own runner template for the
+          # CMake/install rules (hand-written ones kept breaking on
+          # asset paths), overlaying our custom runner sources.
+          flutter create --platforms=windows --project-name picket_window genapp
+          Copy-Item -Force genapp/windows/CMakeLists.txt window/windows/CMakeLists.txt
+          Copy-Item -Force -Recurse genapp/windows/flutter/* window/windows/flutter/
+          Copy-Item -Force genapp/windows/runner/CMakeLists.txt window/windows/runner/CMakeLists.txt
+          Copy-Item -Force genapp/windows/runner/Runner.rc window/windows/runner/Runner.rc
+          Copy-Item -Force genapp/windows/runner/runner.exe.manifest window/windows/runner/runner.exe.manifest
+          Copy-Item -Force genapp/windows/runner/resource.h window/windows/runner/resource.h
+          Copy-Item -Force assets/icon2.ico window/windows/runner/resources/app_icon.ico
+          # Our runner links dwmapi/shell32 for acrylic + drop files.
+          Add-Content window/windows/runner/CMakeLists.txt 'target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "shell32.lib")'
           cd window
           flutter pub get
           flutter test
           if ($LASTEXITCODE -ne 0) { throw 'flutter test failed' }
           flutter build windows --release
-          if ($LASTEXITCODE -ne 0) {
-            Get-ChildItem -Recurse build/windows/x64 -Depth 2 | Select-Object FullName
-            cmake -DBUILD_TYPE=Release -P build/windows/x64/cmake_install.cmake
-            throw 'flutter build failed'
-          }
+          if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
       - name: Stage installer payload
         run: |
           New-Item -ItemType Directory -Force installer/staging/window | Out-Null
