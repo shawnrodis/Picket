@@ -264,7 +264,7 @@ mod stub {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use crate::model::{FenceKind, SortMode};
+    use crate::model::SortMode;
     use crate::scroll::SmoothScroll;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -274,6 +274,7 @@ mod imp {
     use windows::Win32::Foundation::*;
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     const TITLE_H: f32 = 30.0;
@@ -437,8 +438,10 @@ mod imp {
         if let Ok(bmp) = bmp {
             let old_bmp = SelectObject(dc, bmp.into());
             let face = wide("Segoe UI");
-            let font = CreateFontW(-font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0,
-                5 /* CLEARTYPE_QUALITY */, 0, PCWSTR(face.as_ptr()));
+            let font = CreateFontW(-font_px, 0, 0, 0, 400, 0, 0, 0,
+                FONT_CHARSET(1), FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0), FONT_QUALITY(5),
+                0, PCWSTR(face.as_ptr()));
             let old_font = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0x00FF_FFFF));
@@ -533,7 +536,6 @@ mod imp {
         icons: HashMap<(PathBuf, i32), Option<Rc<Icon>>>,
         masks: HashMap<(String, i32, i32, i32, bool, bool), Rc<Mask>>,
         down: Option<Down>,
-        fling_vel: f32,
         last_tick: Instant,
         edit: Option<(HWND, EditKind)>,
         touch: Option<TouchState>,
@@ -552,7 +554,7 @@ mod imp {
         vel: f32,
     }
     #[derive(PartialEq, Clone, Copy)]
-    enum DownMode { Undecided, Scroll, ItemDrag, Tab, Scrollbar }
+    enum DownMode { Undecided, Scroll, ItemDrag, Scrollbar }
     struct TouchState { id: u32, x: i32, y: i32, last_y: i32,
                         last_t: Instant, vel: f32, moved: bool }
 
@@ -891,14 +893,17 @@ mod imp {
             unsafe {
                 let class = wide("EDIT");
                 let text_w = wide(&text);
+                let mut pt = POINT { x, y };
+                let _ = ClientToScreen(self.hwnd, &mut pt);
                 if let Ok(edit) = CreateWindowExW(
-                    WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()),
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    PCWSTR(class.as_ptr()),
                     PCWSTR(text_w.as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WS_BORDER
+                    WS_POPUP | WS_VISIBLE | WS_BORDER
                         | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                    x, y, w, 22, Some(self.hwnd), None, None, None) {
+                    pt.x, pt.y, w, 22, Some(self.hwnd), None, None, None) {
                     let _ = SetFocus(Some(edit));
-                    SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)),
+                    SendMessageW(edit, 0x00B1 /* EM_SETSEL */, Some(WPARAM(0)),
                                  Some(LPARAM(-1)));
                     self.edit = Some((edit, kind));
                 }
@@ -1352,7 +1357,7 @@ mod imp {
                         }
                     }
                 }
-                if let Some(down) = &mut w.down {
+                if let Some(mut down) = w.down.take() {
                     let now = Instant::now();
                     let dt = now.duration_since(down.last_t)
                         .as_secs_f32().max(0.001);
@@ -1382,10 +1387,11 @@ mod imp {
                     }
                     down.last_y = y;
                     down.last_t = now;
+                    w.down = Some(down);
                 }
                 LRESULT(0)
             }
-            WM_MOUSELEAVE => {
+            0x02A3 /* WM_MOUSELEAVE */ => {
                 w.hover = false;
                 w.hover_seen = Instant::now();
                 w.draw();
@@ -1609,7 +1615,8 @@ mod imp {
         let count = (wparam.0 & 0xffff) as u32;
         let mut inputs = vec![TOUCHINPUT::default(); count as usize];
         let handle = HTOUCHINPUT(lparam.0 as *mut _);
-        if GetTouchInputInfo(handle, count, inputs.as_mut_ptr(),
+        let _ = count;
+        if GetTouchInputInfo(handle, &mut inputs,
             std::mem::size_of::<TOUCHINPUT>() as i32).is_err() {
             return;
         }
@@ -1623,7 +1630,7 @@ mod imp {
                 w.touch = Some(TouchState { id: input.dwID, x, y,
                     last_y: y, last_t: now, vel: 0.0, moved: false });
             } else if input.dwFlags.contains(TOUCHEVENTF_MOVE) {
-                if let Some(t) = &mut w.touch {
+                if let Some(mut t) = w.touch.take() {
                     if t.id == input.dwID {
                         let dt = now.duration_since(t.last_t)
                             .as_secs_f32().max(0.001);
@@ -1640,6 +1647,7 @@ mod imp {
                         t.last_y = y;
                         t.last_t = now;
                     }
+                    w.touch = Some(t);
                 }
             } else if input.dwFlags.contains(TOUCHEVENTF_UP) {
                 if let Some(t) = w.touch.take() {
@@ -1855,7 +1863,6 @@ mod imp {
                     icons: HashMap::new(),
                     masks: HashMap::new(),
                     down: None,
-                    fling_vel: 0.0,
                     last_tick: Instant::now(),
                     edit: None,
                     touch: None,
@@ -1869,7 +1876,8 @@ mod imp {
                                   Box::into_raw(wnd) as isize);
                 DragAcceptFiles(hwnd, true);
                 use windows::Win32::UI::Input::Touch::RegisterTouchWindow;
-                let _ = RegisterTouchWindow(hwnd, 0);
+                let _ = RegisterTouchWindow(hwnd,
+                    windows::Win32::UI::Input::Touch::REGISTER_TOUCH_WINDOW_FLAGS(0));
                 // 6 ms tick: scroll/height/flash animation paced
                 // by DwmFlush while moving, idle ticks are cheap
                 // no-ops (no redraw unless something changed).
