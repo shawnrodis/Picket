@@ -900,7 +900,12 @@ impl Host {
     }
 
     fn drop_item(&mut self, src_id: u64, target: Option<u64>, path: PathBuf) {
-        if target == Some(src_id) || path.as_os_str().is_empty() { return; }
+        // Dragging out onto the desktop cancels: the icon stays
+        // in its picket. Only picket-to-picket drops move it.
+        // (Dropping out used to exile it to the loose desktop,
+        // where hidden desktop icons made it look lost.)
+        if target.is_none() || target == Some(src_id)
+            || path.as_os_str().is_empty() { return; }
         if let Some(src) = self.cfg.fences.iter_mut().find(|f| f.id == src_id) {
             for tab in &mut src.tabs {
                 if let FenceKind::Group { items } = &mut tab.kind {
@@ -933,17 +938,7 @@ impl Host {
                     }
                 }
             }
-            None => {
-                let desktop = model::desktop_dir();
-                if path.parent() != Some(desktop.as_path()) {
-                    if let Some(name) = path.file_name() {
-                        let dest = desktop.join(name);
-                        if !dest.exists() {
-                            let _ = std::fs::rename(&path, &dest);
-                        }
-                    }
-                }
-            }
+            None => {} // cancelled above; never reaches here
         }
         self.dirty = true;
     }

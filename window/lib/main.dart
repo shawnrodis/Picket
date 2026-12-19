@@ -1881,10 +1881,12 @@ class _PicketPageState extends State<PicketPage>
       final touch = _ptrKind == PointerDeviceKind.touch ||
           _ptrKind == PointerDeviceKind.stylus;
       if (touch) {
-        // Vertical drag scrolls (app-drawer feel); horizontal drag
-        // pulls the icon out.
-        if (delta.distance > 12) {
-          if (delta.dy.abs() >= delta.dx.abs()) {
+        // One-finger swipe up/down scrolls (app-drawer feel),
+        // biased vertical so a slightly diagonal swipe still
+        // scrolls; only a strongly horizontal drag pulls the
+        // icon toward another picket.
+        if (delta.distance > 10) {
+          if (delta.dy.abs() * 2 >= delta.dx.abs()) {
             _ptrScrolling = true;
             _diag.begin('touch-scroll');
           } else if (_ptrIndex >= 0) {
