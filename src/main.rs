@@ -576,6 +576,7 @@ impl Host {
                 "tabs_mouseover": self.cfg.tabs_mouseover,
                 "lock_all": self.cfg.lock_all,
                 "snap_enabled": self.cfg.snap_enabled,
+                "diagnostics_enabled": self.cfg.diagnostics_enabled,
             },
             "visible": !self.cfg.hidden,
             "peek": self.peeking(),
@@ -899,6 +900,7 @@ impl Host {
             "hide_scrollbars" => self.cfg.hide_scrollbars = b,
             "fade_until_mouseover" => self.cfg.fade_until_mouseover = b,
             "blur_background" => self.cfg.blur_background = b,
+            "diagnostics_enabled" => self.cfg.diagnostics_enabled = b,
             "light_theme" => self.cfg.light_theme = b,
             "hide_shortcut_arrows" => {
                 self.cfg.hide_shortcut_arrows = b;

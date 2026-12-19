@@ -957,6 +957,7 @@ class DiagSession {
   DiagSession(this.picketName);
 
   final String Function() picketName;
+  bool enabled = true;
   String? _kind;
   DateTime? _start;
   final List<FrameTiming> _frames = <FrameTiming>[];
@@ -964,7 +965,7 @@ class DiagSession {
   bool get active => _kind != null;
 
   void begin(String kind) {
-    if (_kind == kind) return;
+    if (!enabled || _kind == kind) return;
     end();
     _kind = kind;
     _start = DateTime.now();
@@ -972,7 +973,7 @@ class DiagSession {
   }
 
   void addTimings(List<FrameTiming> timings) {
-    if (_kind == null) return;
+    if (!enabled || _kind == null) return;
     _frames.addAll(timings);
     if (_frames.length > 4000) {
       _frames.removeRange(0, _frames.length - 4000);
@@ -980,6 +981,7 @@ class DiagSession {
   }
 
   void event(String kind, [String detail = '']) {
+    if (!enabled) return;
     diagLog('${DateTime.now().toIso8601String()} '
         'picket="${picketName()}" event=$kind'
         '${detail.isEmpty ? '' : ' $detail'}');
@@ -2410,6 +2412,7 @@ class _PicketPageState extends State<PicketPage>
     final tabs = asList(_fence['tabs']);
     final portal = _portal;
     final fade = asBool(style['fade_until_mouseover'], false);
+    _diag.enabled = asBool(style['diagnostics_enabled'], true);
 
     final content = Column(
       children: <Widget>[
@@ -3581,6 +3584,8 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
         const SizedBox(height: 16),
+        _cfgCheck('diagnostics_enabled', 'Enable diagnostics log', true),
+        const SizedBox(height: 10),
         Wrap(
           spacing: 10,
           runSpacing: 8,
@@ -3597,7 +3602,7 @@ class _SettingsPageState extends State<SettingsPage> {
             _button('Open diagnostics log',
                 () => _action('openDiagnostics'),
                 icon: Icons.article_outlined),
-            _button('Copy diagnostics log',
+            _button('Copy log',
                 () => unawaited(_copyDiagnostics()),
                 icon: Icons.copy_outlined),
           ],

@@ -47,6 +47,8 @@ pub struct Config {
     pub win_d_hide: bool,
     #[serde(default = "default_true")]
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub diagnostics_enabled: bool,
     pub layouts: std::collections::HashMap<String, Vec<Fence>>,
     pub migrated: bool,
 }
@@ -96,6 +98,7 @@ impl Default for Config {
             light_theme: false,
             win_d_hide: false,
             start_with_windows: true,
+            diagnostics_enabled: true,
             layouts: std::collections::HashMap::new(),
             migrated: false,
         }
