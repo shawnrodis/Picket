@@ -1015,9 +1015,13 @@ mod imp {
                 }
                 std::ptr::copy_nonoverlapping(cv.px.as_ptr(),
                     self.dib_bits, cv.px.len());
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(self.hwnd, &mut rc);
-                let dst = POINT { x: rc.left, y: rc.top };
+                // pptDst is None on purpose: presenting must
+                // never move the window. Passing the current
+                // rect top-left repositioned the picket to
+                // where it was BEFORE the OS applied the
+                // WM_MOVING rect -- a per-frame fight with
+                // the drag loop, i.e. wobble. Position is
+                // owned by the OS drag / SetWindowPos only.
                 let size = SIZE { cx: cv.w, cy: cv.h };
                 let src = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
@@ -1027,7 +1031,7 @@ mod imp {
                     AlphaFormat: AC_SRC_ALPHA as u8,
                 };
                 let _ = UpdateLayeredWindow(self.hwnd, None,
-                    Some(&dst), Some(&size), Some(self.dib_dc),
+                    None, Some(&size), Some(self.dib_dc),
                     Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
             }
         }
@@ -1101,6 +1105,7 @@ mod imp {
                     let _ = TrackMouseEvent(&mut tme);
                 }
             }
+            if self.dragging || self.resizing { return; }
             if self.data.fence.rolled_up && self.style.rollup_enabled {
                 self.expanded = true;
             }
@@ -1335,14 +1340,17 @@ mod imp {
             }
             // Height animation (~90 ms ease).
             let target = self.target_h();
-            if (self.anim_h - target).abs() > 0.5 && !self.dragging {
+            if (self.anim_h - target).abs() > 0.5 && !self.dragging
+                && !self.resizing {
                 let k = 1.0 - (-dt / 0.09).exp();
                 let nh = self.anim_h + (target - self.anim_h) * k;
                 self.set_height(if (target - nh).abs() < 1.0 { target } else { nh });
                 redraw = true;
             }
             // Scroll physics, vsync-paced while moving.
-            if self.expanded {
+            // Frozen during drag/resize: content stays static
+            // like Fences, nothing repaints against the drag.
+            if self.expanded && !self.dragging && !self.resizing {
                 let l = self.layout();
                 self.scroll.max =
                     (self.content_h(&l) - l.view.3).max(0.0);
@@ -1354,7 +1362,10 @@ mod imp {
                     redraw = true;
                 }
             }
-            if self.flash_until.is_some_and(|t| now < t) {
+            if self.flash_until.is_some_and(|t| now < t)
+                && !self.dragging && !self.resizing {
+                // Settle-flash decay only; during drag the glow
+                // is static and redraws on snap-side change.
                 redraw = true;
             } else if self.flash_until.is_some() {
                 self.flash_until = None;
