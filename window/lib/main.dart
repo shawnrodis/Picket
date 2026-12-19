@@ -1095,7 +1095,9 @@ class _PicketPageState extends State<PicketPage>
   Timer? _diagEndTimer;
   bool _revealSawAnimating = false;
   double? _revealH;
-  Timer? _expandGateTimer;
+  int _collapseNowNonce = 0;
+  int _expandGrantNonce = 0;
+  bool _waitingExpand = false;
 
   // Selection is a notifier so selecting an icon rebuilds only the
   // two affected cells, not the whole grid.
@@ -1166,6 +1168,8 @@ class _PicketPageState extends State<PicketPage>
       ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
   double get _titlebarPhysical => kTitlebarHeight * _dpr;
   double get _targetHeight => _expanded ? _fullHeight : _titlebarPhysical;
+  double get _cornerRadiusPhysical =>
+      asDouble(_style['corner_radius'], 10).clamp(0, 32).toDouble() * _dpr;
 
   void _send(Json event) => widget.host.send(event);
 
@@ -1199,6 +1203,34 @@ class _PicketPageState extends State<PicketPage>
             _collapseNonce = nonce;
             if (_hoverExpanded && !_keepOpen) {
               setState(() => _hoverExpanded = false);
+              _syncHeightOnly();
+            }
+          }
+          // Host sequencing: another picket wants to open, so
+          // collapse now — the 350ms hover grace is cancelled.
+          final cn = asInt(_state['collapseNowNonce'], 0);
+          if (cn != 0 && cn != _collapseNowNonce) {
+            _collapseNowNonce = cn;
+            if (_hoverExpanded && !_keepOpen && !_hover && !_menuOpen) {
+              _diag.event('collapse-now');
+              _collapseTimer?.cancel();
+              setState(() => _hoverExpanded = false);
+              _syncHeightOnly();
+            }
+          }
+          // Granted only after the previous picket's closing
+          // animation reported done.
+          final gn = asInt(_state['expandGrantNonce'], 0);
+          if (gn != 0 && gn != _expandGrantNonce) {
+            _expandGrantNonce = gn;
+            if (_waitingExpand) {
+              _waitingExpand = false;
+              if (_hover && _rolled && _rollupEnabled &&
+                  !_hoverExpanded) {
+                _diag.event('expand-grant');
+                setState(() => _hoverExpanded = true);
+                _beginExpandReveal();
+              }
             }
           }
         }
@@ -1209,7 +1241,6 @@ class _PicketPageState extends State<PicketPage>
   @override
   void dispose() {
     _collapseTimer?.cancel();
-    _expandGateTimer?.cancel();
     _diagEndTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
@@ -1383,32 +1414,22 @@ class _PicketPageState extends State<PicketPage>
   /// surface stretch icons vertically and step through relayouts;
   /// a region clip costs nothing and content never distorts.
   void _animateReveal(bool expand) {
-    // Sequencing: if another picket is still closing, wait for
-    // its animation to complete before opening this one.
-    if (expand && !_revealAnimating) {
-      final gate = asInt(_state['expandGateUntilMs'], 0);
-      final wait = gate - DateTime.now().millisecondsSinceEpoch;
-      if (wait > 0) {
-        _expandGateTimer?.cancel();
-        _expandGateTimer = Timer(Duration(milliseconds: wait), () {
-          if (mounted && _expanded) _animateReveal(true);
-        });
-        return;
-      }
-    }
     _send(<String, dynamic>{
       'type': 'animStart', 'kind': expand ? 'expand' : 'collapse'});
     _knownX ??= asDouble(_fence['x'], 0);
     _knownY ??= asDouble(_fence['y'], 0);
     _knownW ??= asDouble(_fence['w'], 400);
     if (_heightAnim == null) return;
-    if (expand) {
+    if (expand && !_revealAnimating) {
       _knownH = _fullHeight;
-      nativeCall('setGeometry', <String, dynamic>{
+      // One atomic native call: window jumps to full height
+      // already clipped to the titlebar. Separate geometry and
+      // region calls let a full-height frame flash first —
+      // the visible "stage" before the reveal even started.
+      nativeCall('setGeometryReveal', <String, dynamic>{
         'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': _fullHeight,
-      });
-      nativeCall('setRevealHeight', <String, dynamic>{
-        'h': _titlebarPhysical,
+        'reveal': _revealH ?? _titlebarPhysical,
+        'radius': _cornerRadiusPhysical,
       });
     }
     _revealAnimating = true;
@@ -1429,6 +1450,22 @@ class _PicketPageState extends State<PicketPage>
     unawaited(_heightAnim!.forward(from: 0));
   }
 
+  /// Hover expand: let the content build and lay out at full
+  /// height first (clipped by the titlebar-sized window), then
+  /// start the reveal next frame. Building the grid in the
+  /// same frame as the geometry jump was a visible stage.
+  void _beginExpandReveal() {
+    if (_revealAnimating) {
+      _animateReveal(true); // reverse a collapse in flight
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _expanded && !_revealAnimating) {
+        _animateReveal(true);
+      }
+    });
+  }
+
   void _heightAnimTick() {
     final h = _heightTween?.value;
     if (h == null) return;
@@ -1443,7 +1480,9 @@ class _PicketPageState extends State<PicketPage>
     final done = _revealSawAnimating &&
         !(_heightAnim?.isAnimating ?? false);
     if (!done) {
-      nativeCall('setRevealHeight', <String, dynamic>{'h': h});
+      nativeCall('setRevealHeight', <String, dynamic>{
+        'h': h, 'radius': _cornerRadiusPhysical,
+      });
       return;
     }
     _revealAnimating = false;
@@ -1453,17 +1492,25 @@ class _PicketPageState extends State<PicketPage>
     _diagEndTimer?.cancel();
     _diagEndTimer = Timer(const Duration(milliseconds: 150), _diag.end);
     if (_expanded) {
+      _revealH = null;
       nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
       _knownH = _fullHeight;
+      _send(<String, dynamic>{'type': 'animDone', 'kind': 'expand'});
     } else {
+      _revealH = null;
       _knownH = _titlebarPhysical;
-      nativeCall('setGeometry', <String, dynamic>{
+      // Atomic shrink + region clear, same native call, so no
+      // intermediate frame shows a clipped or full picket.
+      nativeCall('setGeometryReveal', <String, dynamic>{
         'x': _knownX ?? asDouble(_fence['x'], 0),
         'y': _knownY ?? asDouble(_fence['y'], 0),
         'w': _knownW ?? asDouble(_fence['w'], 400),
         'h': _titlebarPhysical,
+        'reveal': 0,
+        'radius': _cornerRadiusPhysical,
       });
-      nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
+      // Actual completion: host may now grant a queued opener.
+      _send(<String, dynamic>{'type': 'animDone', 'kind': 'collapse'});
     }
     if (mounted) setState(() {}); // drop _displayExpanded after collapse
   }
@@ -1490,14 +1537,29 @@ class _PicketPageState extends State<PicketPage>
     _collapseTimer?.cancel();
     if (!_hover) setState(() => _hover = true);
     if (_rolled && _rollupEnabled && !_hoverExpanded) {
+      if (asBool(_state['otherHoverOpen'], false) &&
+          !_revealAnimating) {
+        // Another picket is open or closing: queue with the
+        // host and wait for its closing animation to report
+        // done. Opening immediately overlapped the close.
+        _waitingExpand = true;
+        _diag.event('expand-wait');
+        _send(<String, dynamic>{'type': 'expandRequest'});
+        return;
+      }
+      _send(<String, dynamic>{'type': 'expandRequest'});
       setState(() => _hoverExpanded = true);
-      _syncHeightOnly();
+      _beginExpandReveal();
     }
   }
 
   void _onHoverExit() {
     _diag.event('hover-exit');
     if (_hover) setState(() => _hover = false);
+    if (_waitingExpand) {
+      _waitingExpand = false;
+      _send(<String, dynamic>{'type': 'hoverExit'});
+    }
     _scheduleCollapse();
   }
 
@@ -2801,7 +2863,23 @@ class _PicketPageState extends State<PicketPage>
                     // No ClipRRect: it forces a full-window
                     // saveLayer every frame. DWM already rounds
                     // the window corners natively.
-                    child: content,
+                    // Content always lays out at full height,
+                    // even while the window is titlebar-sized:
+                    // the surface clips it, and expanding then
+                    // needs no relayout stage mid-animation.
+                    child: LayoutBuilder(
+                      builder: (context, cons) => OverflowBox(
+                        alignment: Alignment.topCenter,
+                        minHeight: 0,
+                        maxHeight: math.max(
+                            cons.maxHeight, _fullHeight / _dpr),
+                        child: SizedBox(
+                          height: math.max(
+                              cons.maxHeight, _fullHeight / _dpr),
+                          child: content,
+                        ),
+                      ),
+                    ),
                   ),
                   ..._glowEdges(_snapSides, 0.95),
                   ..._glowEdges(_settleSides, _settleOpacity),

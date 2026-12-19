@@ -680,24 +680,57 @@ void FlutterWindow::SetupMethodChannel() {
             ::SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
           }
           result->Success();
-        } else if (method == "setRevealHeight") {
+        } else if (method == "setRevealHeight" ||
+                   method == "setGeometryReveal") {
           // Clip-reveal for rollup animation: a rounded window
           // region eases over the full-height window. No resize,
           // so the Flutter surface never stretches or relayouts.
-          // h <= 0 clears the region.
+          // h/reveal <= 0 clears the region.
+          // setGeometryReveal moves/resizes AND sets the region
+          // in one handler: separate calls let an unclipped
+          // full-height frame present between them (the visible
+          // stage at the start/end of the animation).
           if (hwnd != nullptr && arguments != nullptr) {
-            const long h = static_cast<long>(
-                std::lround(GetDouble(*arguments, "h", 0)));
+            if (method == "setGeometryReveal") {
+              const int x = static_cast<int>(
+                  std::lround(GetDouble(*arguments, "x", 0)));
+              const int y = static_cast<int>(
+                  std::lround(GetDouble(*arguments, "y", 0)));
+              const int width = std::max(
+                  1, static_cast<int>(std::lround(
+                      GetDouble(*arguments, "w", 0))));
+              const int height = std::max(
+                  1, static_cast<int>(std::lround(
+                      GetDouble(*arguments, "h", 0))));
+              UINT flags = SWP_NOACTIVATE;
+              HWND insert_after = nullptr;
+              if (mode_ != WindowMode::kSettings && !peek_) {
+                insert_after = HWND_BOTTOM;
+              } else {
+                flags |= SWP_NOZORDER;
+              }
+              ::SetWindowPos(hwnd, insert_after, x, y, width,
+                             height, flags);
+            }
+            const long h = static_cast<long>(std::lround(GetDouble(
+                *arguments,
+                method == "setGeometryReveal" ? "reveal" : "h", 0)));
             if (h <= 0) {
               ::SetWindowRgn(hwnd, nullptr, TRUE);
             } else {
               RECT rect{};
               ::GetWindowRect(hwnd, &rect);
               const long w = rect.right - rect.left;
-              HRGN region = ::CreateRoundRectRgn(0, 0, w + 1, h + 1, 18, 18);
+              const int r = std::max(0, static_cast<int>(std::lround(
+                  GetDouble(*arguments, "radius", 18))));
+              HRGN region =
+                  ::CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
               if (region != nullptr) {
-                // System owns the region after a successful call.
-                if (!::SetWindowRgn(hwnd, region, TRUE)) {
+                // No forced redraw per frame: the surface is
+                // already painted, DWM just re-clips it. TRUE
+                // repainted the whole window each tick and the
+                // reveal stepped instead of gliding.
+                if (!::SetWindowRgn(hwnd, region, FALSE)) {
                   ::DeleteObject(region);
                 }
               }

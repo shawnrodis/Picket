@@ -31,6 +31,7 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.1.0 patched again 2026-12-19** — open/close sequencing actually enforced: the host now arbitrates switching between pickets, the previous picket collapses immediately (hover grace cancelled) and the next one only starts opening after the closing animation reports done; geometry and clip region change in one atomic native call and content pre-lays-out at full height, so no staged flash/build/relayout steps.
 - **v1.1.0 patched again 2026-12-19** — consistent scaling at any resolution/DPI (Parsec): layout memory now keys on DPI too and picket geometry rescales so logical size stays constant.
 - **v1.1.0 patched again 2026-12-19** — open/close animation repaired (removed a vertical squash that distorted content; back to the original timing and curve, sequencing kept).
 - **v1.1.0 patched again 2026-12-19** — silent update no longer uses a self-deleting batch file (cmd showed "The batch file cannot be found." and left a console open); a helper copy of the app now waits, installs, and relaunches.

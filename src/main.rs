@@ -45,6 +45,85 @@ struct ChildWin {
     last_state: String,
 }
 
+/// Open/close sequencing across picket windows. The old design
+/// was a timestamp gate in state JSON: the opener read a stale
+/// snapshot, and the closer's 350ms hover grace meant the opener
+/// started before the closer had even begun — so they overlapped
+/// every time (field log 2026-12-19). Now the host arbitrates:
+/// an expand request while another picket is hover-open or
+/// closing queues behind it, the closer is told to collapse
+/// immediately (grace cancelled), and the opener is granted
+/// only when the closer reports its animation actually done.
+#[derive(Default)]
+struct Sequencer {
+    hover_open: Option<u64>,
+    closing: Option<u64>,
+    pending_expand: Option<u64>,
+    pending_since: Option<Instant>,
+    collapse_now_id: u64,
+    collapse_now_nonce: u64,
+    expand_grant_id: u64,
+    expand_grant_nonce: u64,
+}
+
+impl Sequencer {
+    fn other_busy(&self, id: u64) -> bool {
+        self.hover_open.map(|o| o != id).unwrap_or(false)
+            || self.closing.map(|o| o != id).unwrap_or(false)
+    }
+    fn request_expand(&mut self, id: u64) {
+        if self.hover_open == Some(id) { return; }
+        if let Some(other) = self.hover_open.filter(|o| *o != id) {
+            // Switch: queue behind the closer and cancel its
+            // hover grace right now.
+            self.pending_expand = Some(id);
+            self.pending_since = Some(Instant::now());
+            self.collapse_now_id = other;
+            self.collapse_now_nonce += 1;
+        } else if self.closing.map(|o| o != id).unwrap_or(false) {
+            self.pending_expand = Some(id);
+            self.pending_since = Some(Instant::now());
+        } else {
+            self.hover_open = Some(id);
+            self.expand_grant_id = id;
+            self.expand_grant_nonce += 1;
+        }
+    }
+    fn collapse_started(&mut self, id: u64) {
+        if self.hover_open == Some(id) { self.hover_open = None; }
+        self.closing = Some(id);
+    }
+    fn collapse_done(&mut self, id: u64) {
+        if self.closing == Some(id) { self.closing = None; }
+        if self.hover_open == Some(id) { self.hover_open = None; }
+        self.grant_pending();
+    }
+    fn grant_pending(&mut self) {
+        if let Some(id) = self.pending_expand.take() {
+            self.pending_since = None;
+            self.hover_open = Some(id);
+            self.expand_grant_id = id;
+            self.expand_grant_nonce += 1;
+        }
+    }
+    fn cancel_pending(&mut self, id: u64) {
+        if self.pending_expand == Some(id) {
+            self.pending_expand = None;
+            self.pending_since = None;
+        }
+    }
+    /// Safety net: never strand a queued opener if a closer's
+    /// done signal is lost (window killed mid-animation).
+    fn tick_timeout(&mut self) {
+        if self.pending_since
+            .map(|t| t.elapsed() > Duration::from_millis(700))
+            .unwrap_or(false) {
+            self.closing = None;
+            self.grant_pending();
+        }
+    }
+}
+
 struct Host {
     cfg: Config,
     desktop_items: Vec<PathBuf>,
@@ -76,9 +155,7 @@ struct Host {
     respawn_after: HashMap<String, Instant>,
     pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
     collapse_nonce: u64,
-    /// Sequencing: no picket starts opening until this instant
-    /// (another picket's closing animation has finished).
-    expand_gate_until_ms: u64,
+    seq: Sequencer,
     // Capture-all desktop shots: temporarily expand every picket
     // (config untouched) and step the host through hide settings
     // -> desktop -> pickets open -> restore settings.
@@ -258,7 +335,7 @@ fn main() {
         respawn_after: HashMap::new(),
         pending_combine: None,
         collapse_nonce: 0,
-        expand_gate_until_ms: 0,
+        seq: Sequencer::default(),
         force_expand: false,
         capture_stage: None,
         settings_tab_restore: 0,
@@ -300,6 +377,7 @@ impl Host {
     }
 
     fn tick(&mut self) {
+        self.seq.tick_timeout();
         while let Ok((key, stream)) = self.conn_rx.try_recv() {
             if let Some(c) = self.children.get_mut(&key) {
                 c.writer = Some(stream);
@@ -773,7 +851,11 @@ impl Host {
                 "homestead_camera_fps_mode": self.cfg.homestead_camera_fps_mode,
             },
             "collapseNonce": self.collapse_nonce,
-            "expandGateUntilMs": self.expand_gate_until_ms,
+            "otherHoverOpen": self.seq.other_busy(fence.id),
+            "collapseNowNonce": if self.seq.collapse_now_id == fence.id {
+                self.seq.collapse_now_nonce } else { 0 },
+            "expandGrantNonce": if self.seq.expand_grant_id == fence.id {
+                self.seq.expand_grant_nonce } else { 0 },
             "pendingCombine": self.pending_combine
                 .filter(|(src, ..)| *src == fence.id)
                 .and_then(|(_, dst, ..)| self.cfg.fences.iter()
@@ -848,14 +930,18 @@ impl Host {
                 post_camera_setting(self.homestead_tx.clone(), body);
             }
             "setCameraFpsMode" => { let m = v["mode"].as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; self.dirty=true; }
+            "expandRequest" => self.seq.request_expand(id),
+            "hoverExit" => self.seq.cancel_pending(id),
             "animStart" => {
                 if v["kind"].as_str() == Some("collapse") {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64).unwrap_or(0);
-                    // Closing animation (220ms) must finish before
-                    // another picket's opening initiates.
-                    self.expand_gate_until_ms = now + 230;
+                    self.seq.collapse_started(id);
+                }
+            }
+            "animDone" => {
+                if v["kind"].as_str() == Some("collapse") {
+                    // Actual completion signal: only now may a
+                    // queued opener start.
+                    self.seq.collapse_done(id);
                 }
             }
             "configure" => self.show_settings = true,
@@ -1707,4 +1793,50 @@ fn parse_screen_key(key: &str) -> Option<(f32, f32, f32)> {
     };
     let (w, h) = res.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?, dpi))
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::Sequencer;
+
+    #[test]
+    fn switch_queues_opener_until_close_done() {
+        let mut s = Sequencer::default();
+        s.request_expand(1);
+        assert_eq!(s.expand_grant_id, 1);
+        // Mouse moves to picket 2 while 1 is hover-open: 2 must
+        // not be granted, and 1 is told to collapse now.
+        s.request_expand(2);
+        assert_eq!(s.pending_expand, Some(2));
+        assert_eq!(s.collapse_now_id, 1);
+        assert_ne!(s.expand_grant_id, 2);
+        s.collapse_started(1);
+        assert_ne!(s.expand_grant_id, 2, "grant before close done");
+        s.collapse_done(1);
+        assert_eq!(s.expand_grant_id, 2);
+        assert_eq!(s.hover_open, Some(2));
+    }
+
+    #[test]
+    fn expand_while_closing_waits() {
+        let mut s = Sequencer::default();
+        s.request_expand(1);
+        s.collapse_started(1);
+        s.request_expand(2);
+        assert_eq!(s.pending_expand, Some(2));
+        s.collapse_done(1);
+        assert_eq!(s.expand_grant_id, 2);
+    }
+
+    #[test]
+    fn hover_exit_cancels_queued_expand() {
+        let mut s = Sequencer::default();
+        s.request_expand(1);
+        s.request_expand(2);
+        s.cancel_pending(2);
+        s.collapse_started(1);
+        s.collapse_done(1);
+        assert_ne!(s.expand_grant_id, 2);
+        assert_eq!(s.hover_open, None);
+    }
 }
