@@ -610,6 +610,10 @@ class _PicketPageState extends State<PicketPage>
       case 'settle':
         if (!mounted) return null;
         setState(() {
+          // Drag glow ends at release; only the settle flash
+          // remains, and it fades out below. (The violet border
+          // used to stick on because _snapSides was never cleared.)
+          _snapSides = 0;
           _settleSides = asInt(args['sides'], 0);
           _settleOpacity = 1;
         });
@@ -1363,7 +1367,7 @@ class _PicketPageState extends State<PicketPage>
         height: kTitlebarHeight,
         padding: const EdgeInsets.symmetric(horizontal: 6),
         decoration: BoxDecoration(
-          color: rgbColor(titlebarTint, math.min(1.0, opacity + 0.18)),
+          color: rgbColor(titlebarTint, math.min(1.0, opacity * 0.55 + 0.12)),
         ),
         child: Row(
           children: <Widget>[
@@ -1691,9 +1695,12 @@ class _PicketPageState extends State<PicketPage>
                 children: <Widget>[
                   Container(
                     decoration: BoxDecoration(
-                      // Frosted black: near-black tint at the configured
-                      // opacity over the native acrylic backdrop.
-                      color: rgbColor(tint, opacity),
+                      // Frosted black: near-black tint over the native
+                      // acrylic backdrop. Alpha is scaled down so the
+                      // configured opacity (default 55%) plus the
+                      // acrylic tint still lets wallpaper ghost
+                      // through instead of stacking to solid black.
+                      color: rgbColor(tint, opacity * 0.55),
                       borderRadius: BorderRadius.circular(radius),
                       border: Border.all(
                         color: Colors.white.withValues(alpha: 0.09),

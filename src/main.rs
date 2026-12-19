@@ -116,11 +116,12 @@ fn main() {
         let areas = win::work_areas();
         let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
         for f in &mut cfg.fences {
-            let vh = if f.rolled_up { TITLEBAR_H } else { f.h };
+            let vh = f.h; // reserved footprint, expand-safe
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
-            let (nx, ny) = geom::resolve_overlap(rx, ry, f.w, vh, &areas, &placed);
-            f.x = nx; f.y = ny;
-            placed.push((f.x, f.y, f.w, vh));
+            let (nx, ny, nw, nh) =
+                geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &placed);
+            f.x = nx; f.y = ny; f.w = nw; f.h = nh;
+            placed.push((f.x, f.y, f.w, f.h));
         }
     }
     win::set_start_with_windows(cfg.start_with_windows);
@@ -704,7 +705,7 @@ impl Host {
         if fence.locked || self.cfg.lock_all { return; }
         let w = w.max(220.0);
         let h = model::expanded_height(h);
-        let vh = if fence.rolled_up { TITLEBAR_H } else { h };
+        let vh = h; // reserved footprint, expand-safe
         // Dropped onto another picket's titlebar: combine as tabs.
         let (cx, cy) = (x + w / 2.0, y + TITLEBAR_H / 2.0);
         let combine_dst = self.cfg.fences.iter()
@@ -726,12 +727,12 @@ impl Host {
         let areas = win::work_areas();
         let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter()
             .filter(|o| o.id != id && o.page == fence.page)
-            .map(|o| (o.x, o.y, o.w,
-                      if o.rolled_up { TITLEBAR_H } else { o.h }))
+            .map(|o| (o.x, o.y, o.w, o.h))
             .collect();
         let (rx, ry) = geom::recover_position(x, y, w, vh, &areas);
-        let (nx, ny) = geom::resolve_overlap(rx, ry, w, vh, &areas, &others);
-        self.with_fence(id, |f| { f.x = nx; f.y = ny; f.w = w; f.h = h; });
+        let (nx, ny, nw, nh) =
+            geom::resolve_overlap_fit(rx, ry, w, vh, &areas, &others);
+        self.with_fence(id, |f| { f.x = nx; f.y = ny; f.w = nw; f.h = nh; });
     }
 
     fn drop_item(&mut self, src_id: u64, target: Option<u64>, path: PathBuf) {

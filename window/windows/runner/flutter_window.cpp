@@ -493,8 +493,9 @@ void FlutterWindow::ApplyPicketBackdrop() {
   AccentPolicy policy{};
   policy.state = kAccentEnableAcrylicBlurBehind;
   policy.flags = 0;
-  // Frosted near-black tint, ABGR.
-  policy.gradient_color = static_cast<DWORD>(0xCC0A0A0Eu);
+  // Frosted near-black tint, ABGR. Alpha 0x73 (45%): at 0xCC the
+  // acrylic read as solid black and no wallpaper ghosted through.
+  policy.gradient_color = static_cast<DWORD>(0x730A0A0Eu);
   policy.animation_id = 0;
 
   WindowCompositionAttributeData data{};

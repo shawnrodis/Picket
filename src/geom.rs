@@ -166,31 +166,100 @@ pub fn recover_position(x: f32, y: f32, w: f32, h: f32,
     clamp_to_work_areas(x, y, w, h, areas)
 }
 
-/// Push a rect out of any overlap with `others` along the
-/// smallest penetration axis, then clamp on-screen.
+/// Push a rect out of any overlap with `others`, staying fully
+/// on a work area. Candidate placements flush against each
+/// neighbour (and the original spot) are tried nearest-first;
+/// a plain smallest-penetration push can clamp straight back
+/// into overlap when a row of pickets is wider than the screen,
+/// which is how expanded pickets ended up overlapping.
 pub fn resolve_overlap(x: f32, y: f32, w: f32, h: f32,
                        areas: &[(f32, f32, f32, f32)],
                        others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
-    let (mut x, mut y) = (x, y);
-    for _ in 0..8 {
-        let mut moved = false;
-        for (ox, oy, ow, oh) in others {
-            let pen_x = (x + w).min(ox + ow) - x.max(*ox);
-            let pen_y = (y + h).min(oy + oh) - y.max(*oy);
-            if pen_x > 0.0 && pen_y > 0.0 {
-                moved = true;
-                if pen_x < pen_y {
-                    x = if x + w / 2.0 < ox + ow / 2.0 { ox - w } else { ox + ow };
-                } else {
-                    y = if y + h / 2.0 < oy + oh / 2.0 { oy - h } else { oy + oh };
-                }
-            }
-        }
-        let (cx, cy) = clamp_to_work_areas(x, y, w, h, areas);
-        x = cx; y = cy;
-        if !moved { break; }
+    let overlaps = |px: f32, py: f32| others.iter().any(|(ox, oy, ow, oh)| {
+        px < ox + ow && *ox < px + w && py < oy + oh && *oy < py + h
+    });
+    let on_screen = |px: f32, py: f32| areas.is_empty() || areas.iter().any(
+        |(ax, ay, aw, ah)| px >= *ax && py >= *ay
+            && px + w <= ax + aw && py + h <= ay + ah);
+    if !overlaps(x, y) && on_screen(x, y) { return (x, y); }
+    let mut cands: Vec<(f32, f32)> = vec![(x, y)];
+    for (ox, oy, ow, oh) in others {
+        cands.extend([
+            (ox + ow, y), (ox - w, y), (x, oy + oh), (x, oy - h),
+            (ox + ow, *oy), (ox - w, *oy), (*ox, oy + oh), (*ox, oy - h),
+            (ox + ow - w, oy + oh), (ox + ow - w, oy - h),
+            (ox + ow, oy + oh - h), (ox - w, oy + oh - h),
+        ]);
     }
-    (x, y)
+    for (ax, ay, aw, ah) in areas {
+        cands.extend([(*ax, y), (ax + aw - w, y), (x, *ay), (x, ay + ah - h),
+                      (*ax, *ay), (ax + aw - w, *ay),
+                      (*ax, ay + ah - h), (ax + aw - w, ay + ah - h)]);
+    }
+    // Cross product of edge-aligned x and y positions: a free spot
+    // may need one neighbour's right edge and another's bottom.
+    let xs: Vec<f32> = cands.iter().map(|c| c.0).collect();
+    let ys: Vec<f32> = cands.iter().map(|c| c.1).collect();
+    for px in &xs { for py in &ys { cands.push((*px, *py)); } }
+    // Also each candidate clamped on-screen.
+    let clamped: Vec<(f32, f32)> = cands.iter()
+        .map(|(px, py)| clamp_to_work_areas(*px, *py, w, h, areas)).collect();
+    cands.extend(clamped);
+    cands.sort_by(|a, b| {
+        let da = (a.0 - x).powi(2) + (a.1 - y).powi(2);
+        let db = (b.0 - x).powi(2) + (b.1 - y).powi(2);
+        da.partial_cmp(&db).unwrap()
+    });
+    for (px, py) in &cands {
+        if !overlaps(*px, *py) && on_screen(*px, *py) {
+            return (*px, *py);
+        }
+    }
+    // No free spot at this size: least-overlap candidate on-screen.
+    let mut best = clamp_to_work_areas(x, y, w, h, areas);
+    let mut best_area = f32::MAX;
+    for (px, py) in &cands {
+        if !on_screen(*px, *py) { continue; }
+        let area: f32 = others.iter().map(|(ox, oy, ow, oh)| {
+            ((px + w).min(ox + ow) - px.max(*ox)).max(0.0)
+                * ((py + h).min(oy + oh) - py.max(*oy)).max(0.0)
+        }).sum();
+        if area < best_area { best_area = area; best = (*px, *py); }
+    }
+    best
+}
+
+/// Like resolve_overlap, but if the rect cannot fit anywhere at
+/// full size (row of expanded pickets wider than the screen),
+/// shrink width/height to the free strip beside/below neighbours
+/// instead of overlapping. Minimums match the runner's.
+pub fn resolve_overlap_fit(x: f32, y: f32, w: f32, h: f32,
+                           areas: &[(f32, f32, f32, f32)],
+                           others: &[(f32, f32, f32, f32)])
+    -> (f32, f32, f32, f32) {
+    let overlaps = |px: f32, py: f32, pw: f32, ph: f32|
+        others.iter().any(|(ox, oy, ow, oh)| {
+            px < ox + ow && *ox < px + pw && py < oy + oh && *oy < py + ph
+        });
+    let (nx, ny) = resolve_overlap(x, y, w, h, areas, others);
+    if !overlaps(nx, ny, w, h) { return (nx, ny, w, h); }
+    let mut sizes: Vec<(f32, f32)> = Vec::new();
+    for (ax, ay, aw, ah) in areas {
+        for (ox, oy, ow, oh) in others {
+            sizes.push((w, (ay + ah - (oy + oh)).max(0.0)));
+            sizes.push(((ax + aw - (ox + ow)).max(0.0), h));
+            sizes.push(((ax + aw - (ox + ow)).max(0.0),
+                        (ay + ah - (oy + oh)).max(0.0)));
+        }
+        sizes.push((aw.min(w), ah.min(h)));
+    }
+    sizes.retain(|(sw, sh)| *sw >= 220.0 && *sh >= 240.0);
+    sizes.sort_by(|a, b| (b.0 * b.1).partial_cmp(&(a.0 * a.1)).unwrap());
+    for (sw, sh) in sizes {
+        let (px, py) = resolve_overlap(x, y, sw, sh, areas, others);
+        if !overlaps(px, py, sw, sh) { return (px, py, sw, sh); }
+    }
+    (nx, ny, w, h)
 }
 
 /// Hover-leave collapse decision: never while a resize drag
@@ -269,6 +338,19 @@ mod tests {
                    (2700.0, 100.0));
         assert_eq!(resolve_overlap(3900.0, 100.0, 300.0, 34.0, &two, &[]),
                    (3700.0, 100.0));
+        // Row wider than the screen: expanded pickets side by side
+        // must not overlap; the third goes below instead of clamping
+        // back over its neighbour.
+        let row = [(0.0, 0.0, 1100.0, 900.0), (1100.0, 0.0, 1100.0, 900.0)];
+        let (x, y, w, h) =
+            resolve_overlap_fit(2000.0, 0.0, 900.0, 600.0, &areas, &row);
+        for (ox, oy, ow, oh) in row {
+            assert!(x + w <= ox || ox + ow <= x
+                    || y + h <= oy || oy + oh <= y,
+                    "still overlapping: {x},{y} {w}x{h}");
+        }
+        assert!(x >= 0.0 && y >= 0.0 && x + w <= 2560.0
+                && y + h <= 1392.0);
     }
 
     #[test]
