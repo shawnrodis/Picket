@@ -3970,8 +3970,9 @@ class _SettingsPageState extends State<SettingsPage> {
       if (hasBackup)
         _card('Backup file found', <Widget>[
           Text(
-            'Import a layout from a backup file — picket positions, '
-            'titles, and which icons go where. This replaces the '
+            'Import from a backup file — picket positions, titles, '
+            'which icons go where, and (from a Picket backup) your '
+            'settings and customization. This replaces the '
             'current pickets.',
             style: TextStyle(fontSize: 14, color: _text),
           ),
@@ -4388,7 +4389,7 @@ class _SettingsPageState extends State<SettingsPage> {
       _card(null, <Widget>[
         _cfgCheck('lock_all', 'Lock all pickets in place', false),
       ]),
-      _card('Layout backups', <Widget>[
+      _card('Backups', <Widget>[
         _cfgCheck('daily_backups',
             'Maintain daily backups (most recent 7 days will be kept)', true),
         const SizedBox(height: 10),

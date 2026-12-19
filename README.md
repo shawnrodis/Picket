@@ -24,13 +24,14 @@ Free and open source (GPL-3.0).
 - Lock pickets in place, touch scrolling for streamed desktops,
   per-resolution layouts
 - Frosted black acrylic, tint, and icon size settings
-- Daily layout backups (last 7 kept), restore from settings
-- Import an existing layout from a backup file (XML)
+- Daily backups (last 7 kept) of layout, settings, and customization; restore from settings
+- Import a layout, settings, and customization from a backup file (XML)
 - Multi-monitor aware, tray icon
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## What's new
 
+- **v1.1.0 patched again 2026-12-19** — backups now cover the whole setup: exported and daily backups include all settings/customization and rules plus per-picket lock/pin/sort/icon-size/opacity/tint/exclusions, and importing a Picket backup restores them (old layout-only backups and Fences backups still import as before); first-run defaults now match my own setup — three rolled, locked bars edge-to-edge across the top (Programs / Files & Documents / Folders) and 72px title bars.
 - **v1.1.0 patched again 2026-12-19** — idle CPU trimmed for 24/7 running: the host rebuilt every picket's state JSON about 7 times a second (stat-ing every desktop item per picket each time); state now rebuilds only when something it contains actually changes, with a 2s safety refresh, desktop/portal scans use directory-entry file types instead of per-file stats, sort keys are computed once, and the Settings backup list is cached instead of rescanning folders on every build.
 - **v1.1.0 patched again 2026-12-19** — the vertical pull handle works on position-locked pickets too: lock pins position and width, but the bottom edge stays live for height-only resize (with a visible grip on hover), instead of the handle vanishing entirely on locked bars.
 - **v1.1.0 patched again 2026-12-19** — drag-down-to-expand repaired: resize now starts on press instead of after pan slop (which lost to the titlebar move drag on a rolled picket and to icon-grid scrolling when expanded), the titlebar no longer treats its bottom resize strip as a move/tap, and hover-collapse stands down while a resize drag is active; clicking empty desktop now also closes an open hamburger menu.

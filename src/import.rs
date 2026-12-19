@@ -12,6 +12,10 @@ use std::path::PathBuf;
 pub struct ImportReport {
     pub fences: Vec<Fence>,
     pub notes: Vec<String>,
+    /// Customization/settings carried by a Picket backup
+    /// (v2+). None for Fences backups and old v1 backups,
+    /// which only carried the layout.
+    pub settings: Option<Config>,
 }
 
 pub fn fences_backup_dir() -> PathBuf {
@@ -96,7 +100,7 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
     } else {
         notes.push(format!("Imported {} picket(s) from backup file.", fences.len()));
     }
-    ImportReport { fences, notes }
+    ImportReport { fences, notes, settings: None }
 }
 
 pub fn picket_backup_dir() -> PathBuf {
@@ -130,7 +134,7 @@ pub fn import_latest_backup() -> ImportReport {
                 path.file_name().unwrap_or_default().to_string_lossy()));
             report
         }
-        None => ImportReport { fences: vec![], notes: vec![format!(
+        None => ImportReport { fences: vec![], settings: None, notes: vec![format!(
             "No backup file found in {} or {}.",
             dirs[0].display(), dirs[1].display())] },
     }
@@ -142,6 +146,23 @@ pub fn has_backup() -> bool {
 
 pub fn apply_import(cfg: &mut Config, report: ImportReport) -> Vec<String> {
     if !report.fences.is_empty() { cfg.fences = report.fences; }
+    if let Some(mut settings) = report.settings {
+        // Settings/customization from the backup; layout comes
+        // from the pickets above, and resolution-derived state
+        // (ui_scale, layout_screen) stays with this machine.
+        settings.fences = std::mem::take(&mut cfg.fences);
+        settings.layouts = std::mem::take(&mut cfg.layouts);
+        settings.layout_scales =
+            std::mem::take(&mut cfg.layout_scales);
+        settings.ui_scale = cfg.ui_scale;
+        settings.layout_screen =
+            std::mem::take(&mut cfg.layout_screen);
+        settings.layout_memory_v2 = cfg.layout_memory_v2;
+        settings.last_backup_day =
+            std::mem::take(&mut cfg.last_backup_day);
+        settings.migrated = cfg.migrated;
+        *cfg = settings;
+    }
     report.notes
 }
 
@@ -171,6 +192,39 @@ mod tests {
         }
     }
     #[test]
+    fn backup_round_trips_settings_and_customization() {
+        let mut cfg = Config::default();
+        cfg.titlebar_height = 72.0;
+        cfg.opacity = 0.8;
+        cfg.hide_scrollbars = false;
+        let mut f = Fence::group("Programs", 0.0, 0.0, 1044.0, 518.0);
+        f.locked = true;
+        f.sort = crate::model::SortMode::Date;
+        f.icon_size = Some(48.0);
+        f.excluded = vec![PathBuf::from("D:\\Desktop\\x.lnk")];
+        cfg.fences = vec![f];
+        let xml = export_xml(&cfg);
+        let mut restored = Config::default();
+        let notes = apply_import(&mut restored, import_any_xml(&xml));
+        assert_eq!(restored.titlebar_height, 72.0);
+        assert_eq!(restored.opacity, 0.8);
+        assert!(!restored.hide_scrollbars);
+        assert_eq!(restored.fences.len(), 1);
+        assert!(restored.fences[0].locked);
+        assert_eq!(restored.fences[0].sort,
+            crate::model::SortMode::Date);
+        assert_eq!(restored.fences[0].icon_size, Some(48.0));
+        assert_eq!(restored.fences[0].excluded.len(), 1);
+        assert!(notes.iter().any(|n| n.contains("Settings")));
+        // Old v1 layout-only backup still imports, settings untouched.
+        let v1 = "<PicketBackup version=\"1\"><Pickets>            <Picket title=\"Programs\" x=\"0\" y=\"0\" w=\"1044\"             h=\"518\" page=\"0\" rolledUp=\"true\">            <Tab title=\"Programs\"></Tab></Picket>            </Pickets></PicketBackup>";
+        let mut cfg2 = Config::default();
+        cfg2.titlebar_height = 40.0;
+        apply_import(&mut cfg2, import_any_xml(v1));
+        assert_eq!(cfg2.fences.len(), 1);
+        assert_eq!(cfg2.titlebar_height, 40.0);
+    }
+    #[test]
     fn newest_across_both_folders() {
         let base = std::env::temp_dir()
             .join(format!("picket-newest-{}", std::process::id()));
@@ -193,13 +247,46 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Picket's own backup: readable XML, same shape family as the
-/// layout it can import (groups + icon membership).
+/// Picket's own backup: readable XML for the layout, plus a
+/// Settings block carrying every customization/setting and
+/// the rules, so a restore brings back the whole setup, not
+/// just where the pickets sat. Daily backups use this too.
 pub fn export_xml(cfg: &Config) -> String {
-    let mut s = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<PicketBackup version=\"1\">\n  <Pickets>\n");
+    let mut s = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<PicketBackup version=\"2\">\n");
+    // Settings-only config: layout lives in <Pickets> below,
+    // resolution-derived state is not portable.
+    let mut settings = cfg.clone();
+    settings.fences = vec![];
+    settings.layouts.clear();
+    settings.layout_scales.clear();
+    settings.layout_screen = String::new();
+    settings.last_backup_day = String::new();
+    if let Ok(json) = serde_json::to_string_pretty(&settings) {
+        s += "  <Settings><![CDATA[\n";
+        s += &json.replace("]]>", "]] >");
+        s += "\n]]></Settings>\n";
+    }
+    s += "  <Pickets>\n";
     for f in &cfg.fences {
-        s += &format!("    <Picket title=\"{}\" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\" page=\"{}\" rolledUp=\"{}\">\n",
-            esc(&f.title), f.x, f.y, f.w, f.h, f.page, f.rolled_up);
+        let sort = match f.sort {
+            crate::model::SortMode::Name => "Name",
+            crate::model::SortMode::Type => "Type",
+            crate::model::SortMode::Date => "Date",
+        };
+        s += &format!("    <Picket title=\"{}\" x=\"{}\" y=\"{}\" w=\"{}\" h=\"{}\" page=\"{}\" rolledUp=\"{}\" locked=\"{}\" keepOpen=\"{}\" widget=\"{}\" sort=\"{}\" listView=\"{}\" activeTab=\"{}\"",
+            esc(&f.title), f.x, f.y, f.w, f.h, f.page, f.rolled_up,
+            f.locked, f.keep_open, f.widget, sort, f.list_view,
+            f.active_tab);
+        if let Some(v) = f.icon_size {
+            s += &format!(" iconSize=\"{v}\"");
+        }
+        if let Some(v) = f.opacity {
+            s += &format!(" opacity=\"{v}\"");
+        }
+        if let Some(t) = f.tint {
+            s += &format!(" tint=\"{},{},{}\"", t[0], t[1], t[2]);
+        }
+        s += ">\n";
         for tab in &f.tabs {
             match &tab.kind {
                 FenceKind::Portal { path } => {
@@ -215,6 +302,10 @@ pub fn export_xml(cfg: &Config) -> String {
                     s += "      </Tab>\n";
                 }
             }
+        }
+        for ex in &f.excluded {
+            s += &format!("      <Excluded>{}</Excluded>\n",
+                esc(&ex.to_string_lossy()));
         }
         s += "    </Picket>\n";
     }
@@ -250,6 +341,34 @@ pub fn import_any_xml(xml: &str) -> ImportReport {
             num("w").max(220.0), num("h").max(120.0));
         fence.page = attr(tag, "page").parse().unwrap_or(0);
         fence.rolled_up = attr(tag, "rolledUp") == "true";
+        fence.locked = attr(tag, "locked") == "true";
+        fence.keep_open = attr(tag, "keepOpen") == "true";
+        fence.widget = attr(tag, "widget") == "true";
+        fence.list_view = attr(tag, "listView") == "true";
+        fence.active_tab =
+            attr(tag, "activeTab").parse().unwrap_or(0);
+        fence.sort = match attr(tag, "sort").as_str() {
+            "Type" => crate::model::SortMode::Type,
+            "Date" => crate::model::SortMode::Date,
+            _ => crate::model::SortMode::Name,
+        };
+        fence.icon_size = attr(tag, "iconSize").parse().ok();
+        fence.opacity = attr(tag, "opacity").parse().ok();
+        let tint: Vec<u8> = attr(tag, "tint").split(',')
+            .filter_map(|v| v.trim().parse().ok()).collect();
+        if tint.len() == 3 {
+            fence.tint = Some([tint[0], tint[1], tint[2]]);
+        }
+        {
+            let mut erest = body;
+            while let Some(ea) = erest.find("<Excluded>") {
+                let eafter = &erest[ea + 10..];
+                let Some(ee) = eafter.find("</Excluded>") else { break };
+                fence.excluded.push(
+                    PathBuf::from(unescape(&eafter[..ee])));
+                erest = &eafter[ee..];
+            }
+        }
         fence.tabs.clear();
         let mut trest = body;
         while let Some(ta) = trest.find("<Tab ") {
@@ -286,10 +405,21 @@ pub fn import_any_xml(xml: &str) -> ImportReport {
         fences.push(fence);
         rest = &after[body_end..];
     }
-    let notes = if fences.is_empty() {
+    // Settings block (v2+): JSON config inside CDATA.
+    let settings = xml.find("<Settings><![CDATA[")
+        .and_then(|a| {
+            let rest = &xml[a + 19..];
+            let end = rest.find("]]></Settings>")?;
+            serde_json::from_str::<Config>(rest[..end].trim()).ok()
+        });
+    let mut notes = if fences.is_empty() {
         vec!["No pickets recognised in that backup file.".into()]
     } else {
         vec![format!("Imported {} picket(s) from backup file.", fences.len())]
     };
-    ImportReport { fences, notes }
+    if settings.is_some() {
+        notes.push(
+            "Settings and customization restored from backup.".into());
+    }
+    ImportReport { fences, notes, settings }
 }
