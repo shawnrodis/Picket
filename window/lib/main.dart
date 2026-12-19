@@ -1090,6 +1090,10 @@ class _PicketPageState extends State<PicketPage>
   // painting; collapsing into it left an empty pill behind
   // the title bar sometimes.
   bool _menuSettling = false;
+  // True between a resize-zone press and the geometry report
+  // that ends the native sizing loop: hover-collapse must not
+  // roll the picket up mid-drag.
+  bool _resizing = false;
   String? _combinePromptFor;
   int _lastWheelMs = 0;
   int _collapseNonce = 0;
@@ -1302,9 +1306,10 @@ class _PicketPageState extends State<PicketPage>
         _knownY = y;
         _knownW = w;
         _knownH = h;
+        _resizing = false;
         if (_rolled &&
             !_hoverExpanded &&
-            h > 80 &&
+            h > _titlebarPhysical + 8 &&
             (prevH == null || (h - prevH).abs() > 2)) {
           // Bottom-edge drag on a rolled picket expands it for real.
           _hoverExpanded = false;
@@ -1442,7 +1447,7 @@ class _PicketPageState extends State<PicketPage>
   /// surface stretch icons vertically and step through relayouts;
   /// a region clip costs nothing and content never distorts.
   void _animateReveal(bool expand) {
-    if (!expand && (_menuOpen || _menuSettling)) {
+    if (!expand && (_menuOpen || _menuSettling || _resizing)) {
       // Never shrink under a menu (or its exit animation):
       // the clipped remnant painted as an empty pill inside
       // the title bar. Retry once the menu has settled.
@@ -1664,7 +1669,7 @@ class _PicketPageState extends State<PicketPage>
     // 350ms grace so brief excursions (menu, scrollbar) don't collapse.
     _collapseTimer = Timer(const Duration(milliseconds: 350), () {
       if (!mounted || _hover || _menuOpen || _menuSettling ||
-          _keepOpen) return;
+          _resizing || _keepOpen) return;
       setState(() => _hoverExpanded = false);
       _syncHeightOnly();
     });
@@ -2446,6 +2451,11 @@ class _PicketPageState extends State<PicketPage>
           return;
         }
         if (e.buttons != 1 || e.localPosition.dx < 40 * ts) return;
+        // Bottom strip is the resize zone: never treat a
+        // press there as a titlebar move/tap, or dragging a
+        // rolled picket down moves it instead of expanding.
+        if (!_locked &&
+            e.localPosition.dy > _titlebarHeight - 8) return;
         _titleDownPos = e.localPosition;
         _titleDownAt = DateTime.now();
         _titleDragStarted = false;
@@ -2868,10 +2878,21 @@ class _PicketPageState extends State<PicketPage>
         cursor: cursor,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onPanStart: (DragStartDetails d) => nativeCall(
-            'startResize',
-            <String, dynamic>{'edge': edge},
-          ),
+          // Start on press, not pan-start: pan slop (~18px)
+          // lost the race to the titlebar's manual drag (6px)
+          // on a rolled picket's bottom edge and to the icon
+          // grid's scroll recognizer when expanded, so
+          // drag-down-to-expand silently did nothing.
+          onPanDown: (DragDownDetails d) {
+            _resizing = true;
+            _collapseTimer?.cancel();
+            _diag.event('resize-start', 'edge=$edge');
+            nativeCall(
+              'startResize',
+              <String, dynamic>{'edge': edge},
+            );
+          },
+          onPanCancel: () => _resizing = false,
         ),
       ),
     );
