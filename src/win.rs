@@ -644,6 +644,22 @@ pub fn primary_work_area() -> (f32, f32, f32, f32) {
     (0.0, 0.0, 1920.0, 1080.0)
 }
 
+/// Primary monitor size (physical px), stable across taskbar
+/// show/hide unlike the work area — used as the layout-memory
+/// key so near-identical keys don't compound scaling.
+pub fn primary_monitor_size() -> (f32, f32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+        (GetSystemMetrics(SM_CXSCREEN) as f32,
+         GetSystemMetrics(SM_CYSCREEN) as f32)
+    }
+    #[cfg(not(windows))]
+    (1920.0, 1080.0)
+}
+
 /// Display scale (1.0 = 96 dpi) of the monitor containing a
 /// physical-pixel point. Titlebar height is 34 logical px, so a
 /// rolled picket is 34 * scale physical px tall (68 at 200%).

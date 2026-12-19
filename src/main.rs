@@ -31,9 +31,13 @@ const TITLEBAR_H: f32 = 34.0; // logical px; physical = * dpi scale
 /// top-corner snap at y=0) while the runner's live snap, which
 /// sees real window rects, had seated it at the top. Both sides
 /// now agree on the visible footprint.
-fn visible_h(f: &Fence) -> f32 {
+fn visible_h(f: &Fence, ui_scale: f32) -> f32 {
     if f.rolled_up && !f.keep_open {
-        TITLEBAR_H * win::dpi_scale_at(f.x + f.w / 2.0, f.y + 1.0)
+        // Dart titlebar physical height is 34 * uiScale * dpr;
+        // omitting ui_scale here made the overlap enforcer seat
+        // rolled pickets closer than their real height.
+        TITLEBAR_H * ui_scale.max(0.1)
+            * win::dpi_scale_at(f.x + f.w / 2.0, f.y + 1.0)
     } else {
         f.h
     }
@@ -263,7 +267,7 @@ fn main() {
         let areas = win::work_areas();
         let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
         for f in &mut cfg.fences {
-            let vh = visible_h(f);
+            let vh = visible_h(f, cfg.ui_scale);
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &placed);
@@ -539,14 +543,31 @@ impl Host {
         // local and Parsec cases — this is a resolution change,
         // so geometry AND ui scale move by one uniform factor
         // and title bars/widgets keep their screen fraction.
-        let (_, _, pw, ph) = win::primary_work_area();
+        if !self.cfg.layout_memory_v2 {
+            // Layouts/scales saved by the broken scaling builds
+            // restore wrong proportions forever; drop them once
+            // and re-derive each resolution from the current one.
+            self.cfg.layouts.clear();
+            self.cfg.layout_scales.clear();
+            self.cfg.layout_memory_v2 = true;
+            self.dirty = true;
+        }
+        let (pw, ph) = win::primary_monitor_size();
         let (sw, sh) = (pw as i32, ph as i32);
         if sw > 0 {
             let dpi = win::dpi_scale_at(pw / 2.0, ph / 2.0);
             let key = format!("{sw}x{sh}@{:.2}", dpi);
             if self.last_screen.is_empty() {
-                self.last_screen = key;
-            } else if key != self.last_screen {
+                // Restart (e.g. update relaunch) after the
+                // resolution already changed: the persisted
+                // authored screen is the transition source.
+                self.last_screen = if self.cfg.layout_screen.is_empty() {
+                    key.clone()
+                } else {
+                    self.cfg.layout_screen.clone()
+                };
+            }
+            if key != self.last_screen {
                 self.cfg.layouts.insert(self.last_screen.clone(),
                     self.cfg.fences.clone());
                 self.cfg.layout_scales.insert(
@@ -565,19 +586,21 @@ impl Host {
                     let dr = dpi / odpi.max(0.25);
                     let size_factor = uniform * dr;
                     for f in &mut self.cfg.fences {
-                        let (x, y, _, _) = scale_rect(f.x, f.y, f.w, f.h,
+                        let (x, y, w2, h2) = scale_rect(f.x, f.y, f.w, f.h,
                             ow, oh, sw as f32, sh as f32);
                         f.x = x; f.y = y;
-                        f.w = (f.w * size_factor).max(220.0)
-                            .min(sw as f32);
-                        f.h = (f.h * size_factor).max(34.0)
-                            .min(sh as f32);
+                        f.w = (w2 * dr).max(220.0).min(sw as f32);
+                        f.h = (h2 * dr).max(34.0).min(sh as f32);
                     }
                     self.cfg.ui_scale =
                         (self.cfg.ui_scale * uniform).clamp(0.5, 3.0);
                 }
-                self.last_screen = key;
+                self.last_screen = key.clone();
                 self.enforce_no_overlap();
+                self.dirty = true;
+            }
+            if self.cfg.layout_screen != key {
+                self.cfg.layout_screen = key;
                 self.dirty = true;
             }
         }
@@ -1096,7 +1119,7 @@ impl Host {
                 let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
                 let cursor = (f(v, "cursorX"), f(v, "cursorY"));
                 let target = self.cfg.fences.iter().find(|f| {
-                    let h = if f.rolled_up { TITLEBAR_H } else { f.h };
+                    let h = visible_h(f, self.cfg.ui_scale);
                     cursor.0 >= f.x && cursor.0 <= f.x + f.w
                         && cursor.1 >= f.y && cursor.1 <= f.y + h
                 }).map(|f| f.id);
@@ -1150,6 +1173,7 @@ impl Host {
     /// a work area. Run after anything that can move pickets in
     /// bulk: resolution change, tab detach/merge, import.
     fn enforce_no_overlap(&mut self) {
+        let ui_scale = self.cfg.ui_scale;
         let areas = win::work_areas();
         let mut placed: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
         for f in &mut self.cfg.fences {
@@ -1157,7 +1181,7 @@ impl Host {
                 .filter(|(page, ..)| *page == f.page)
                 .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
                 .collect();
-            let vh = visible_h(f);
+            let vh = visible_h(f, ui_scale);
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &others);
@@ -1179,7 +1203,8 @@ impl Host {
         // titlebar seats as a titlebar, not as its full expanded
         // height (see visible_h).
         let vh = if fence.rolled_up {
-            TITLEBAR_H * win::dpi_scale_at(x + w / 2.0, y + 1.0)
+            TITLEBAR_H * self.cfg.ui_scale.max(0.1)
+                * win::dpi_scale_at(x + w / 2.0, y + 1.0)
         } else { h };
         // Dropped onto another picket's titlebar: combine as tabs.
         let (cx, cy) = (x + w / 2.0, y + TITLEBAR_H / 2.0);
@@ -1208,9 +1233,10 @@ impl Host {
             return;
         }
         let areas = win::work_areas();
+        let ui_scale = self.cfg.ui_scale;
         let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter()
             .filter(|o| o.id != id && o.page == fence.page)
-            .map(|o| (o.x, o.y, o.w, visible_h(o)))
+            .map(|o| (o.x, o.y, o.w, visible_h(o, ui_scale)))
             .collect();
         let (rx, ry) = geom::recover_position(x, y, w, vh, &areas);
         let (nx, ny, nw, nh) =
@@ -1789,8 +1815,12 @@ fn scale_rect(x: f32, y: f32, w: f32, h: f32,
     -> (f32, f32, f32, f32) {
     let sx = nw / ow.max(1.0);
     let sy = nh / oh.max(1.0);
-    let w2 = (w * sx).max(220.0).min(nw);
-    let h2 = (h * sy).max(34.0).min(nh);
+    // Size by the same uniform factor the caller applies to
+    // w/h and ui_scale; per-axis size here made the anchored
+    // position disagree with the actual size.
+    let uniform = sx.min(sy);
+    let w2 = (w * uniform).max(220.0).min(nw);
+    let h2 = (h * uniform).max(34.0).min(nh);
     let x2 = if x + w / 2.0 > ow / 2.0 {
         nw - (ow - x - w) * sx - w2
     } else { x * sx };
@@ -1808,6 +1838,25 @@ fn parse_screen_key(key: &str) -> Option<(f32, f32, f32)> {
     };
     let (w, h) = res.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?, dpi))
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::scale_rect;
+
+    #[test]
+    fn aspect_change_scales_size_uniformly() {
+        // 2560x1440 local -> 2880x1800 Parsec client: width
+        // fraction must survive (uniform = min ratio = 1.125).
+        let (x, _y, w, _h) = scale_rect(1044.0, 0.0, 756.0, 368.0,
+            2560.0, 1440.0, 2880.0, 1800.0);
+        assert!((w - 756.0 * 1.125).abs() < 0.5, "w={w}");
+        assert!((x - 1044.0 * 1.125).abs() < 0.5, "x={x}");
+        // Right-anchored picket stays flush right.
+        let (x, _y, w, _h) = scale_rect(1804.0, 0.0, 756.0, 368.0,
+            2560.0, 1440.0, 2880.0, 1800.0);
+        assert!((x + w - 2880.0).abs() < 1.0, "x+w={}", x + w);
+    }
 }
 
 #[cfg(test)]

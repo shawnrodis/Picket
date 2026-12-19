@@ -67,6 +67,17 @@ pub struct Config {
     pub ui_scale: f32,
     #[serde(default)]
     pub layout_scales: std::collections::HashMap<String, f32>,
+    /// Screen key the current fences were authored at, persisted
+    /// so a restart after a resolution change (update relaunch
+    /// under Parsec) still scales instead of adopting the new
+    /// resolution as-is.
+    #[serde(default)]
+    pub layout_screen: String,
+    /// Saved per-resolution layouts from before the scaling
+    /// repairs are poisoned (wrong proportions restore forever);
+    /// cleared once when this flips true.
+    #[serde(default)]
+    pub layout_memory_v2: bool,
     pub migrated: bool,
 }
 fn default_true() -> bool { true }
@@ -123,6 +134,8 @@ impl Default for Config {
             layouts: std::collections::HashMap::new(),
             ui_scale: 1.0,
             layout_scales: std::collections::HashMap::new(),
+            layout_screen: String::new(),
+            layout_memory_v2: false,
             migrated: false,
         }
     }
