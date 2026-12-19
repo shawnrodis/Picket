@@ -31,6 +31,8 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.1.0 patched again 2026-12-19** — the Homestead widget's camera preview is slightly smaller and centred so it doesn't dominate the card, with a bit more breathing room around the weather/thermostat cards; unchanged frames are no longer re-decoded.
+
 - **v1.1.0 patched again 2026-12-19** — the title-bar pin icon is a neutral color now too, like the lock beside it, instead of the purple accent; pinned vs unpinned reads from fill and opacity (solid white pin vs dim outline), not hue.
 - **v1.1.0 patched again 2026-12-19** — the Homestead widget's weather card now shows condition icons matching the full Homestead tile (sun/moon, cloud, rain, snow, storm — painter-drawn, same colours) with the condition label and an hourly strip, fed by the condition code and hourly forecast Homestead's snapshot now carries; the widget picket's title bar no longer says "Homestead" (controls unchanged).
 - **v1.1.0 patched again 2026-12-19** — right-clicking empty desktop no longer freezes everything until Ctrl+Alt+Del: the mouse hook swallowed only the right-button release, so Explorer saw the press, took mouse capture for a possible right-drag, and never got the release that would give capture up, while Picket's modal menu loop fought it for input. The hook now swallows the press too (Explorer sees neither half of a right-click Picket replaces; the draw-a-fence gesture still works and no longer pops the menu after), and a watchdog cancels any menu that fails to take foreground instead of letting its modal loop wedge the desktop; the diagnostics log now also records menu attach/Alt-fallback/watchdog state.

@@ -2667,8 +2667,8 @@ class _PicketPageState extends State<PicketPage>
         );
     // Homestead design language: #151A24 cards on #0B0E14, indigo accent.
     Widget section(String title, List<Widget> rows) => Container(
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
           decoration: BoxDecoration(
             color: const Color(0xFF151A24).withValues(alpha: 0.92),
             borderRadius: BorderRadius.circular(12),
@@ -2848,7 +2848,7 @@ class _PicketPageState extends State<PicketPage>
       rows.add(line('Homestead is running, but no widget data yet.'));
     }
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
       children: rows,
     );
   }
@@ -3410,7 +3410,7 @@ class _CameraPreview extends StatefulWidget {
   @override State<_CameraPreview> createState() => _CameraPreviewState();
 }
 class _CameraPreviewState extends State<_CameraPreview> {
-  Timer? _timer; List<int>? _png; bool _busy = false;
+  Timer? _timer; List<int>? _png; bool _busy = false; int _seq = -1;
   Duration get _interval => widget.fpsMode == 'native'
       ? const Duration(milliseconds: 33) : const Duration(milliseconds: 83);
   @override void initState() { super.initState();
@@ -3432,6 +3432,9 @@ class _CameraPreviewState extends State<_CameraPreview> {
       for (final cam in asList(data['cameras'])) {
         final c = asJson(cam);
         if (asString(c['name']) == widget.name && asString(c['frame_png']).isNotEmpty) {
+          final seq = c['frame_seq'] is num ? (c['frame_seq'] as num).toInt() : -1;
+          if (seq >= 0 && seq == _seq) continue;
+          _seq = seq;
           final bytes = base64Decode(asString(c['frame_png']));
           if (mounted) setState(() => _png = bytes);
         }
@@ -3440,8 +3443,14 @@ class _CameraPreviewState extends State<_CameraPreview> {
     _busy = false;
   }
   @override Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(top: 4, bottom: 6),
+    // Slightly narrower than the card so the camera doesn't
+    // dominate the widget; weather/thermostat get the room.
+    return Align(
+      alignment: Alignment.center,
+      child: FractionallySizedBox(
+        widthFactor: 0.84,
+        child: Container(
+      margin: const EdgeInsets.only(top: 8, bottom: 8),
       decoration: BoxDecoration(color: const Color(0xFF0B0E14),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: Colors.white.withValues(alpha: 0.09))),
@@ -3460,6 +3469,8 @@ class _CameraPreviewState extends State<_CameraPreview> {
                           .round()),
                       gaplessPlayback: true,
                       filterQuality: FilterQuality.medium)))),
+        ),
+      ),
     );
   }
 }
