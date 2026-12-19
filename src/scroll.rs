@@ -47,8 +47,23 @@ impl VelocityTracker {
 /// Tap vs drag: Android touch slop ~8dp; a bit larger here so
 /// streamed mouse-as-touch jitter still reads as a tap.
 pub const TOUCH_SLOP: f32 = 12.0;
+/// Real mouse is precise: keep the pre-touch 6 px threshold so
+/// mouse drag/scroll starts immediately, not after touch slop.
+pub const MOUSE_SLOP: f32 = 6.0;
 pub fn is_drag(dx: f32, dy: f32) -> bool {
-    dx * dx + dy * dy > TOUCH_SLOP * TOUCH_SLOP
+    is_drag_slop(dx, dy, TOUCH_SLOP)
+}
+pub fn is_drag_slop(dx: f32, dy: f32, slop: f32) -> bool {
+    dx * dx + dy * dy > slop * slop
+}
+/// Mouse messages promoted from touch/pen carry this signature
+/// in GetMessageExtraInfo. Suppress a promoted duplicate ONLY
+/// while a touch/pen gesture is active or just ended: a real
+/// mouse (including Parsec/Moonlight-injected input, whose
+/// extra-info can look odd) must never be eaten when no touch
+/// gesture is in flight.
+pub fn suppress_promoted_mouse(extra: u32, touch_recent: bool) -> bool {
+    touch_recent && (extra & 0xFFFF_FF00) == 0xFF51_5700
 }
 /// Vertical-dominant drag scrolls (app-drawer style) even when
 /// it starts on an icon; horizontal drags move the icon.
@@ -176,6 +191,14 @@ mod tests {
         }
         assert!((v.velocity() + 1000.0).abs() < 120.0, "{}", v.velocity());
         assert!(is_drag(0.0, 13.0) && !is_drag(5.0, 5.0));
+        // Mouse slop is tighter than touch slop.
+        assert!(is_drag_slop(0.0, 7.0, MOUSE_SLOP));
+        assert!(!is_drag_slop(0.0, 7.0, TOUCH_SLOP));
+        // Promoted-mouse suppression needs a live touch gesture;
+        // real mouse input is never suppressed on signature alone.
+        assert!(suppress_promoted_mouse(0xFF51_5701, true));
+        assert!(!suppress_promoted_mouse(0xFF51_5701, false));
+        assert!(!suppress_promoted_mouse(0, true));
         assert!(scroll_gesture(3.0, 20.0) && !scroll_gesture(20.0, 3.0));
     }
     #[test]

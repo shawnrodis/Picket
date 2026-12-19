@@ -108,17 +108,54 @@ pub fn snap_target(x: f32, y: f32, w: f32, h: f32,
     ((nx, ny), sx | sy)
 }
 
+/// Bounding box of all monitor work areas (virtual desktop).
+/// Coordinates may be negative (monitor left of / above the
+/// primary, e.g. a portrait secondary).
+pub fn virtual_bounds(areas: &[(f32, f32, f32, f32)])
+    -> Option<(f32, f32, f32, f32)> {
+    let mut it = areas.iter();
+    let first = *it.next()?;
+    let (mut x0, mut y0) = (first.0, first.1);
+    let (mut x1, mut y1) = (first.0 + first.2, first.1 + first.3);
+    for a in it {
+        x0 = x0.min(a.0); y0 = y0.min(a.1);
+        x1 = x1.max(a.0 + a.2); y1 = y1.max(a.1 + a.3);
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Live-drag clamp: keep the rect inside the virtual desktop
+/// only, so it can straddle a monitor boundary while crossing.
+/// Clamping fully inside ONE work area mid-drag pinned the
+/// picket at the first monitor's edge until it was more than
+/// half across, then jumped it into the next monitor (and if
+/// its y missed the portrait monitor's work area entirely it
+/// could end up lost off-screen).
+pub fn clamp_to_virtual(x: f32, y: f32, w: f32, h: f32,
+                        areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    match virtual_bounds(areas) {
+        Some((ax, ay, aw, ah)) => (
+            x.clamp(ax, (ax + aw - w).max(ax)),
+            y.clamp(ay, (ay + ah - h).max(ay)),
+        ),
+        None => (x, y),
+    }
+}
+
 /// Clamp a rect fully inside one monitor work area: the one
-/// it overlaps most (crossing to an adjacent monitor works;
-/// straddling the taskbar/off-screen does not).
+/// containing its centre (so crossing is decided by where the
+/// picket mostly is, not by stale overlap), else the nearest
+/// work area to the centre. Used on drag release, never live.
 pub fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
                            areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     let mut best: Option<((f32, f32, f32, f32), f32)> = None;
     for a in areas {
-        let ix = ((x + w).min(a.0 + a.2) - x.max(a.0)).max(0.0);
-        let iy = ((y + h).min(a.1 + a.3) - y.max(a.1)).max(0.0);
-        let area = ix * iy;
-        if best.is_none_or(|(_, ba)| area > ba) { best = Some((*a, area)); }
+        // Distance from centre to this work area (0 inside).
+        let dx = (a.0 - cx).max(cx - (a.0 + a.2)).max(0.0);
+        let dy = (a.1 - cy).max(cy - (a.1 + a.3)).max(0.0);
+        let d = dx * dx + dy * dy;
+        if best.is_none_or(|(_, bd)| d < bd) { best = Some((*a, d)); }
     }
     match best {
         Some(((ax, ay, aw, ah), _)) => (
@@ -127,6 +164,24 @@ pub fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
         ),
         None => (x, y),
     }
+}
+
+/// Startup / sync recovery: a picket whose stored position is
+/// (mostly) off every monitor -- dragged past the far edge,
+/// monitor unplugged, resolution changed -- is pulled back
+/// fully onto the nearest work area instead of staying lost.
+/// A picket at least half visible (e.g. straddling two
+/// monitors on purpose) is left exactly where it is.
+pub fn recover_position(x: f32, y: f32, w: f32, h: f32,
+                        areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    if areas.is_empty() || w <= 0.0 || h <= 0.0 { return (x, y); }
+    let visible: f32 = areas.iter().map(|a| {
+        let ix = ((x + w).min(a.0 + a.2) - x.max(a.0)).max(0.0);
+        let iy = ((y + h).min(a.1 + a.3) - y.max(a.1)).max(0.0);
+        ix * iy
+    }).sum();
+    if visible >= 0.5 * w * h { return (x, y); }
+    clamp_to_work_areas(x, y, w, h, areas)
 }
 
 /// Push a rect out of any overlap with `others` along the
@@ -235,6 +290,43 @@ mod tests {
     }
 
     #[test]
+    fn monitor_crossing_and_recovery() {
+        // Main 2560 wide + portrait right; portrait-left layout
+        // has negative coordinates.
+        let right = [(0.0, 0.0, 2560.0, 1392.0),
+                     (2560.0, 0.0, 1440.0, 2512.0)];
+        let left = [(-1440.0, 0.0, 1440.0, 2512.0),
+                    (0.0, 0.0, 2560.0, 1392.0)];
+        // Live drag may straddle the boundary...
+        assert_eq!(clamp_to_virtual(2400.0, 100.0, 520.0, 34.0, &right),
+                   (2400.0, 100.0));
+        assert_eq!(clamp_to_virtual(-200.0, 100.0, 520.0, 34.0, &left),
+                   (-200.0, 100.0));
+        // ...but never leaves the virtual desktop.
+        assert_eq!(clamp_to_virtual(9000.0, 100.0, 520.0, 34.0, &right),
+                   (3480.0, 100.0));
+        assert_eq!(clamp_to_virtual(-9000.0, 100.0, 520.0, 34.0, &left),
+                   (-1440.0, 100.0));
+        // Release clamp: centre decides the monitor.
+        assert_eq!(clamp_to_work_areas(2400.0, 100.0, 520.0, 34.0, &right),
+                   (2560.0, 100.0)); // centre 2660: portrait, seated in
+        assert_eq!(clamp_to_work_areas(2200.0, 100.0, 520.0, 34.0, &right),
+                   (2040.0, 100.0)); // centre 2460: main, pulled in
+        // Recovery: lost pickets come back; visible ones stay.
+        assert_eq!(recover_position(9000.0, 100.0, 520.0, 34.0, &right),
+                   (3480.0, 100.0));
+        assert_eq!(recover_position(-9000.0, 100.0, 520.0, 34.0, &left),
+                   (-1440.0, 100.0));
+        assert_eq!(recover_position(-1200.0, 100.0, 520.0, 34.0, &left),
+                   (-1200.0, 100.0));
+        assert_eq!(recover_position(2400.0, 100.0, 520.0, 34.0, &right),
+                   (2400.0, 100.0)); // straddle, half visible
+        // Far below both: nearest work area (portrait) wins.
+        assert_eq!(recover_position(100.0, 9000.0, 520.0, 34.0, &right),
+                   (2560.0, 2478.0));
+    }
+
+    #[test]
     fn rolled_bottom_edge_is_a_resize_grab() {
         // Rolled picket: 520x34, titlebar 30. Bottom edge and
         // bottom corners resize; titlebar centre drags.
@@ -291,7 +383,8 @@ mod stub {
 mod imp {
     use super::*;
     use crate::model::SortMode;
-    use crate::scroll::{is_drag, scroll_gesture, SmoothScroll, VelocityTracker};
+    use crate::scroll::{is_drag, is_drag_slop, scroll_gesture,
+        suppress_promoted_mouse, SmoothScroll, VelocityTracker, MOUSE_SLOP};
     use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -565,6 +658,7 @@ mod imp {
         last_tick: Instant,
         edit: Option<(HWND, EditKind)>,
         touch: Option<TouchState>,
+        touch_until: Option<Instant>,
         last_tap: Option<(Instant, i32, i32)>,
         dib_dc: HDC,
         dib: HBITMAP,
@@ -1236,7 +1330,7 @@ mod imp {
                 if y < TITLE_H {
                     // Burger and X stay client; the rest of the
                     // titlebar is the OS drag handle.
-                    if x < 30.0 || x > ww - 30.0 {
+                    if x < 44.0 || x > ww - 44.0 {
                         return LRESULT(HTCLIENT as isize);
                     }
                     if w.locked() {
@@ -1294,7 +1388,7 @@ mod imp {
                         &w.areas, &others);
                     nx = sx; ny = sy; sides = s;
                 }
-                let (cx, cy) = clamp_to_work_areas(nx, ny, ww, hh, &w.areas);
+                let (cx, cy) = clamp_to_virtual(nx, ny, ww, hh, &w.areas);
                 if cx != nx { sides |= if cx > nx { 1 } else { 4 }; }
                 if cy != ny { sides |= if cy > ny { 2 } else { 8 }; }
                 rc.left = cx.round() as i32;
@@ -1431,7 +1525,7 @@ mod imp {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                if promoted_mouse() { return LRESULT(0); }
+                if promoted_mouse(w) { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 w.hover_enter();
                 // Tabs mouseover switching.
@@ -1460,13 +1554,14 @@ mod imp {
                         DownMode::Undecided => {
                             let (dx, dy) = ((x - down.x) as f32,
                                             (y - down.y) as f32);
-                            if is_drag(dx, dy) {
-                                // Vertical = app-drawer scroll even
-                                // starting on an icon (touch and
-                                // Moonlight/Parsec mouse-as-touch);
-                                // horizontal moves the icon out.
-                                down.mode = if down.item.is_some()
-                                    && !scroll_gesture(dx, dy) {
+                            if is_drag_slop(dx, dy, MOUSE_SLOP) {
+                                // Mouse first: dragging an icon
+                                // moves it (any direction, as
+                                // before the touch pass); drag
+                                // from empty space scrolls. The
+                                // vertical-scrolls-even-on-icon
+                                // gesture is touch/pen only.
+                                down.mode = if down.item.is_some() {
                                     DownMode::ItemDrag
                                 } else { DownMode::Scroll };
                                 if down.mode == DownMode::Scroll {
@@ -1499,7 +1594,7 @@ mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                if promoted_mouse() { return LRESULT(0); }
+                if promoted_mouse(w) { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 let _ = SetFocus(Some(hwnd));
                 if y < TITLE_H as i32 {
@@ -1581,7 +1676,7 @@ mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if promoted_mouse() { return LRESULT(0); }
+                if promoted_mouse(w) { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 if let Some(down) = w.down.take() {
                     let _ = ReleaseCapture();
@@ -1604,7 +1699,7 @@ mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
-                if promoted_mouse() { return LRESULT(0); }
+                if promoted_mouse(w) { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 if let Some(p) = w.item_at(x, y) {
                     w.open_item(&p);
@@ -1632,6 +1727,9 @@ mod imp {
             WM_MOUSEWHEEL => {
                 let delta = hi(wparam.0 as isize) as f32;
                 if w.expanded {
+                    // Wheel wins over any leftover fling inertia,
+                    // else tick() overwrites the wheel target.
+                    w.scroll.velocity = 0.0;
                     // ~100 px per notch, smooth-chased by tick().
                     w.scroll.target = (w.scroll.target
                         - delta / 120.0 * 100.0)
@@ -1706,14 +1804,25 @@ mod imp {
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP
             | WM_NCPOINTERDOWN | WM_NCPOINTERUPDATE
             | WM_NCPOINTERUP => {
-                handle_pointer(w, hwnd, msg, wparam, lparam);
-                LRESULT(0)
+                // Only touch/pen is handled here. A real mouse
+                // also generates WM_POINTER* (PT_MOUSE); eating
+                // those instead of DefWindowProc suppresses the
+                // promoted mouse messages and the HTCAPTION
+                // titlebar drag -- mouse scrolling and picket
+                // dragging both died that way.
+                if handle_pointer(w, hwnd, msg, wparam, lparam) {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
             }
             WM_POINTERCAPTURECHANGED => {
                 if let Some(t) = w.touch.take() {
                     if t.moved { w.scroll.fling(t.tracker.velocity()); }
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -1722,8 +1831,11 @@ mod imp {
     /// Mouse messages promoted from touch/pen carry this
     /// signature in GetMessageExtraInfo; WM_POINTER already
     /// handled the gesture, so ignore the duplicate.
-    unsafe fn promoted_mouse() -> bool {
-        (GetMessageExtraInfo().0 as u32 & 0xFFFF_FF00) == 0xFF51_5700
+    unsafe fn promoted_mouse(w: &Wnd) -> bool {
+        let touch_recent = w.touch.is_some() || w.touch_until
+            .is_some_and(|until| Instant::now() < until);
+        suppress_promoted_mouse(
+            GetMessageExtraInfo().0 as u32, touch_recent)
     }
 
     /// WM_POINTER touch/pen: unified gesture with the mouse
@@ -1731,15 +1843,23 @@ mod imp {
     /// title tap toggles rollup; vertical drag scrolls 1:1
     /// with rubber-band overscroll; release flings with
     /// Android-style inertia from a smoothed velocity.
+    /// Returns true only for touch/pen. False (real mouse,
+    /// unknown) means the caller must DefWindowProc the
+    /// message so Windows promotes it to mouse input and
+    /// runs the caption drag/resize loop.
     unsafe fn handle_pointer(w: &mut Wnd, hwnd: HWND, msg: u32,
-                             wparam: WPARAM, lparam: LPARAM) {
+                             wparam: WPARAM, lparam: LPARAM) -> bool {
         use windows::Win32::UI::Input::Pointer::GetPointerInfo;
         let id = (wparam.0 & 0xffff) as u32;
         let mut info = Default::default();
-        if GetPointerInfo(id, &mut info).is_err() { return; }
+        if GetPointerInfo(id, &mut info).is_err() { return false; }
         if info.pointerType != PT_TOUCH && info.pointerType != PT_PEN {
-            return; // real mouse keeps the mouse path
+            return false; // real mouse keeps the mouse path
         }
+        // Promoted mouse duplicates may trail the gesture a
+        // beat; suppress them only inside this window.
+        w.touch_until = Some(Instant::now()
+            + Duration::from_millis(600));
         let mut pt = POINT { x: lo(lparam.0), y: hi(lparam.0) };
         let _ = ScreenToClient(hwnd, &mut pt);
         let (x, y) = (pt.x, pt.y);
@@ -1784,7 +1904,7 @@ mod imp {
             }
             _ => { // up
                 if let Some(mut t) = w.touch.take() {
-                    if t.id != id { w.touch = Some(t); return; }
+                    if t.id != id { w.touch = Some(t); return true; }
                     t.tracker.add(now.duration_since(t.start_t)
                         .as_secs_f32(), y as f32);
                     if t.moved {
@@ -1812,6 +1932,7 @@ mod imp {
                 }
             }
         }
+        true
     }
 
     pub struct Manager {
@@ -1879,7 +2000,20 @@ mod imp {
                 self.last_pin = Instant::now();
                 self.peeking = peeking;
             }
-            for d in data {
+            for mut d in data {
+                // Never leave a picket lost off-screen (dragged
+                // past the far monitor, display removed, ...).
+                let vis_h = if d.fence.rolled_up && style.rollup_enabled {
+                    ROLLED_H } else { d.fence.h };
+                let (rx, ry) = recover_position(d.fence.x, d.fence.y,
+                    d.fence.w, vis_h, &areas);
+                if (rx - d.fence.x).abs() > 0.5
+                    || (ry - d.fence.y).abs() > 0.5 {
+                    d.fence.x = rx; d.fence.y = ry;
+                    let _ = self.tx.send(Event::Geometry {
+                        id: d.fence.id, x: rx, y: ry,
+                        w: d.fence.w, h: d.fence.h });
+                }
                 let id = d.fence.id;
                 let hwnd = match self.windows.get(&id) {
                     Some(h) => *h,
@@ -2001,6 +2135,7 @@ mod imp {
                     last_tick: Instant::now(),
                     edit: None,
                     touch: None,
+                    touch_until: None,
                     last_tap: None,
                     dib_dc: HDC::default(),
                     dib: HBITMAP::default(),
