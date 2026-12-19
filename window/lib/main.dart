@@ -637,27 +637,37 @@ class SlatsIcon extends StatelessWidget {
 /// same trick egui's smoothed delta + chase produced, but in one
 /// integrator. Exact integration, so 60/165/240 Hz land identically.
 class WheelChase {
-  WheelChase(this.target);
+  WheelChase(this.target, {this.omega = 38});
 
   double target;
   double velocity = 0;
   bool settled = false;
 
-  /// Natural frequency (rad/s). 38 settles a notch in ~120 ms —
-  /// the old 26 read as heavy/laggy next to egui's 55 ms chase.
-  static const double omega = 38;
+  /// Natural frequency (rad/s). Type-ahead jumps use 38 with
+  /// feed-forward and glide full-framerate. Wheel uses 30 with
+  /// NO feed-forward (see retarget).
+  double omega;
 
   /// Move the target by [delta], feeding part of the step into
   /// velocity immediately. egui's exponential chase starts at full
   /// velocity (delta/tau); a pure spring starts at zero and feels
   /// like it is wading. Half the step as feed-forward keeps the
   /// instant response without the per-tick kick discontinuity.
-  void retarget(double delta, double maxOffset) {
+  void retarget(double delta, double maxOffset,
+      {bool feedForward = true}) {
     final old = target;
     target = (target + delta).clamp(0.0, maxOffset).toDouble();
-    velocity = (velocity + (target - old) * omega * 0.5)
-        .clamp(-4500.0, 4500.0)
-        .toDouble();
+    if (feedForward) {
+      velocity = (velocity + (target - old) * omega * 0.5)
+          .clamp(-4500.0, 4500.0)
+          .toDouble();
+    }
+    // Wheel ticks must NOT feed forward: type-ahead is one big
+    // retarget (one kick, smooth decay = butter), but the wheel
+    // is a stream of small retargets, and kicking velocity on
+    // every tick makes a sawtooth of lunges. Pure spring keeps
+    // velocity continuous across ticks; consecutive notches
+    // overlap into one glide.
     settled = false;
   }
 
@@ -1062,6 +1072,7 @@ class _PicketPageState extends State<PicketPage>
   bool _hoverExpanded = false;
   bool _menuOpen = false;
   String? _combinePromptFor;
+  int _lastWheelMs = 0;
   Timer? _collapseTimer;
   Timer? _filterTimer;
   Timer? _settleTimer;
@@ -1961,10 +1972,16 @@ class _PicketPageState extends State<PicketPage>
     GestureBinding.instance.pointerSignalResolver.register(event, (e) {
       if (e is! PointerScrollEvent) return;
       final delta = e.scrollDelta.dy * 1.1;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      _diag.event('wheel',
+          'delta=${delta.toStringAsFixed(1)} gapMs=${_lastWheelMs == 0 ? -1 : now - _lastWheelMs}');
+      _lastWheelMs = now;
       if (_chase == null) {
-        _chase = WheelChase(_offset.value)..retarget(delta, _maxOffset);
+        _chase = WheelChase(_offset.value, omega: 30)
+          ..retarget(delta, _maxOffset, feedForward: false);
       } else {
-        _chase!.retarget(delta, _maxOffset);
+        _chase!.omega = 30;
+        _chase!.retarget(delta, _maxOffset, feedForward: false);
       }
       _startChase();
     });

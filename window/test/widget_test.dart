@@ -29,12 +29,13 @@ void main() {
       prevStep = next - x;
       x = next;
     }
-    chase.retarget(100, 10000); // another wheel tick mid-flight
+    final vBefore = chase.velocity;
+    chase.retarget(100, 10000, feedForward: false); // wheel tick
+    // Wheel ticks never kick velocity (that sawtooth was the
+    // stutter); the spring accelerates smoothly instead.
+    expect(chase.velocity, vBefore);
     final next = chase.step(x, 1 / 165);
-    // Feed-forward gives instant response like egui, but the step
-    // stays bounded — no per-tick velocity explosion.
-    expect(next - x, greaterThan(prevStep));
-    expect(next - x, lessThan(prevStep * 4 + 4));
+    expect(next - x, lessThan(prevStep * 2 + 2));
   });
 
   testWidgets('picket renders titlebar and items from host state',
