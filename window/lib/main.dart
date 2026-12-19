@@ -2428,6 +2428,9 @@ class _PicketPageState extends State<PicketPage>
 
   Widget _titlebar(List<int> titlebarTint, double opacity) {
     final title = asString(_fence['title'], 'Picket');
+    // Text/icons scale with the global title bar height so a
+    // taller bar doesn't leave tiny glyphs floating in it.
+    final ts = _titlebarHeight / kTitlebarHeight;
     // Manual pointer handling, not GestureDetector tap-vs-pan: the
     // pan recognizer kept winning the arena, so click-to-pin never
     // fired — pickets only hover-opened and rolled back up the
@@ -2442,7 +2445,7 @@ class _PicketPageState extends State<PicketPage>
           unawaited(_showMenu());
           return;
         }
-        if (e.buttons != 1 || e.localPosition.dx < 40) return;
+        if (e.buttons != 1 || e.localPosition.dx < 40 * ts) return;
         _titleDownPos = e.localPosition;
         _titleDownAt = DateTime.now();
         _titleDragStarted = false;
@@ -2488,9 +2491,10 @@ class _PicketPageState extends State<PicketPage>
                 _menuAnchor = d.globalPosition;
                 unawaited(_showMenu());
               },
-              child: const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 7),
-                child: Icon(Icons.menu, size: 18, color: Colors.white),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                    horizontal: 6 * ts, vertical: 7 * ts),
+                child: Icon(Icons.menu, size: 18 * ts, color: Colors.white),
               ),
             ),
             Expanded(
@@ -2499,8 +2503,8 @@ class _PicketPageState extends State<PicketPage>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 13,
+                style: TextStyle(
+                  fontSize: 13 * ts,
                   fontWeight: FontWeight.w600,
                   color: Colors.white,
                 ),
@@ -2510,9 +2514,10 @@ class _PicketPageState extends State<PicketPage>
               behavior: HitTestBehavior.opaque,
               onTap: () => _send(<String, dynamic>{'type': 'toggleKeepOpen'}),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                padding: EdgeInsets.symmetric(
+                    horizontal: 6 * ts, vertical: 7 * ts),
                 child: Icon(_keepOpen ? Icons.push_pin : Icons.push_pin_outlined,
-                    size: 16, color: _keepOpen ? kAccent : const Color.fromRGBO(190,190,205,1)),
+                    size: 16 * ts, color: _keepOpen ? kAccent : const Color.fromRGBO(190,190,205,1)),
               ),
             ),
             // Lock shortcut: tap to lock/unlock position.
@@ -2520,17 +2525,19 @@ class _PicketPageState extends State<PicketPage>
               behavior: HitTestBehavior.opaque,
               onTap: () => _send(<String, dynamic>{'type': 'toggleLock'}),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                padding: EdgeInsets.symmetric(
+                    horizontal: 6 * ts, vertical: 7 * ts),
                 child: Icon(_locked ? Icons.lock : Icons.lock_open_outlined,
-                    size: 16,
+                    size: 16 * ts,
                     color: _locked ? kAccent : const Color.fromRGBO(190,190,205,1)),
               ),
             ),
             SizedBox(
-              width: 22,
+              width: 22 * ts,
               child: _rolled
-                  ? const Icon(Icons.expand_more,
-                      size: 16, color: Color.fromRGBO(190, 190, 205, 1))
+                  ? Icon(Icons.expand_more,
+                      size: 16 * ts,
+                      color: const Color.fromRGBO(190, 190, 205, 1))
                   : null,
             ),
           ],
