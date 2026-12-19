@@ -318,8 +318,9 @@ fn main() {
     {
         let areas = win::work_areas();
         let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let titlebar_h = cfg.titlebar_h();
         for f in &mut cfg.fences {
-            let vh = visible_h(f, cfg.ui_scale, cfg.titlebar_h());
+            let vh = visible_h(f, cfg.ui_scale, titlebar_h);
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &placed);
