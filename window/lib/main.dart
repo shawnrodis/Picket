@@ -2517,7 +2517,9 @@ class _PicketPageState extends State<PicketPage>
             ),
             Expanded(
               child: Text(
-                title,
+                // The Homestead widget picket's title bar stays
+                // blank — cleaner, and the cards name themselves.
+                asBool(_fence['widget'], false) ? '' : title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
@@ -2691,12 +2693,48 @@ class _PicketPageState extends State<PicketPage>
     final weather = d['weather'];
     if (weather is Map) {
       final w = asJson(weather);
+      final code = w['code'] is num ? (w['code'] as num).toInt() : -1;
+      final hourly = asList(w['hourly']).map(asJson).toList();
+      String hourLabel(Object? time) {
+        // Snapshot times are local ISO ("2026-12-19T15:00").
+        final h = int.tryParse(
+                asString(time).split('T').last.split(':').first) ??
+            0;
+        final h12 = h % 12 == 0 ? 12 : h % 12;
+        return '$h12 ${h < 12 ? 'AM' : 'PM'}';
+      }
       rows.add(section('Weather', <Widget>[
-        line('${fmtNum(w['temp_f'])}°F  feels ${fmtNum(w['feels_f'])}°F',
-            bold: true, size: 20),
+        // Same layout as full Homestead's tile: condition icon
+        // beside the temperature, label under it, hourly strip.
+        Row(crossAxisAlignment: CrossAxisAlignment.center, children: <Widget>[
+          _WeatherIcon(code: code, isDay: w['is_day'] != false),
+          const SizedBox(width: 10),
+          Expanded(child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                line('${fmtNum(w['temp_f'])}°F  feels ${fmtNum(w['feels_f'])}°F',
+                    bold: true, size: 20),
+                if (asString(w['condition']).isNotEmpty)
+                  line(asString(w['condition']), size: 13),
+              ])),
+        ]),
         line('${asString(w['place'])} · H ${fmtNum(w['high_f'])}° '
             'L ${fmtNum(w['low_f'])}° · humidity ${fmtNum(w['humidity'])}% · '
             'wind ${fmtNum(w['wind_mph'])} mph'),
+        if (hourly.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 6),
+          line('Hourly', size: 12),
+          Row(children: <Widget>[
+            for (final h in hourly.take(6))
+              Expanded(child: Column(children: <Widget>[
+                line(hourLabel(h['time']), size: 11),
+                _WeatherIcon(
+                    code: h['code'] is num ? (h['code'] as num).toInt() : -1,
+                    isDay: h['is_day'] != false, size: 26),
+                line('${fmtNum(h['temp_f'])}°', bold: true, size: 12),
+              ])),
+          ]),
+        ],
       ]));
     }
     final thermo = d['thermostat'];
@@ -3138,6 +3176,149 @@ class _PicketPageState extends State<PicketPage>
   }
 }
 
+
+/// Weather condition icon, painter-drawn to match full
+/// Homestead's tile exactly (same shapes/colours, no emoji):
+/// sun/moon crescent, cloud, fog, drizzle/rain, snow, storm.
+/// [code] is the Open-Meteo WMO weather code from the snapshot;
+/// older Homestead builds send no code, which reads as cloudy.
+class _WeatherIcon extends StatelessWidget {
+  const _WeatherIcon({required this.code, required this.isDay,
+      this.size = 52});
+  final int code; final bool isDay; final double size;
+  @override Widget build(BuildContext context) => SizedBox(
+      width: size, height: size,
+      child: CustomPaint(painter: _WeatherIconPainter(code, isDay)));
+}
+
+class _WeatherIconPainter extends CustomPainter {
+  _WeatherIconPainter(this.code, this.isDay);
+  final int code; final bool isDay;
+
+  // Same condition buckets as Homestead's weather.rs.
+  String get _cond => switch (code) {
+        0 => 'clear',
+        1 || 2 => 'partly',
+        45 || 48 => 'fog',
+        51 || 53 || 55 || 56 || 57 => 'drizzle',
+        61 || 63 || 65 || 66 || 67 || 80 || 81 || 82 => 'rain',
+        71 || 73 || 75 || 77 || 85 || 86 => 'snow',
+        95 || 96 || 99 => 'storm',
+        _ => 'cloudy',
+      };
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const sun = Color(0xFFF5B821);
+    const cloud = Color(0xFF9AA7BD);
+    const cloudDark = Color(0xFF6B788F);
+    const rain = Color(0xFF38BDF8);
+    final u = size.width / 52.0;
+    final c = Offset(size.width / 2, size.height / 2);
+    Paint fill(Color col) => Paint()..color = col;
+    Paint stroke(Color col, double w) => Paint()
+      ..color = col
+      ..strokeWidth = w * u
+      ..strokeCap = StrokeCap.round;
+
+    void drawSun(Offset center, double r) {
+      if (isDay) {
+        for (var i = 0; i < 8; i++) {
+          final a = i * math.pi / 4;
+          final dir = Offset(math.cos(a), math.sin(a));
+          canvas.drawLine(center + dir * (r + 2.5 * u),
+              center + dir * (r + 6.5 * u), stroke(sun, 2.2));
+        }
+        canvas.drawCircle(center, r, fill(sun));
+      } else {
+        // Crescent moon: filled path, outer arc closed by an
+        // inner arc from an offset centre (Homestead's shape).
+        final tip = 72.0 * math.pi / 180;
+        final innerC = center + Offset(r * 0.42, 0);
+        final innerR = r * 0.957;
+        final start = math.atan2(math.sin(tip), math.cos(tip) - 0.42);
+        final path = Path();
+        for (var i = 0; i <= 32; i++) {
+          final t = i / 32;
+          final ao = -tip - t * (2 * math.pi - 2 * tip);
+          final p = center + Offset(math.cos(ao) * r, math.sin(ao) * r);
+          if (i == 0) { path.moveTo(p.dx, p.dy); } else { path.lineTo(p.dx, p.dy); }
+        }
+        for (var i = 32; i >= 0; i--) {
+          final t = i / 32;
+          final ai = -start - t * (2 * math.pi - 2 * start);
+          final p = innerC + Offset(math.cos(ai) * innerR, math.sin(ai) * innerR);
+          path.lineTo(p.dx, p.dy);
+        }
+        path.close();
+        canvas.drawPath(path, fill(sun));
+      }
+    }
+
+    void drawCloud(Offset center, double w, Color col) {
+      final h = w * 0.52;
+      canvas.drawCircle(center + Offset(-w * 0.24, h * 0.12), h * 0.52, fill(col));
+      canvas.drawCircle(center + Offset(w * 0.05, -h * 0.22), h * 0.68, fill(col));
+      canvas.drawCircle(center + Offset(w * 0.30, h * 0.14), h * 0.46, fill(col));
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(
+              Rect.fromLTRB(center.dx - w * 0.48, center.dy + h * 0.05,
+                  center.dx + w * 0.48, center.dy + h * 0.48),
+              Radius.circular(h * 0.3)),
+          fill(col));
+    }
+
+    switch (_cond) {
+      case 'clear':
+        drawSun(c, 13 * u);
+      case 'partly':
+        drawSun(c + Offset(-9 * u, -9 * u), 8 * u);
+        drawCloud(c + Offset(4 * u, 8 * u), 34 * u, cloud);
+      case 'fog':
+        drawCloud(c + Offset(0, -8 * u), 36 * u, cloud);
+        for (var i = 0; i < 3; i++) {
+          final y = c.dy + (8 + i * 7) * u;
+          canvas.drawLine(Offset(c.dx - 15 * u, y),
+              Offset(c.dx + 15 * u, y), stroke(cloudDark, 2.4));
+        }
+      case 'drizzle' || 'rain':
+        drawCloud(c + Offset(0, -9 * u), 38 * u, cloudDark);
+        final drops = _cond == 'drizzle' ? 3 : 4;
+        for (var i = 0; i < drops; i++) {
+          final x = c.dx + (-13.5 + i * 9) * u;
+          canvas.drawLine(Offset(x, c.dy + 9 * u),
+              Offset(x - 3 * u, c.dy + 19 * u), stroke(rain, 2.4));
+        }
+      case 'snow':
+        drawCloud(c + Offset(0, -9 * u), 38 * u, cloud);
+        for (var i = 0; i < 3; i++) {
+          final center = Offset(c.dx + (-12 + i * 12) * u, c.dy + 14 * u);
+          for (var k = 0; k < 3; k++) {
+            final a = k * math.pi / 3;
+            final dir = Offset(math.cos(a), math.sin(a)) * 4.5 * u;
+            canvas.drawLine(center - dir, center + dir, stroke(rain, 1.8));
+          }
+        }
+      case 'storm':
+        drawCloud(c + Offset(0, -10 * u), 40 * u, cloudDark);
+        final bolt = Path()
+          ..moveTo(c.dx + 3 * u, c.dy + 4 * u)
+          ..lineTo(c.dx - 5 * u, c.dy + 15 * u)
+          ..lineTo(c.dx + 0.5 * u, c.dy + 15 * u)
+          ..lineTo(c.dx - 3 * u, c.dy + 24 * u)
+          ..lineTo(c.dx + 7 * u, c.dy + 11 * u)
+          ..lineTo(c.dx + 1.5 * u, c.dy + 11 * u)
+          ..close();
+        canvas.drawPath(bolt, fill(sun));
+      default: // cloudy
+        drawCloud(c, 40 * u, cloud);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WeatherIconPainter old) =>
+      old.code != code || old.isDay != isDay;
+}
 
 /// Homestead gauges, identical mapping/colours to the full app:
 /// 14 rounded segments, gap 3, track #2A3245.
