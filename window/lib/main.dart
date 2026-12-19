@@ -2353,7 +2353,7 @@ class _PicketPageState extends State<PicketPage>
                 ...rows,
               ]),
         );
-    String num(Object? v, [int digits = 0]) => v is num
+    String fmtNum(Object? v, [int digits = 0]) => v is num
         ? v.toStringAsFixed(digits)
         : '—';
     if (data is! Map) {
@@ -2373,11 +2373,11 @@ class _PicketPageState extends State<PicketPage>
     if (weather is Map) {
       final w = asJson(weather);
       rows.add(section('Weather', <Widget>[
-        line('${num(w['temp_f'])}°F  feels ${num(w['feels_f'])}°F',
+        line('${fmtNum(w['temp_f'])}°F  feels ${fmtNum(w['feels_f'])}°F',
             bold: true, size: 20),
-        line('${asString(w['place'])} · H ${num(w['high_f'])}° '
-            'L ${num(w['low_f'])}° · humidity ${num(w['humidity'])}% · '
-            'wind ${num(w['wind_mph'])} mph'),
+        line('${asString(w['place'])} · H ${fmtNum(w['high_f'])}° '
+            'L ${fmtNum(w['low_f'])}° · humidity ${fmtNum(w['humidity'])}% · '
+            'wind ${fmtNum(w['wind_mph'])} mph'),
       ]));
     }
     final thermo = d['thermostat'];
@@ -2386,11 +2386,11 @@ class _PicketPageState extends State<PicketPage>
       final target = t['heat_setpoint_f'] ?? t['cool_setpoint_f'] ??
           t['target_f'];
       rows.add(section('Thermostat', <Widget>[
-        line('${num(t['temp_f'], 1)}°F inside'
-            '${target != null ? ' · set ${num(target)}°F' : ''}',
+        line('${fmtNum(t['temp_f'], 1)}°F inside'
+            '${target != null ? ' · set ${fmtNum(target)}°F' : ''}',
             bold: true, size: 18),
         line('${asString(t['name'], 'Thermostat')}'
-            '${t['humidity'] != null ? ' · humidity ${num(t['humidity'])}%' : ''}'
+            '${t['humidity'] != null ? ' · humidity ${fmtNum(t['humidity'])}%' : ''}'
             '${t['operation'] != null ? ' · ${t['operation']}' : ''}'),
       ]));
     }
@@ -2407,10 +2407,10 @@ class _PicketPageState extends State<PicketPage>
       ];
       rows.add(section('Car', <Widget>[
         line('${asString(c['name'], 'Car')} · '
-            '${num(c['battery_voltage'], 1)}V', bold: true, size: 18),
+            '${fmtNum(c['battery_voltage'], 1)}V', bold: true, size: 18),
         if (flags.isNotEmpty) line(flags.join(' · ')),
         if (c['cabin_temp_f'] != null)
-          line('Cabin ${num(c['cabin_temp_f'])}°F'),
+          line('Cabin ${fmtNum(c['cabin_temp_f'])}°F'),
       ]));
     }
     final cameras = asList(d['cameras']);
