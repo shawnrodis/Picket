@@ -643,8 +643,23 @@ class WheelChase {
   double velocity = 0;
   bool settled = false;
 
-  /// Natural frequency (rad/s). 26 settles a notch in ~160 ms.
-  static const double omega = 26;
+  /// Natural frequency (rad/s). 38 settles a notch in ~120 ms —
+  /// the old 26 read as heavy/laggy next to egui's 55 ms chase.
+  static const double omega = 38;
+
+  /// Move the target by [delta], feeding part of the step into
+  /// velocity immediately. egui's exponential chase starts at full
+  /// velocity (delta/tau); a pure spring starts at zero and feels
+  /// like it is wading. Half the step as feed-forward keeps the
+  /// instant response without the per-tick kick discontinuity.
+  void retarget(double delta, double maxOffset) {
+    final old = target;
+    target = (target + delta).clamp(0.0, maxOffset).toDouble();
+    velocity = (velocity + (target - old) * omega * 0.5)
+        .clamp(-4500.0, 4500.0)
+        .toDouble();
+    settled = false;
+  }
 
   /// Advance [current] by [dt] seconds; returns the new offset.
   /// Sets [settled] when close enough to snap exactly to target.
@@ -663,6 +678,241 @@ class WheelChase {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Items surface: one CustomPaint, no widget per icon.
+//
+// The grid used to be a GridView of ~100 cells, each with its own
+// RepaintBoundary layer, GestureDetector and Draggable. At 165 Hz
+// the frame budget is 6 ms; compositing 70+ visible layers (image +
+// text each, batching broken at every layer boundary) plus sliver
+// layout over a 100000px cacheExtent blew it, so scrolling stepped
+// while the native clip-reveal opening animation glided. egui was
+// butter because it drew every icon+label into one surface per
+// frame. This does the same: one painter, precached ui.Images,
+// cached label paragraphs, manual hit-testing. A scroll frame is
+// now: spring step -> offset notifier -> repaint one layer.
+// ---------------------------------------------------------------------------
+
+int picketCols(double width, double cellWidth) =>
+    math.max(1, ((width - 12 + 2) / (cellWidth + 2)).floor());
+
+double picketCellW(double width, double cellWidth) {
+  final cols = picketCols(width, cellWidth);
+  return (width - 12 - (cols - 1) * 2) / cols;
+}
+
+class _ItemsPainter extends CustomPainter {
+  _ItemsPainter({
+    required Listenable repaint,
+    required this.items,
+    required this.offset,
+    required this.selected,
+    required this.hoverIndex,
+    required this.dragPos,
+    required this.dragItem,
+    required this.images,
+    required this.labels,
+    required this.iconSize,
+    required this.cellWidth,
+    required this.cellHeight,
+    required this.rowHeight,
+    required this.showTitles,
+    required this.listView,
+    required this.showScrollbar,
+    required this.maxOffset,
+  }) : super(repaint: repaint);
+
+  final List<Json> items;
+  final ValueNotifier<double> offset;
+  final ValueNotifier<String?> selected;
+  final ValueNotifier<int> hoverIndex;
+  final ValueNotifier<Offset?> dragPos;
+  final Json? Function() dragItem;
+  final Map<String, ui.Image> images;
+  final Map<String, TextPainter> labels;
+  final double iconSize;
+  final double cellWidth;
+  final double cellHeight;
+  final double rowHeight;
+  final bool showTitles;
+  final bool listView;
+  final bool showScrollbar;
+  final double maxOffset;
+
+  TextPainter _label(String name, double width, double fontSize,
+      int maxLines) {
+    final key = '$name|${width.round()}|$fontSize|$maxLines';
+    return labels.putIfAbsent(key, () {
+      if (labels.length > 2000) labels.clear();
+      return TextPainter(
+        text: TextSpan(
+          text: name,
+          style: TextStyle(
+            fontSize: fontSize,
+            height: 1.15,
+            color: Colors.white,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: maxLines,
+        ellipsis: '…',
+        textAlign: maxLines == 1 ? TextAlign.left : TextAlign.center,
+      )..layout(minWidth: 0, maxWidth: width);
+    });
+  }
+
+  void _icon(Canvas canvas, Json item, Rect dst, [double alpha = 1]) {
+    final image = images[asString(item['icon'])];
+    if (image != null) {
+      canvas.drawImageRect(
+        image,
+        Rect.fromLTWH(
+            0, 0, image.width.toDouble(), image.height.toDouble()),
+        dst,
+        Paint()
+          ..filterQuality = FilterQuality.low
+          ..color = Color.fromRGBO(255, 255, 255, alpha),
+      );
+      return;
+    }
+    // Fallback while decoding / no icon: simple folder/file block.
+    final isDir = asBool(item['is_dir'], false);
+    final paint = Paint()
+      ..color = (isDir
+              ? const Color.fromRGBO(255, 200, 87, 1)
+              : const Color.fromRGBO(190, 190, 205, 1))
+          .withValues(alpha: alpha);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+          dst.deflate(dst.width * 0.12), const Radius.circular(4)),
+      paint,
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.clipRect(Offset.zero & size);
+    final off = offset.value.clamp(0.0, math.max(0.0, maxOffset));
+    final sel = selected.value;
+    final hover = hoverIndex.value;
+    final fillSel = Paint()..color = kAccent.withValues(alpha: 0.35);
+    final fillHover = Paint()
+      ..color = Colors.white.withValues(alpha: 0.07);
+    final borderSel = Paint()
+      ..color = kAccent.withValues(alpha: 0.8)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+
+    if (listView) {
+      final rowIcon = (iconSize * 0.6).clamp(18, 36).toDouble();
+      final first = math.max(0, ((off - 6) / rowHeight).floor());
+      final last = math.min(
+          items.length - 1, ((off + size.height) / rowHeight).ceil());
+      for (var i = first; i <= last; i++) {
+        final item = items[i];
+        final y = 6 + i * rowHeight - off;
+        final rect = Rect.fromLTWH(6, y, size.width - 12, rowHeight);
+        if (asString(item['path']) == sel) {
+          canvas.drawRRect(
+              RRect.fromRectAndRadius(rect, const Radius.circular(6)),
+              fillSel);
+        } else if (i == hover) {
+          canvas.drawRRect(
+              RRect.fromRectAndRadius(rect, const Radius.circular(6)),
+              fillHover);
+        }
+        _icon(
+            canvas,
+            item,
+            Rect.fromLTWH(14, y + (rowHeight - rowIcon) / 2, rowIcon,
+                rowIcon));
+        final tp = _label(asString(item['name']),
+            size.width - 14 - rowIcon - 24, 13, 1);
+        tp.paint(canvas,
+            Offset(14 + rowIcon + 10, y + (rowHeight - tp.height) / 2));
+      }
+    } else {
+      final cols = picketCols(size.width, cellWidth);
+      final cw = picketCellW(size.width, cellWidth);
+      final pitchY = cellHeight + 2;
+      final firstRow = math.max(0, ((off - 6) / pitchY).floor());
+      final lastRow =
+          ((off + size.height) / pitchY).ceil();
+      for (var row = firstRow; row <= lastRow; row++) {
+        for (var col = 0; col < cols; col++) {
+          final i = row * cols + col;
+          if (i >= items.length) break;
+          final item = items[i];
+          final x = 6 + col * (cw + 2);
+          final y = 6 + row * pitchY - off;
+          final rect = Rect.fromLTWH(x + 2, y + 2, cw - 4, cellHeight - 4);
+          if (asString(item['path']) == sel) {
+            final rr =
+                RRect.fromRectAndRadius(rect, const Radius.circular(8));
+            canvas.drawRRect(rr, fillSel);
+            canvas.drawRRect(rr, borderSel);
+          } else if (i == hover) {
+            canvas.drawRRect(
+                RRect.fromRectAndRadius(rect, const Radius.circular(8)),
+                fillHover);
+          }
+          _icon(
+              canvas,
+              item,
+              Rect.fromLTWH(x + (cw - iconSize) / 2, y + 8, iconSize,
+                  iconSize));
+          if (showTitles) {
+            final tp = _label(asString(item['name']), cw - 8, 11, 2);
+            tp.paint(canvas,
+                Offset(x + (cw - tp.width) / 2, y + 8 + iconSize + 4));
+          }
+        }
+      }
+    }
+
+    // Dragged icon rides the cursor.
+    final dp = dragPos.value;
+    final di = dragItem();
+    if (dp != null && di != null) {
+      _icon(
+          canvas,
+          di,
+          Rect.fromLTWH(dp.dx - iconSize / 2, dp.dy - iconSize / 2,
+              iconSize, iconSize),
+          0.85);
+      if (showTitles) {
+        final tp = _label(asString(di['name']), cellWidth - 8, 11, 2);
+        tp.paint(
+            canvas,
+            Offset(dp.dx - tp.width / 2,
+                dp.dy + iconSize / 2 + 4));
+      }
+    }
+
+    if (showScrollbar && maxOffset > 0) {
+      final thumbH =
+          math.max(36.0, size.height * size.height / (size.height + maxOffset));
+      final thumbY = (size.height - thumbH) * (off / maxOffset);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+            Rect.fromLTWH(size.width - 9, thumbY + 2, 6, thumbH - 4),
+            const Radius.circular(3)),
+        Paint()..color = Colors.white.withValues(alpha: 0.35),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ItemsPainter old) =>
+      !identical(items, old.items) ||
+      iconSize != old.iconSize ||
+      showTitles != old.showTitles ||
+      listView != old.listView ||
+      showScrollbar != old.showScrollbar ||
+      maxOffset != old.maxOffset;
+}
+
 class PicketPage extends StatefulWidget {
   const PicketPage({super.key, required this.host, required this.state});
 
@@ -675,7 +925,28 @@ class PicketPage extends StatefulWidget {
 
 class _PicketPageState extends State<PicketPage>
     with TickerProviderStateMixin {
-  final ScrollController _scroll = ScrollController();
+  // Scroll state for the custom-painted items surface. The offset
+  // is a notifier feeding the painter directly: a scroll frame
+  // rebuilds no widgets and lays out nothing.
+  final ValueNotifier<double> _offset = ValueNotifier<double>(0);
+  final ValueNotifier<int> _paintVersion = ValueNotifier<int>(0);
+  final ValueNotifier<int> _hoverIndex = ValueNotifier<int>(-1);
+  final ValueNotifier<Offset?> _dragPos = ValueNotifier<Offset?>(null);
+  final Map<String, ui.Image> _iconImages = <String, ui.Image>{};
+  final Map<String, TextPainter> _labelPainters =
+      <String, TextPainter>{};
+  Size _viewportSize = Size.zero;
+  double _maxOffset = 0;
+  Json? _dragItem;
+  Offset? _ptrDown;
+  int? _ptrId;
+  PointerDeviceKind? _ptrKind;
+  int _ptrIndex = -1;
+  bool _ptrScrolling = false;
+  bool _ptrDraggingIcon = false;
+  bool _ptrScrollbar = false;
+  double _ptrStartOffset = 0;
+  VelocityTracker? _velocityTracker;
   final FocusNode _focus = FocusNode();
   final TextEditingController _filter = TextEditingController();
 
@@ -781,7 +1052,13 @@ class _PicketPageState extends State<PicketPage>
     _chaseTicker?.dispose();
     _heightAnim?.dispose();
     _selected.dispose();
-    _scroll.dispose();
+    _offset.dispose();
+    _paintVersion.dispose();
+    _hoverIndex.dispose();
+    _dragPos.dispose();
+    for (final image in _iconImages.values) {
+      image.dispose();
+    }
     _focus.dispose();
     _filter.dispose();
     kWindowChannel.setMethodCallHandler(null);
@@ -1247,42 +1524,23 @@ class _PicketPageState extends State<PicketPage>
       asDouble(_fence['icon_size'], asDouble(_style['icon_size'], 40))
           .clamp(16, 96).toDouble();
   bool get _showTitles => asBool(_style['show_titles'], true);
+  bool get _listView => asBool(_fence['list_view'], false);
   double get _cellWidth => _iconSize + 36;
   double get _cellHeight => _iconSize + (_showTitles ? 48 : 14);
   double get _rowHeight => math.max(30.0, _iconSize * 0.75 + 8);
 
-  Widget _itemIcon(Json item, double size) {
-    final iconPath = asString(item['icon']);
-    final isDir = asBool(item['is_dir'], false);
-    Widget fallback() => Icon(
-          isDir ? Icons.folder : Icons.insert_drive_file_outlined,
-          size: size,
-          color: isDir
-              ? const Color.fromRGBO(255, 200, 87, 1)
-              : const Color.fromRGBO(190, 190, 205, 1),
-        );
-    if (iconPath.isEmpty) return fallback();
-    // Decode at display size x DPR, not native icon size, and keep
-    // the old frame while a new icon loads: no decode jank mid-scroll.
-    final dpr = ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
-    final decode = math.max(1, (size * dpr).round());
-    return Image.file(
-      File(iconPath),
-      width: size,
-      height: size,
-      fit: BoxFit.contain,
-      cacheWidth: decode,
-      cacheHeight: decode,
-      filterQuality: FilterQuality.low,
-      gaplessPlayback: true,
-      errorBuilder: (BuildContext c, Object e, StackTrace? s) => fallback(),
-    );
+  double _contentHeight(int count, double width) {
+    if (count == 0) return 0;
+    if (_listView) return 12 + count * _rowHeight;
+    final cols = picketCols(width, _cellWidth);
+    final rows = (count + cols - 1) ~/ cols;
+    return 12 + rows * (_cellHeight + 2) - 2;
   }
 
-  /// Decode every icon up front, in small chunks between frames, so
-  /// rows entering the viewport mid-scroll never pay file-read +
-  /// decode on the scroll frame. That decode-on-entry was a prime
-  /// stutter source in a 100-icon picket.
+  /// Decode every icon up front into ui.Images the painter draws
+  /// directly, in small chunks between frames, so rows entering the
+  /// viewport mid-scroll never pay file-read + decode on the scroll
+  /// frame.
   void _precacheIcons() {
     if (!mounted) return;
     final dpr = ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
@@ -1296,25 +1554,36 @@ class _PicketPageState extends State<PicketPage>
     if (signature == _precachedIcons) return;
     _precachedIcons = signature;
     unawaited(() async {
-      for (var i = 0; i < paths.length; i += 12) {
+      for (var i = 0; i < paths.length; i += 8) {
         if (!mounted || signature != _precachedIcons) return;
         await Future.wait(<Future<void>>[
-          for (final path in paths.skip(i).take(12))
-            precacheImage(
-              ResizeImage(FileImage(File(path)),
-                  width: decode, height: decode),
-              context,
-            ).catchError((Object _) {}),
+          for (final path in paths.skip(i).take(8))
+            () async {
+              try {
+                final bytes = await File(path).readAsBytes();
+                final codec = await ui.instantiateImageCodec(bytes,
+                    targetWidth: decode, targetHeight: decode);
+                final frame = await codec.getNextFrame();
+                codec.dispose();
+                if (!mounted || signature != _precachedIcons) {
+                  frame.image.dispose();
+                  return;
+                }
+                _iconImages[path]?.dispose();
+                _iconImages[path] = frame.image;
+                _paintVersion.value++;
+              } catch (_) {
+                // Missing/corrupt icon: painter draws the fallback.
+              }
+            }(),
         ]);
-        // Yield between chunks: precaching must never become the
-        // jank it exists to prevent.
-        await Future<void>.delayed(const Duration(milliseconds: 16));
+        await Future<void>.delayed(const Duration(milliseconds: 8));
       }
     }());
   }
 
   void _select(String path) {
-    _selectedPath = path; // notifier: only affected cells rebuild
+    _selectedPath = path;
     _focus.requestFocus();
   }
 
@@ -1339,174 +1608,152 @@ class _PicketPageState extends State<PicketPage>
     }
   }
 
-  Widget _draggableItem(Json item, Widget child) {
-    final path = asString(item['path']);
-    return Draggable<String>(
-      data: path,
-      feedback: Material(
-        color: Colors.transparent,
-        child: Opacity(
-          opacity: 0.85,
-          child: SizedBox(
-            width: _cellWidth,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                _itemIcon(item, _iconSize),
-                if (_showTitles)
-                  Text(
-                    asString(item['name']),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 11, color: Colors.white),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
-      childWhenDragging: Opacity(opacity: 0.4, child: child),
-      onDragEnd: (DraggableDetails details) {
-        // details.offset is the feedback's top-left in window coordinates;
-        // approximate the cursor as its center and report global screen
-        // coordinates for the host's drop targeting.
-        final fenceX = _knownX ?? asDouble(_fence['x'], 0);
-        final fenceY = _knownY ?? asDouble(_fence['y'], 0);
-        _send(<String, dynamic>{
-          'type': 'dropItem',
-          'path': path,
-          'cursorX': fenceX + details.offset.dx + _cellWidth / 2,
-          'cursorY': fenceY + details.offset.dy + _cellHeight / 2,
-        });
-      },
-      child: child,
-    );
+  int _indexAt(Offset pos, List<Json> items) {
+    if (_listView) {
+      final i = ((pos.dy - 6 + _offset.value) / _rowHeight).floor();
+      return (i >= 0 && i < items.length) ? i : -1;
+    }
+    final width = _viewportSize.width;
+    final cols = picketCols(width, _cellWidth);
+    final cw = picketCellW(width, _cellWidth);
+    final col = ((pos.dx - 6) / (cw + 2)).floor();
+    final row = ((pos.dy - 6 + _offset.value) / (_cellHeight + 2)).floor();
+    if (col < 0 || col >= cols || row < 0) return -1;
+    final i = row * cols + col;
+    return i < items.length ? i : -1;
   }
 
-  Widget _itemCell(Json item) {
-    final path = asString(item['path']);
-    return ValueListenableBuilder<String?>(
-      valueListenable: _selected,
-      builder: (BuildContext c, String? sel, Widget? _) =>
-          RepaintBoundary(child: _itemCellBody(item, path, sel == path)),
-    );
+  double get _thumbHeight => _maxOffset <= 0
+      ? _viewportSize.height
+      : math.max(
+          36.0,
+          _viewportSize.height *
+              _viewportSize.height /
+              (_viewportSize.height + _maxOffset));
+
+  void _scrollbarTo(double dy) {
+    final travel = _viewportSize.height - _thumbHeight;
+    if (travel <= 0) return;
+    _stopChase();
+    _offset.value =
+        ((dy - _thumbHeight / 2) / travel * _maxOffset)
+            .clamp(0.0, _maxOffset)
+            .toDouble();
   }
 
-  Widget _itemCellBody(Json item, String path, bool selected) {
-    final cell = Container(
-      margin: const EdgeInsets.all(2),
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-      decoration: BoxDecoration(
-        color: selected ? kAccent.withValues(alpha: 0.35) : Colors.transparent,
-        borderRadius: BorderRadius.circular(8),
-        border: selected
-            ? Border.all(color: kAccent.withValues(alpha: 0.8))
-            : null,
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.start,
-        children: <Widget>[
-          _itemIcon(item, _iconSize),
-          if (_showTitles) ...<Widget>[
-            const SizedBox(height: 4),
-            Text(
-              asString(item['name']),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              // No text shadow: a blur per label re-rasters at
-              // fractional scroll offsets; white on frosted
-              // black reads fine without it.
-              style: const TextStyle(
-                fontSize: 11,
-                height: 1.15,
-                color: Colors.white,
-              ),
-            ),
-          ],
-        ],
-      ),
-    );
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      // Select on pointer-down, open on a manual double-click:
-      // GestureDetector's onTap waits out the double-tap timeout
-      // (~300 ms) when onDoubleTap is also registered.
-      onTapDown: (TapDownDetails d) => _itemTapDown(path),
-      onSecondaryTapDown: (TapDownDetails d) {
-        _select(path);
-        _menuAnchor = d.globalPosition;
-        unawaited(_showMenu());
-      },
-      child: _draggableItem(item, cell),
-    );
+  void _ptrReset() {
+    _ptrDown = null;
+    _ptrId = null;
+    _ptrKind = null;
+    _ptrIndex = -1;
+    _ptrScrolling = false;
+    _ptrDraggingIcon = false;
+    _ptrScrollbar = false;
+    _velocityTracker = null;
+    _dragItem = null;
+    _dragPos.value = null;
   }
 
-  Widget _itemRow(Json item) {
-    final path = asString(item['path']);
-    return ValueListenableBuilder<String?>(
-      valueListenable: _selected,
-      builder: (BuildContext c, String? sel, Widget? _) =>
-          RepaintBoundary(child: _itemRowBody(item, path, sel == path)),
-    );
+  void _onItemsDown(PointerDownEvent e, List<Json> items) {
+    if (e.buttons == 2) {
+      final i = _indexAt(e.localPosition, items);
+      if (i >= 0) _select(asString(items[i]['path']));
+      _menuAnchor = e.position;
+      unawaited(_showMenu());
+      return;
+    }
+    if (e.buttons != 1) return;
+    _stopChase();
+    _ptrDown = e.localPosition;
+    _ptrId = e.pointer;
+    _ptrKind = e.kind;
+    _ptrStartOffset = _offset.value;
+    _velocityTracker = VelocityTracker.withKind(e.kind)
+      ..addPosition(e.timeStamp, e.localPosition);
+    if (_maxOffset > 0 && e.localPosition.dx > _viewportSize.width - 24) {
+      _ptrScrollbar = true;
+      _scrollbarTo(e.localPosition.dy);
+      return;
+    }
+    _ptrIndex = _indexAt(e.localPosition, items);
+    if (_ptrIndex >= 0) {
+      _itemTapDown(asString(items[_ptrIndex]['path']));
+    }
   }
 
-  Widget _itemRowBody(Json item, String path, bool selected) {
-    final iconSize = (_iconSize * 0.6).clamp(18, 36).toDouble();
-    final row = Container(
-      height: _rowHeight,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      decoration: BoxDecoration(
-        color: selected ? kAccent.withValues(alpha: 0.35) : Colors.transparent,
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Row(
-        children: <Widget>[
-          _itemIcon(item, iconSize),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              asString(item['name']),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 13, color: Colors.white),
-            ),
-          ),
-        ],
-      ),
-    );
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      // Select on pointer-down, open on a manual double-click:
-      // GestureDetector's onTap waits out the double-tap timeout
-      // (~300 ms) when onDoubleTap is also registered.
-      onTapDown: (TapDownDetails d) => _itemTapDown(path),
-      onSecondaryTapDown: (TapDownDetails d) {
-        _select(path);
-        _menuAnchor = d.globalPosition;
-        unawaited(_showMenu());
-      },
-      child: _draggableItem(item, row),
-    );
+  void _onItemsMove(PointerMoveEvent e, List<Json> items) {
+    if (_ptrDown == null || e.pointer != _ptrId) return;
+    _velocityTracker?.addPosition(e.timeStamp, e.localPosition);
+    if (_ptrScrollbar) {
+      _scrollbarTo(e.localPosition.dy);
+      return;
+    }
+    final delta = e.localPosition - _ptrDown!;
+    if (!_ptrScrolling && !_ptrDraggingIcon) {
+      final touch = _ptrKind == PointerDeviceKind.touch ||
+          _ptrKind == PointerDeviceKind.stylus;
+      if (touch) {
+        // Vertical drag scrolls (app-drawer feel); horizontal drag
+        // pulls the icon out.
+        if (delta.distance > 12) {
+          if (delta.dy.abs() >= delta.dx.abs()) {
+            _ptrScrolling = true;
+          } else if (_ptrIndex >= 0) {
+            _ptrDraggingIcon = true;
+          }
+        }
+      } else if (delta.distance > 6 && _ptrIndex >= 0) {
+        _ptrDraggingIcon = true;
+      }
+    }
+    if (_ptrScrolling) {
+      _offset.value = (_ptrStartOffset - delta.dy)
+          .clamp(0.0, _maxOffset)
+          .toDouble();
+    } else if (_ptrDraggingIcon && _ptrIndex >= 0) {
+      _dragItem = items[_ptrIndex];
+      _dragPos.value = e.localPosition;
+    }
+  }
+
+  void _onItemsUp(PointerUpEvent e, List<Json> items) {
+    if (e.pointer != _ptrId) return;
+    if (_ptrDraggingIcon && _ptrIndex >= 0) {
+      final fenceX = _knownX ?? asDouble(_fence['x'], 0);
+      final fenceY = _knownY ?? asDouble(_fence['y'], 0);
+      _send(<String, dynamic>{
+        'type': 'dropItem',
+        'path': asString(items[_ptrIndex]['path']),
+        'cursorX': fenceX + e.position.dx,
+        'cursorY': fenceY + e.position.dy,
+      });
+    } else if (_ptrScrolling) {
+      // Fling: finger velocity carries into the spring.
+      final vel =
+          _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0;
+      if (vel.abs() > 60) {
+        _chase = WheelChase(
+            (_offset.value - vel * 0.35).clamp(0.0, _maxOffset).toDouble())
+          ..velocity = (-vel).clamp(-4500.0, 4500.0).toDouble();
+        _startChase();
+      }
+    }
+    _ptrReset();
   }
 
   void _chaseTick(Duration elapsed) {
-    if (!_scroll.hasClients || _chase == null) {
+    if (_chase == null) {
       _stopChase();
       return;
     }
-    final position = _scroll.position;
-    _chase!.target = _chase!.target
-        .clamp(position.minScrollExtent, position.maxScrollExtent)
-        .toDouble();
+    _chase!.target = _chase!.target.clamp(0.0, _maxOffset).toDouble();
     final last = _lastChaseTick;
     _lastChaseTick = elapsed;
     // First tick after (re)start: assume one 165 Hz frame.
     final dt = last == null
         ? 1 / 165
         : ((elapsed - last).inMicroseconds / 1e6).clamp(1 / 480, 0.05);
-    position.jumpTo(_chase!.step(position.pixels, dt.toDouble()));
+    _offset.value = _chase!.step(_offset.value, dt.toDouble());
     if (_chase!.settled) _stopChase();
   }
 
@@ -1524,50 +1771,35 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _onPointerSignal(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent || !_scroll.hasClients) return;
-    // Claim the wheel event so the Scrollable does not also scroll.
-    // High-res wheels send many small deltas: accumulate them into
-    // the target as-is, never round or restart an animation.
+    if (event is! PointerScrollEvent) return;
+    // Claim the wheel event. High-res wheels send many small
+    // deltas: accumulate them into the target as-is (x1.1 so one
+    // notch travels ~1.3 rows like egui/Explorer), never round.
     GestureBinding.instance.pointerSignalResolver.register(event, (e) {
-      if (e is! PointerScrollEvent || !_scroll.hasClients) return;
-      final position = _scroll.position;
-      final base = _chase?.target ?? position.pixels;
-      final target = (base + e.scrollDelta.dy)
-          .clamp(position.minScrollExtent, position.maxScrollExtent)
-          .toDouble();
-      // Retarget the running spring: velocity carries over, so
-      // back-to-back ticks accelerate smoothly instead of kicking.
+      if (e is! PointerScrollEvent) return;
+      final delta = e.scrollDelta.dy * 1.1;
       if (_chase == null) {
-        _chase = WheelChase(target);
+        _chase = WheelChase(_offset.value)..retarget(delta, _maxOffset);
       } else {
-        _chase!.target = target;
-        _chase!.settled = false;
+        _chase!.retarget(delta, _maxOffset);
       }
       _startChase();
     });
   }
 
   void _scrollToIndex(int index) {
-    if (!_scroll.hasClients) return;
-    final listView = asBool(_fence['list_view'], false);
     double target;
-    if (listView) {
+    if (_listView) {
       target = index * _rowHeight;
     } else {
-      final cols = math.max(1, (_gridWidth / _cellWidth).floor());
-      target = (index ~/ cols) * _cellHeight;
+      final cols = picketCols(_viewportSize.width, _cellWidth);
+      target = (index ~/ cols) * (_cellHeight + 2);
     }
-    final position = _scroll.position;
-    // Keep the item comfortably inside the viewport rather than flush top.
-    target = (target - _cellHeight)
-        .clamp(position.minScrollExtent, position.maxScrollExtent)
-        .toDouble();
+    target = (target - _cellHeight).clamp(0.0, _maxOffset).toDouble();
     if (_chase == null) {
-      _chase = WheelChase(target);
-    } else {
-      _chase!.target = target;
-      _chase!.settled = false;
+      _chase = WheelChase(_offset.value);
     }
+    _chase!.retarget(target - _chase!.target, _maxOffset);
     _startChase();
   }
 
@@ -1588,10 +1820,8 @@ class _PicketPageState extends State<PicketPage>
       }
       return KeyEventResult.ignored;
     }
-    final listView = asBool(_fence['list_view'], false);
-    final cols = listView
-        ? 1
-        : math.max(1, (_gridWidth / _cellWidth).floor());
+    final cols =
+        _listView ? 1 : picketCols(_viewportSize.width, _cellWidth);
     int? move;
     if (event.logicalKey == LogicalKeyboardKey.arrowRight) move = 1;
     if (event.logicalKey == LogicalKeyboardKey.arrowLeft) move = -1;
@@ -1629,77 +1859,70 @@ class _PicketPageState extends State<PicketPage>
 
   Widget _itemsView() {
     final items = _items.map(asJson).toList();
-    final listView = asBool(_fence['list_view'], false);
-    final hideScrollbars = asBool(_style['hide_scrollbars'], true);
-    Widget scrollable;
     if (items.isEmpty) {
-      scrollable = const Center(
+      return const Center(
         child: Text(
           'Drop icons here',
           style: TextStyle(color: Color.fromRGBO(170, 170, 185, 1), fontSize: 12),
         ),
       );
-    } else if (listView) {
-      scrollable = ListView.builder(
-        controller: _scroll,
-        physics: const ClampingScrollPhysics(
-          parent: AlwaysScrollableScrollPhysics(),
-        ),
-        // Normal pickets build every cell once up front (layout is
-        // cheap; building rows mid-scroll is not). Huge portal
-        // folders keep a bounded cache.
-        cacheExtent: items.length <= 400 ? 100000 : 1200,
-        addAutomaticKeepAlives: false,
-        // Cells carry their own RepaintBoundary; the sliver default
-        // would wrap a second layer around every cell.
-        addRepaintBoundaries: false,
-        addSemanticIndexes: false,
-        padding: const EdgeInsets.all(6),
-        itemCount: items.length,
-        itemExtent: _rowHeight,
-        itemBuilder: (BuildContext c, int i) => _itemRow(items[i]),
-      );
-    } else {
-      scrollable = LayoutBuilder(
-        builder: (BuildContext c, BoxConstraints constraints) {
-          _gridWidth = constraints.maxWidth - 12;
-          return GridView.builder(
-            controller: _scroll,
-            physics: const ClampingScrollPhysics(
-              parent: AlwaysScrollableScrollPhysics(),
-            ),
-            cacheExtent: items.length <= 400 ? 100000 : 1200,
-            addAutomaticKeepAlives: false,
-            addRepaintBoundaries: false,
-            addSemanticIndexes: false,
-            padding: const EdgeInsets.all(6),
-            gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: _cellWidth,
-              mainAxisExtent: _cellHeight,
-              crossAxisSpacing: 2,
-              mainAxisSpacing: 2,
-            ),
-            itemCount: items.length,
-            itemBuilder: (BuildContext c, int i) => _itemCell(items[i]),
-          );
-        },
-      );
     }
-    if (items.isEmpty) return scrollable;
-    return Listener(
-      onPointerSignal: _onPointerSignal,
-      onPointerDown: (PointerDownEvent e) {
-        if (e.kind == PointerDeviceKind.touch ||
-            e.kind == PointerDeviceKind.mouse) {
-          _stopChase();
-        }
+    final hideScrollbars = asBool(_style['hide_scrollbars'], true);
+    return LayoutBuilder(
+      builder: (BuildContext c, BoxConstraints constraints) {
+        _viewportSize = constraints.biggest;
+        _gridWidth = constraints.maxWidth - 12;
+        _maxOffset = math.max(
+            0.0,
+            _contentHeight(items.length, constraints.maxWidth) -
+                constraints.maxHeight);
+        return Listener(
+          onPointerSignal: _onPointerSignal,
+          onPointerDown: (PointerDownEvent e) => _onItemsDown(e, items),
+          onPointerMove: (PointerMoveEvent e) => _onItemsMove(e, items),
+          onPointerUp: (PointerUpEvent e) => _onItemsUp(e, items),
+          onPointerCancel: (_) => _ptrReset(),
+          onPointerHover: (PointerHoverEvent e) {
+            final i = _indexAt(e.localPosition, items);
+            if (i != _hoverIndex.value) _hoverIndex.value = i;
+          },
+          child: MouseRegion(
+            onExit: (_) => _hoverIndex.value = -1,
+            // One layer for the whole grid: scroll frames repaint
+            // this surface only, nothing above it.
+            child: RepaintBoundary(
+              child: CustomPaint(
+                size: Size.infinite,
+                painter: _ItemsPainter(
+                  repaint: Listenable.merge(<Listenable>[
+                    _offset,
+                    _selected,
+                    _hoverIndex,
+                    _dragPos,
+                    _paintVersion,
+                  ]),
+                  items: items,
+                  offset: _offset,
+                  selected: _selected,
+                  hoverIndex: _hoverIndex,
+                  dragPos: _dragPos,
+                  dragItem: () => _dragItem,
+                  images: _iconImages,
+                  labels: _labelPainters,
+                  iconSize: _iconSize,
+                  cellWidth: _cellWidth,
+                  cellHeight: _cellHeight,
+                  rowHeight: _rowHeight,
+                  showTitles: _showTitles,
+                  listView: _listView,
+                  showScrollbar: !hideScrollbars || _hover,
+                  maxOffset: _maxOffset,
+                ),
+              ),
+            ),
+          ),
+        );
       },
-      child: Scrollbar(
-        controller: _scroll,
-        thumbVisibility: !hideScrollbars || _hover,
-        interactive: true,
-        child: scrollable,
-      ),
     );
   }
 

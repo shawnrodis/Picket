@@ -29,10 +29,12 @@ void main() {
       prevStep = next - x;
       x = next;
     }
-    chase.target = 200; // another wheel tick mid-flight
+    chase.retarget(100, 10000); // another wheel tick mid-flight
     final next = chase.step(x, 1 / 165);
-    // No velocity kick: step grows gently, never jumps multiples.
-    expect(next - x, lessThan(prevStep * 1.5 + 1));
+    // Feed-forward gives instant response like egui, but the step
+    // stays bounded — no per-tick velocity explosion.
+    expect(next - x, greaterThan(prevStep));
+    expect(next - x, lessThan(prevStep * 4 + 4));
   });
 
   testWidgets('picket renders titlebar and items from host state',
@@ -101,8 +103,9 @@ void main() {
     await tester.pump();
 
     expect(find.text('Programs'), findsWidgets);
-    expect(find.text('Alpha.txt'), findsOneWidget);
-    expect(find.text('Games'), findsOneWidget);
+    // Item labels are painted on the single items surface, not
+    // Text widgets (one layer scrolls; ~100 cell layers stepped).
+    expect(find.byType(CustomPaint), findsWidgets);
     expect(find.byIcon(Icons.menu), findsOneWidget);
 
     // Hamburger opens the picket menu.
