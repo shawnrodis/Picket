@@ -630,14 +630,12 @@ impl Host {
             self.last_scan = Instant::now();
             self.desktop_items = model::desktop_items();
         }
-        // Per-resolution layout memory. Keyed on the PRIMARY
-        // work area, not the virtual desktop: with a second
-        // (portrait) monitor the virtual size is a bounding box
-        // that changes wildly under Parsec, and scaling pickets
-        // by its ratio distorted them. DPI is 96 in both the
-        // local and Parsec cases — this is a resolution change,
-        // so geometry AND ui scale move by one uniform factor
-        // and title bars/widgets keep their screen fraction.
+        // Resolution changes (Parsec client vs local). Keyed on
+        // the PRIMARY monitor size, not the virtual desktop:
+        // with a second (portrait) monitor the virtual size is a
+        // bounding box that changes wildly under Parsec. Bars
+        // authored edge-to-edge at the reference resolution keep
+        // the same screen fractions at every other resolution.
         if !self.cfg.layout_memory_v2 {
             // Layouts/scales saved by the broken scaling builds
             // restore wrong proportions forever; drop them once
@@ -663,35 +661,30 @@ impl Host {
                 };
             }
             if key != self.last_screen {
-                self.cfg.layouts.insert(self.last_screen.clone(),
-                    self.cfg.fences.clone());
-                self.cfg.layout_scales.insert(
-                    self.last_screen.clone(), self.cfg.ui_scale);
-                if let Some(saved) = self.cfg.layouts.get(&key).cloned() {
-                    self.cfg.fences = saved;
-                    if let Some(scale) = self.cfg.layout_scales.get(&key) {
-                        self.cfg.ui_scale = *scale;
-                    }
-                } else if let Some((ow, oh, odpi)) = parse_screen_key(
+                if let Some((ow, oh, _odpi)) = parse_screen_key(
                     &self.last_screen) {
-                    // One uniform factor (never per-axis: that
-                    // stretched pickets when aspect changed),
-                    // times the DPI ratio for physical size.
-                    let uniform = (sw as f32 / ow).min(sh as f32 / oh);
-                    let dr = dpi / odpi.max(0.25);
-                    let size_factor = uniform * dr;
+                    // Proportions are fractions of the screen:
+                    // bars authored edge-to-edge at the reference
+                    // resolution keep the same x/width fraction
+                    // of the width and y/height fraction of the
+                    // height at every other resolution. Always
+                    // derive from current geometry (never restore
+                    // a per-resolution layout, which drifted from
+                    // the reference proportions), and don't run
+                    // overlap enforcement after: fraction mapping
+                    // preserves non-overlap, enforcement would
+                    // break the fractions.
                     for f in &mut self.cfg.fences {
                         let (x, y, w2, h2) = scale_rect(f.x, f.y, f.w, f.h,
                             ow, oh, sw as f32, sh as f32);
-                        f.x = x; f.y = y;
-                        f.w = (w2 * dr).max(220.0).min(sw as f32);
-                        f.h = (h2 * dr).max(34.0).min(sh as f32);
+                        f.x = x; f.y = y; f.w = w2; f.h = h2;
                     }
-                    self.cfg.ui_scale =
-                        (self.cfg.ui_scale * uniform).clamp(0.5, 3.0);
+                    // Title-bar/UI height keeps its fraction of
+                    // the screen height.
+                    self.cfg.ui_scale = (self.cfg.ui_scale
+                        * (sh as f32 / oh)).clamp(0.4, 3.5);
                 }
                 self.last_screen = key.clone();
-                self.enforce_no_overlap();
                 self.dirty = true;
             }
             if self.cfg.layout_screen != key {
@@ -1908,26 +1901,19 @@ fn migrate(cfg: &mut Config) {
     }
 }
 
-/// Scale a rect between resolutions, anchored to nearest corner.
+/// Map a rect between resolutions by screen fraction, per
+/// axis: x and w keep their fraction of the width, y and h
+/// their fraction of the height. Bars that stretch edge to
+/// edge with certain proportions at the reference resolution
+/// reflect exactly those proportions at any other resolution,
+/// whatever the aspect change. (A single uniform factor broke
+/// this whenever the aspect ratio changed.)
 fn scale_rect(x: f32, y: f32, w: f32, h: f32,
               ow: f32, oh: f32, nw: f32, nh: f32)
     -> (f32, f32, f32, f32) {
     let sx = nw / ow.max(1.0);
     let sy = nh / oh.max(1.0);
-    // Size by the same uniform factor the caller applies to
-    // w/h and ui_scale; per-axis size here made the anchored
-    // position disagree with the actual size.
-    let uniform = sx.min(sy);
-    let w2 = (w * uniform).max(220.0).min(nw);
-    let h2 = (h * uniform).max(34.0).min(nh);
-    let x2 = if x + w / 2.0 > ow / 2.0 {
-        nw - (ow - x - w) * sx - w2
-    } else { x * sx };
-    let y2 = if y + h / 2.0 > oh / 2.0 {
-        nh - (oh - y - h) * sy - h2
-    } else { y * sy };
-    (x2.clamp(0.0, (nw - w2).max(0.0)),
-     y2.clamp(0.0, (nh - h2).max(0.0)), w2, h2)
+    (x * sx, y * sy, (w * sx).max(40.0), (h * sy).max(20.0))
 }
 
 fn parse_screen_key(key: &str) -> Option<(f32, f32, f32)> {
@@ -1944,17 +1930,32 @@ mod scale_tests {
     use super::scale_rect;
 
     #[test]
-    fn aspect_change_scales_size_uniformly() {
-        // 2560x1440 local -> 2880x1800 Parsec client: width
-        // fraction must survive (uniform = min ratio = 1.125).
-        let (x, _y, w, _h) = scale_rect(1044.0, 0.0, 756.0, 368.0,
+    fn proportions_are_screen_fractions() {
+        // Reference 2560x1440: three bars edge to edge
+        // (1044 + 756 + 760 = 2560). At any other resolution
+        // each keeps its width fraction and the row still
+        // spans edge to edge; heights keep height fraction.
+        for (nw, nh) in [(2880.0, 1800.0), (1920.0, 1080.0),
+                         (3440.0, 1440.0), (1366.0, 768.0)] {
+            let bars = [(0.0, 1044.0), (1044.0, 756.0), (1800.0, 760.0)];
+            let mut total = 0.0;
+            for (x, w) in bars {
+                let (x2, _y, w2, h2) = scale_rect(x, 0.0, w, 368.0,
+                    2560.0, 1440.0, nw, nh);
+                assert!((x2 / nw - x / 2560.0).abs() < 0.001);
+                assert!((w2 / nw - w / 2560.0).abs() < 0.001);
+                assert!((h2 / nh - 368.0 / 1440.0).abs() < 0.001);
+                total += w2;
+            }
+            assert!((total - nw).abs() < 1.0, "total={total} nw={nw}");
+        }
+        // Round trip returns to the reference geometry.
+        let (x, y, w, h) = scale_rect(1044.0, 0.0, 756.0, 368.0,
             2560.0, 1440.0, 2880.0, 1800.0);
-        assert!((w - 756.0 * 1.125).abs() < 0.5, "w={w}");
-        assert!((x - 1044.0 * 1.125).abs() < 0.5, "x={x}");
-        // Right-anchored picket stays flush right.
-        let (x, _y, w, _h) = scale_rect(1804.0, 0.0, 756.0, 368.0,
-            2560.0, 1440.0, 2880.0, 1800.0);
-        assert!((x + w - 2880.0).abs() < 1.0, "x+w={}", x + w);
+        let (x, _y, w, h) = scale_rect(x, y, w, h,
+            2880.0, 1800.0, 2560.0, 1440.0);
+        assert!((x - 1044.0).abs() < 0.5 && (w - 756.0).abs() < 0.5
+            && (h - 368.0).abs() < 0.5);
     }
 }
 
