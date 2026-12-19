@@ -31,6 +31,7 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.1.0 patched again 2026-12-19** — folder shortcuts route to Folders now: the Folders rule only matched real directories, so shortcuts to folders (Startup) and shell locations (This PC) fell through to ProgramShortcuts and landed in Programs. Shortcut targets are resolved through the shell (folder target, `::{CLSID}`/`shell:` target, or a folder PIDL), program shortcuts exclude folder shortcuts, and "Apply rules now" re-sorts icons already filed in the wrong picket.
 - **v1.1.0 patched again 2026-12-19** — the Homestead widget's camera preview is slightly smaller and centred so it doesn't dominate the card, with a bit more breathing room around the weather/thermostat cards; unchanged frames are no longer re-decoded.
 
 - **v1.1.0 patched again 2026-12-19** — the title-bar pin icon is a neutral color now too, like the lock beside it, instead of the purple accent; pinned vs unpinned reads from fill and opacity (solid white pin vs dim outline), not hue.

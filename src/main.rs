@@ -1861,7 +1861,23 @@ impl Host {
             "audit" => self.audit_icons(),
             "addHomesteadWidget" => self.add_homestead_widget(80.0, 80.0),
             "applyRules" => {
-                for f in &mut self.cfg.fences { f.excluded.clear(); }
+                // Re-sort for real: drop explicit membership the
+                // rules would route to a different picket (e.g.
+                // folder shortcuts filed in Programs before the
+                // Folders rule learned to resolve .lnk targets),
+                // otherwise they would show in both pickets.
+                let rules = self.cfg.rules.clone();
+                for f in &mut self.cfg.fences {
+                    f.excluded.clear();
+                    let title = f.title.clone();
+                    for tab in &mut f.tabs {
+                        if let FenceKind::Group { items } = &mut tab.kind {
+                            items.retain(|p| model::route(p, &rules)
+                                .map(|t| model::title_matches(&t, &title))
+                                .unwrap_or(true));
+                        }
+                    }
+                }
                 self.desktop_items = model::desktop_items();
                 self.dirty = true;
                 self.status = "Rules applied.".into();

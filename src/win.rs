@@ -93,9 +93,51 @@ pub fn empty_recycle_bin() {
     }
 }
 
+/// True when a shortcut's target/arguments name a shell-namespace
+/// folder (This PC, Control Panel, ...) rather than a file: a
+/// `::{CLSID}` parsing name, a `shell:` location, or Explorer
+/// invoked on one of those.
+pub fn is_shell_folder_target(target: &str, args: &str) -> bool {
+    let t = target.trim().to_lowercase();
+    let a = args.trim().to_lowercase();
+    if t.starts_with("::{") || t.starts_with("shell:") { return true; }
+    let explorer = t.ends_with("explorer.exe") || t == "explorer";
+    explorer && (a.contains("::{") || a.contains("shell:")
+        || a.starts_with("/root") || a.contains(" /root"))
+}
+
+struct LnkInfo { target: String, args: String, pidl_is_folder: bool }
+
+fn lnk_info(p: &Path) -> Option<LnkInfo> {
+    // Rule routing asks about every desktop .lnk on every state
+    // build; cache by path + mtime so COM loads happen once.
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf,
+        (Option<std::time::SystemTime>, Option<(String, String, bool)>)>>> =
+        OnceLock::new();
+    let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((t, v)) = map.get(p) {
+            if *t == mtime {
+                return v.clone().map(|(target, args, f)|
+                    LnkInfo { target, args, pidl_is_folder: f });
+            }
+        }
+    }
+    #[cfg(windows)]
+    let fresh = unsafe { imp::lnk_info(p) }
+        .map(|i| (i.target, i.args, i.pidl_is_folder));
+    #[cfg(not(windows))]
+    let fresh: Option<(String, String, bool)> = None;
+    if let Ok(mut map) = cache.lock() {
+        map.insert(p.to_path_buf(), (mtime, fresh.clone()));
+    }
+    fresh.map(|(target, args, f)| LnkInfo { target, args, pidl_is_folder: f })
+}
+
 pub fn shortcut_target(p: &Path) -> Option<String> {
-    // .url files are plain text; .lnk parsing is left to the shell
-    // (target rules match .url + filename for now).
     if p.extension().map(|e| e.eq_ignore_ascii_case("url")).unwrap_or(false) {
         let text = std::fs::read_to_string(p).ok()?;
         for line in text.lines() {
@@ -103,8 +145,30 @@ pub fn shortcut_target(p: &Path) -> Option<String> {
                 return Some(u.to_string());
             }
         }
+        return None;
+    }
+    if p.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+        let info = lnk_info(p)?;
+        return Some(if info.args.is_empty() { info.target }
+                    else { format!("{} {}", info.target, info.args) });
     }
     None
+}
+
+/// Does this .lnk point at a folder? Covers a plain folder target
+/// (Startup), a shell-namespace target with no filesystem path
+/// (This PC — GetPath comes back empty, the PIDL carries
+/// SFGAO_FOLDER), and Explorer-on-a-CLSID shortcuts. The Folders
+/// rule used to test only `p.is_dir()`, so every folder shortcut
+/// fell through to ProgramShortcuts and landed in Programs.
+pub fn shortcut_is_folder(p: &Path) -> bool {
+    if !p.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
+        return false;
+    }
+    let Some(info) = lnk_info(p) else { return false };
+    info.pidl_is_folder
+        || is_shell_folder_target(&info.target, &info.args)
+        || Path::new(&info.target).is_dir()
 }
 
 /// RGBA icon for a file, 48x48-ish. None off Windows / on failure.
@@ -234,6 +298,47 @@ mod imp {
             }
         }
         None
+    }
+
+    /// Resolve a .lnk through IShellLink: target path (empty for
+    /// shell-namespace targets like This PC), arguments, and
+    /// whether the target PIDL is a folder (SFGAO_FOLDER).
+    pub unsafe fn lnk_info(p: &Path) -> Option<super::LnkInfo> {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree,
+            IPersistFile, CLSCTX_INPROC_SERVER, STGM};
+        ensure_com();
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None,
+            CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let w = wide(&p.to_string_lossy());
+        persist.Load(PCWSTR(w.as_ptr()), STGM(0)).ok()?;
+        let read = |get: &dyn Fn(&mut [u16]) -> windows::core::Result<()>|
+            -> String {
+            let mut buf = vec![0u16; 1024];
+            if get(&mut buf).is_err() { return String::new(); }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            expand_env(&String::from_utf16_lossy(&buf[..end]))
+        };
+        let target = read(&|buf| link.GetPath(buf,
+            std::ptr::null_mut(), SLGP_RAWPATH.0 as u32));
+        let args = read(&|buf| link.GetArguments(buf));
+        let mut pidl_is_folder = false;
+        if let Ok(pidl) = link.GetIDList() {
+            if !pidl.is_null() {
+                let mut info = SHFILEINFOW::default();
+                // SFGAO_FOLDER; ask only for that attribute.
+                info.dwAttributes = 0x2000_0000;
+                let r = SHGetFileInfoW(PCWSTR(pidl as *const u16),
+                    windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+                    Some(&mut info),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_PIDL | SHGFI_ATTRIBUTES);
+                pidl_is_folder = r != 0 && info.dwAttributes & 0x2000_0000 != 0;
+                CoTaskMemFree(Some(pidl as *const _));
+            }
+        }
+        Some(super::LnkInfo { target, args, pidl_is_folder })
     }
 
     /// .url files carry IconFile=/IconIndex= as plain text.
@@ -1232,7 +1337,29 @@ pub fn class_chain_is_desktop(chain: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{class_chain_is_desktop, parse_icon_location};
+    use super::{class_chain_is_desktop, is_shell_folder_target,
+                parse_icon_location};
+    #[test]
+    fn shell_folder_targets() {
+        // This PC and friends: CLSID parsing names, shell: paths,
+        // Explorer invoked on either.
+        assert!(is_shell_folder_target(
+            r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", ""));
+        assert!(is_shell_folder_target("shell:Startup", ""));
+        assert!(is_shell_folder_target(
+            r"C:\Windows\explorer.exe",
+            r"/root,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert!(is_shell_folder_target(
+            r"C:\Windows\explorer.exe", "shell:Downloads"));
+        // Plain programs and folder paths are not shell targets
+        // (folder paths are caught by is_dir on the target).
+        assert!(!is_shell_folder_target(
+            r"C:\Program Files\App\app.exe", ""));
+        assert!(!is_shell_folder_target(
+            r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup",
+            ""));
+        assert!(!is_shell_folder_target(r"C:\Windows\explorer.exe", ""));
+    }
     #[test]
     fn icon_locations_parse() {
         // The native full/empty Recycle Bin resources.

@@ -454,7 +454,10 @@ pub fn matches(p: &Path, kind: &RuleKind) -> bool {
     let e = ext(p);
     let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     match kind {
-        RuleKind::Folders => p.is_dir(),
+        // Real folders and shortcuts to folders / shell-namespace
+        // locations (This PC, Startup): a .lnk is not itself a
+        // directory, so resolve its target.
+        RuleKind::Folders => p.is_dir() || crate::win::shortcut_is_folder(p),
         RuleKind::Documents => matches!(e.as_str(),
             "doc"|"docx"|"pdf"|"txt"|"md"|"rtf"|"xls"|"xlsx"|"csv"|"ppt"|"pptx"|"odt"|"ods"|"odp"),
         RuleKind::Images => matches!(e.as_str(),
@@ -464,7 +467,8 @@ pub fn matches(p: &Path, kind: &RuleKind) -> bool {
         RuleKind::Downloads => matches!(e.as_str(),
             "zip"|"rar"|"7z"|"tar"|"gz"|"iso"|"msi"|"crdownload"|"part"),
         RuleKind::WebLinks => e == "url",
-        RuleKind::ProgramShortcuts => matches!(e.as_str(), "lnk"|"exe"|"bat"|"cmd"),
+        RuleKind::ProgramShortcuts => matches!(e.as_str(), "exe"|"bat"|"cmd")
+            || (e == "lnk" && !crate::win::shortcut_is_folder(p)),
         RuleKind::NameContains(s) => name.contains(&s.to_lowercase()),
         RuleKind::NameStartsEnds(a, b) =>
             (!a.is_empty() && name.starts_with(&a.to_lowercase()))
