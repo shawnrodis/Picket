@@ -3096,19 +3096,52 @@ class RecyclePage extends StatefulWidget {
   State<RecyclePage> createState() => _RecyclePageState();
 }
 
-class _RecyclePageState extends State<RecyclePage> {
+class _RecyclePageState extends State<RecyclePage>
+    with WidgetsBindingObserver {
   bool _placed = false;
   bool _userMoved = false;
   double? _placedX;
   double? _placedY;
   bool _selected = false;
+  int _deselectNonce = 0;
   Offset? _downPos;
   DateTime? _lastTapAt;
   bool _dragStarted = false;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Clicking another window/app takes focus: unhighlight,
+    // like a real desktop icon.
+    if (state != AppLifecycleState.resumed && _selected) {
+      _binLog('bin-deselect', 'lifecycle=$state');
+      setState(() => _selected = false);
+    }
+  }
+
+  @override
   void didUpdateWidget(RecyclePage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // Empty-desktop click bumps the host nonce: unhighlight.
+    final nonce = asInt(widget.state?['deselectNonce'], 0);
+    if (nonce != _deselectNonce) {
+      _deselectNonce = nonce;
+      if (_selected) {
+        _binLog('bin-deselect', 'desktop-click nonce=$nonce');
+        _selected = false;
+      }
+    }
     _place();
   }
 

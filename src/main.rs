@@ -956,6 +956,7 @@ impl Host {
             "x": px + 14.0,
             "y": (py + ph - 120.0).max(py),
             "visible": !self.cfg.hidden,
+            "deselectNonce": self.collapse_nonce,
         }).to_string()
     }
 
