@@ -31,7 +31,7 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
-- **v1.1.0 patched 2026-12-19** — Homestead gauges now match the full app exactly (voltage zones/curve, temperature gradient, setpoint marker); camera frame rate and quality are linked with Homestead both ways, per camera; update-check status no longer hangs on "Checking..."; lock icon on the Lock position menu item and a lock shortcut button on each picket title bar (always visible, state differs); smoother open/close animation, and a closing picket finishes before another starts opening.
+- **v1.1.0 patched 2026-12-19** — Homestead gauges now match the full app exactly (voltage zones/curve, temperature gradient, setpoint marker); camera frame rate and quality are linked with Homestead both ways, per camera; update-check status no longer hangs on "Checking..."; lock icon on the Lock position menu item and a lock shortcut button on each picket title bar (always visible, state differs); smoother open/close animation, and a closing picket finishes before another starts opening, and the whole picket animates as one unit (no staged element closing).
 - **v1.1.0** — Pin/keep-open toggle on pickets (titlebar pin + menu), Homestead mini camera preview with 12 fps / Native frame-rate options (12 fps default, same as Homestead), Homestead-style widget cards/gauge, smoother text rendering.
 
 ## Homestead widgets

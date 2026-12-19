@@ -1402,6 +1402,7 @@ class _PicketPageState extends State<PicketPage>
       });
     }
     _revealAnimating = true;
+    if (mounted) setState(() {});
     _revealSawAnimating = false;
     _diagEndTimer?.cancel();
     _diag.begin(expand ? 'expand' : 'collapse');
@@ -2760,8 +2761,24 @@ class _PicketPageState extends State<PicketPage>
               unawaited(_showMenu());
             },
             child: _maybeFade(
-              fade,
-              Stack(
+              // No separate fade stage while opening/closing:
+              // the whole picket animates as one unit.
+              fade && !_revealAnimating,
+              AnimatedBuilder(
+                animation: _heightAnim ?? const AlwaysStoppedAnimation(0),
+                builder: (context, child) {
+                  if (!_revealAnimating || _heightTween == null) {
+                    return child!;
+                  }
+                  final scaleY = ((_heightTween!.value) / _fullHeight)
+                      .clamp(0.05, 1.0).toDouble();
+                  return Transform(
+                    alignment: Alignment.topCenter,
+                    transform: Matrix4.diagonal3Values(1, scaleY, 1),
+                    child: child,
+                  );
+                },
+                child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
                   Container(
@@ -2786,6 +2803,7 @@ class _PicketPageState extends State<PicketPage>
                   ..._glowEdges(_settleSides, _settleOpacity),
                   ..._resizeZones(),
                 ],
+                ),
               ),
             ),
           ),
