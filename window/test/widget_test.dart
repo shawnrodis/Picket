@@ -223,5 +223,7 @@ void main() {
       host.sentWithoutSocket.any((Json e) => e['type'] == 'openRecycle'),
       isTrue,
     );
+    // Flush the diagnostics log timer.
+    await tester.pump(const Duration(milliseconds: 600));
   });
 }
