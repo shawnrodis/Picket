@@ -976,6 +976,7 @@ class DiagSession {
   String? _kind;
   DateTime? _start;
   final List<FrameTiming> _frames = <FrameTiming>[];
+  final List<String> _marks = <String>[];
 
   bool get active => _kind != null;
 
@@ -985,6 +986,7 @@ class DiagSession {
     _kind = kind;
     _start = DateTime.now();
     _frames.clear();
+    _marks.clear();
   }
 
   void addTimings(List<FrameTiming> timings) {
@@ -993,6 +995,13 @@ class DiagSession {
     if (_frames.length > 4000) {
       _frames.removeRange(0, _frames.length - 4000);
     }
+  }
+
+  /// Staging timestamp within the active session (ms since begin).
+  void mark(String name) {
+    final start = _start;
+    if (!enabled || _kind == null || start == null) return;
+    _marks.add('$name@${DateTime.now().difference(start).inMilliseconds}ms');
   }
 
   void event(String kind, [String detail = '']) {
@@ -1032,7 +1041,8 @@ class DiagSession {
         'fps=${fps.toStringAsFixed(0)} '
         'buildMs[${_stats(build)}] rasterMs[${_stats(raster)}] '
         'totalMs[${_stats(total)}] '
-        'dropped(>9ms)=$dropped jank(>16.7ms)=$jank');
+        'dropped(>9ms)=$dropped jank(>16.7ms)=$jank'
+        '${_marks.isEmpty ? '' : ' stages[${_marks.join(' ')}]'}');
   }
 }
 
@@ -1406,6 +1416,7 @@ class _PicketPageState extends State<PicketPage>
     _revealSawAnimating = false;
     _diagEndTimer?.cancel();
     _diag.begin(expand ? 'expand' : 'collapse');
+    _diag.mark('begin');
     _heightTween = Tween<double>(
       // Start from the current reveal height so reversing
       // mid-animation never jumps.
@@ -1415,6 +1426,7 @@ class _PicketPageState extends State<PicketPage>
       CurvedAnimation(parent: _heightAnim!,
           curve: expand ? Curves.easeOutQuart : Curves.easeInOutCubic),
     );
+    _diag.mark('anim-start');
     unawaited(_heightAnim!.forward(from: 0));
   }
 
@@ -1422,6 +1434,9 @@ class _PicketPageState extends State<PicketPage>
     final h = _heightTween?.value;
     if (h == null) return;
     _revealH = h;
+    if ((_heightAnim?.isAnimating ?? false) && !_revealSawAnimating) {
+      _diag.mark('first-frame');
+    }
     if (_heightAnim?.isAnimating ?? false) _revealSawAnimating = true;
     // forward(from: 0) notifies listeners synchronously before the
     // ticker starts; treating that first tick as "done" ended the
@@ -1433,6 +1448,7 @@ class _PicketPageState extends State<PicketPage>
       return;
     }
     _revealAnimating = false;
+    _diag.mark('anim-done');
     // Frame timings are delivered after the frame; give the last
     // ones a moment to land before closing the session.
     _diagEndTimer?.cancel();
@@ -2023,7 +2039,10 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _stopChase() {
-    if (_diag.active && !_ptrScrolling) _diag.end();
+    if (_diag.active && !_ptrScrolling &&
+        (_diag._kind == 'scroll' || _diag._kind == 'touch-scroll')) {
+      _diag.end();
+    }
     _chase = null;
     _lastChaseTick = null;
     _chaseTicker?.stop();
