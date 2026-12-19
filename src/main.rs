@@ -60,6 +60,7 @@ struct Host {
     icon_cache: HashMap<PathBuf, String>,
     respawn_after: HashMap<String, Instant>,
     pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
+    collapse_nonce: u64,
 }
 
 fn window_exe() -> PathBuf {
@@ -196,6 +197,7 @@ fn main() {
         icon_cache: HashMap::new(),
         respawn_after: HashMap::new(),
         pending_combine: None,
+        collapse_nonce: 0,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -232,6 +234,21 @@ impl Host {
         }
         while let Ok(ev) = self.dblclick_rx.try_recv() {
             match ev {
+                win::DesktopEvent::Click => {
+                    // Empty-desktop click closes ALL pickets, however
+                    // they were opened: pinned (rolled_up=false)
+                    // re-roll in config, hover-expanded collapse via
+                    // the nonce Dart watches.
+                    let any_open = self.cfg.fences.iter()
+                        .any(|f| !f.rolled_up);
+                    for f in &mut self.cfg.fences {
+                        f.rolled_up = true;
+                    }
+                    self.collapse_nonce += 1;
+                    if any_open {
+                        self.dirty = true;
+                    }
+                }
                 win::DesktopEvent::DoubleClick => {
                     if self.cfg.quick_hide_enabled {
                         self.cfg.hidden = !self.cfg.hidden;
@@ -585,6 +602,7 @@ impl Host {
                 "snap_enabled": self.cfg.snap_enabled,
                 "diagnostics_enabled": self.cfg.diagnostics_enabled,
             },
+            "collapseNonce": self.collapse_nonce,
             "pendingCombine": self.pending_combine
                 .filter(|(src, ..)| *src == fence.id)
                 .and_then(|(_, dst, ..)| self.cfg.fences.iter()

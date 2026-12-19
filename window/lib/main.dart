@@ -1073,6 +1073,7 @@ class _PicketPageState extends State<PicketPage>
   bool _menuOpen = false;
   String? _combinePromptFor;
   int _lastWheelMs = 0;
+  int _collapseNonce = 0;
   Timer? _collapseTimer;
   Timer? _filterTimer;
   Timer? _settleTimer;
@@ -1163,6 +1164,13 @@ class _PicketPageState extends State<PicketPage>
           _syncFromState();
           _precacheIcons();
           _maybePromptCombine();
+          final nonce = asInt(_state['collapseNonce'], 0);
+          if (nonce != _collapseNonce) {
+            _collapseNonce = nonce;
+            if (_hoverExpanded) {
+              setState(() => _hoverExpanded = false);
+            }
+          }
         }
       });
     }

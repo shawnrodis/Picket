@@ -82,6 +82,8 @@ pub fn file_icon_rgba(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
 
 pub enum DesktopEvent {
     DoubleClick,
+    /// Single left-click on empty desktop space.
+    Click,
     /// Left+right mouse drag on the desktop: draw a fence.
     CreateRect(f32, f32, f32, f32),
 }
@@ -439,6 +441,9 @@ mod imp {
                 // SHELLDLL_DefView / SysListView32 under those.
                 let hwnd = WindowFromPoint(m.pt);
                 if is_desktop(hwnd) {
+                    if let Some(tx) = &TX {
+                        let _ = tx.send(super::DesktopEvent::Click);
+                    }
                     let now = m.time;
                     let (lt, lx, ly) = LAST_CLICK;
                     if now.wrapping_sub(lt) < 500
