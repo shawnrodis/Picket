@@ -1274,7 +1274,6 @@ class _PicketPageState extends State<PicketPage> {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: _toggleRollup,
-      onDoubleTap: _toggleRollup,
       onPanStart: _locked
           ? null
           : (DragStartDetails d) => nativeCall('startDrag'),
@@ -1294,8 +1293,10 @@ class _PicketPageState extends State<PicketPage> {
             // tap/drag gestures.
             GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTapDown: (TapDownDetails d) => _menuAnchor = d.globalPosition,
-              onTap: () => unawaited(_showMenu()),
+              onTapDown: (TapDownDetails d) {
+                _menuAnchor = d.globalPosition;
+                unawaited(_showMenu());
+              },
               child: const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 6, vertical: 7),
                 child: Icon(Icons.menu, size: 18, color: Colors.white),
