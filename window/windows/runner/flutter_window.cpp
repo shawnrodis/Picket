@@ -269,6 +269,42 @@ void SnapMovingRect(RECT& rect,
     }
   }
   ShiftRect(rect, best_dx, best_dy);
+
+  // No shoving: the dragged picket stops flush beside a neighbour
+  // it would overlap; the neighbour never moves. Push the dragged
+  // rect out along the smallest penetration, live during the drag,
+  // so it slides along the neighbour's edge instead of passing
+  // through or displacing it on release.
+  for (int pass = 0; pass < 8; pass++) {
+    bool moved = false;
+    for (const RECT& other : other_pickets) {
+      const long pen_x = std::min(rect.right, other.right) -
+                         std::max(rect.left, other.left);
+      const long pen_y = std::min(rect.bottom, other.bottom) -
+                         std::max(rect.top, other.top);
+      if (pen_x <= 0 || pen_y <= 0) {
+        continue;
+      }
+      moved = true;
+      if (pen_x < pen_y) {
+        const long centre_x = (rect.left + rect.right) / 2;
+        const long other_centre_x = (other.left + other.right) / 2;
+        ShiftRect(rect,
+                  centre_x <= other_centre_x ? other.left - rect.right
+                                             : other.right - rect.left,
+                  0);
+      } else {
+        const long centre_y = (rect.top + rect.bottom) / 2;
+        const long other_centre_y = (other.top + other.bottom) / 2;
+        ShiftRect(rect, 0,
+                  centre_y <= other_centre_y ? other.top - rect.bottom
+                                             : other.bottom - rect.top);
+      }
+    }
+    if (!moved) {
+      break;
+    }
+  }
 }
 
 // --- Undocumented acrylic backdrop (SetWindowCompositionAttribute) ---
