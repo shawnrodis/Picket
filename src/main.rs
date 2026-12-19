@@ -548,11 +548,13 @@ impl Host {
             self.state_dirty = true;
             let cmd = outcome.cmd;
             self.diag_log(format!(
-                "menu close kind={} cmd={cmd:?} dismissed={} foreground={} deactivated={} open_ms={}",
+                "menu close kind={} cmd={cmd:?} dismissed={} foreground={} deactivated={} attached={} alt_fallback={} watchdog_cancelled={} open_ms={}",
                 match kind { MenuKind::Desktop(..) => "desktop",
                              MenuKind::Recycle => "recycle" },
                 cmd.is_none(), outcome.foreground,
-                outcome.deactivated, opened.elapsed().as_millis()));
+                outcome.deactivated, outcome.attached,
+                outcome.alt_fallback, outcome.watchdog_cancelled,
+                opened.elapsed().as_millis()));
             match kind {
                 MenuKind::Desktop(x, y) => {
                     self.desktop_menu_action(cmd, x, y)

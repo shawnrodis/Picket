@@ -496,6 +496,13 @@ mod imp {
     static mut LAST_CLICK: (u32, i32, i32) = (0, 0, 0);
     static mut BTNS: (bool, bool) = (false, false);
     static mut DRAW_START: Option<(i32, i32)> = None;
+    /// Right button went down on empty desktop and we swallowed
+    /// the press, so the matching release is ours to swallow too
+    /// (and to turn into the desktop menu).
+    static mut R_DESKTOP_PENDING: bool = false;
+    /// A draw-a-fence gesture used the right button: swallow its
+    /// release and never pop the desktop menu for it.
+    static mut R_SUPPRESS_MENU: bool = false;
 
     pub unsafe fn mouse_hook(tx: std::sync::mpsc::Sender<super::DesktopEvent>) {
         TX = Some(tx);
@@ -524,6 +531,10 @@ mod imp {
             // release either button.
             if l && r && DRAW_START.is_none() && is_desktop(WindowFromPoint(m.pt)) {
                 DRAW_START = Some((m.pt.x, m.pt.y));
+                // The right button is spoken for by the gesture:
+                // no desktop menu when it comes back up.
+                R_DESKTOP_PENDING = false;
+                R_SUPPRESS_MENU = true;
             }
             if !(l && r) {
                 if let Some((sx, sy)) = DRAW_START.take() {
@@ -538,16 +549,38 @@ mod imp {
                 }
             }
             BTNS = (l, r);
-            if msg == WM_RBUTTONUP && !l && DRAW_START.is_none()
-                && is_desktop(WindowFromPoint(m.pt)) {
-                // Our desktop menu replaces Explorer's on empty
-                // desktop: swallow the button-up so Explorer's
-                // menu never opens underneath ours.
-                if let Some(tx) = &TX {
-                    let _ = tx.send(super::DesktopEvent::ContextMenu(
-                        m.pt.x as f32, m.pt.y as f32));
+            if msg == WM_RBUTTONDOWN && is_desktop(WindowFromPoint(m.pt)) {
+                // Swallow the PRESS, not just the release. Letting
+                // Explorer see the right-button-down (it takes
+                // mouse capture for a possible right-drag) and
+                // then swallowing the release left Explorer
+                // holding capture it never gave up, while our
+                // modal TrackPopupMenu loop tried to take input
+                // too -- the whole desktop froze until
+                // Ctrl+Alt+Del broke the standoff. Explorer must
+                // see neither half of a right-click we replace.
+                if !l {
+                    R_DESKTOP_PENDING = true;
+                } else {
+                    R_SUPPRESS_MENU = true;
                 }
                 return LRESULT(1);
+            }
+            if msg == WM_RBUTTONUP && (R_DESKTOP_PENDING || R_SUPPRESS_MENU) {
+                let menu = R_DESKTOP_PENDING && !l && !R_SUPPRESS_MENU
+                    && is_desktop(WindowFromPoint(m.pt));
+                R_DESKTOP_PENDING = false;
+                if !l { R_SUPPRESS_MENU = false; }
+                if menu {
+                    if let Some(tx) = &TX {
+                        let _ = tx.send(super::DesktopEvent::ContextMenu(
+                            m.pt.x as f32, m.pt.y as f32));
+                    }
+                }
+                return LRESULT(1);
+            }
+            if msg == WM_LBUTTONUP && !r {
+                R_SUPPRESS_MENU = false;
             }
             if msg == WM_LBUTTONDOWN && !r {
                 // What is under the cursor? Desktop = Progman / WorkerW /
@@ -975,9 +1008,21 @@ pub struct MenuOutcome {
     pub foreground: bool,
     /// Another app activating cancelled the menu.
     pub deactivated: bool,
+    /// AttachThreadInput to the old foreground thread worked.
+    pub attached: bool,
+    /// The synthetic-Alt foreground fallback was needed.
+    pub alt_fallback: bool,
+    /// Watchdog cancelled a menu that never took foreground
+    /// (it could not have dismissed on outside click, and its
+    /// modal loop would have wedged desktop input).
+    pub watchdog_cancelled: bool,
 }
 
 static MENU_DEACTIVATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MENU_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MENU_WATCHDOG_CANCELLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
@@ -1009,7 +1054,9 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
         let hinst = match GetModuleHandleW(None) {
             Ok(h) => h,
             Err(_) => return MenuOutcome {
-                cmd: None, foreground: false, deactivated: false },
+                cmd: None, foreground: false, deactivated: false,
+                attached: false, alt_fallback: false,
+                watchdog_cancelled: false },
         };
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -1026,12 +1073,16 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
         let owner = match owner {
             Ok(o) => o,
             Err(_) => return MenuOutcome {
-                cmd: None, foreground: false, deactivated: false },
+                cmd: None, foreground: false, deactivated: false,
+                attached: false, alt_fallback: false,
+                watchdog_cancelled: false },
         };
         let menu = match CreatePopupMenu() {
             Ok(m) => m,
             Err(_) => return MenuOutcome {
-                cmd: None, foreground: false, deactivated: false },
+                cmd: None, foreground: false, deactivated: false,
+                attached: false, alt_fallback: false,
+                watchdog_cancelled: false },
         };
         for (id, label) in items {
             if *id == 0 {
@@ -1058,7 +1109,9 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
         }
+        let mut alt_fallback = false;
         if GetForegroundWindow() != owner {
+            alt_fallback = true;
             // Fallback: a synthetic Alt press grants foreground
             // rights to the calling process.
             keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
@@ -1069,9 +1122,48 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
         let foreground = GetForegroundWindow() == owner;
         MENU_DEACTIVATED.store(false,
             std::sync::atomic::Ordering::Relaxed);
+        MENU_WATCHDOG_CANCELLED.store(false,
+            std::sync::atomic::Ordering::Relaxed);
+        // Watchdog: a menu whose owner never became foreground
+        // cannot dismiss on outside click/Esc, yet its modal
+        // loop still captures input -- that is a frozen desktop
+        // until Ctrl+Alt+Del. If shortly after opening neither
+        // the owner, the menu window (#32768), nor any window of
+        // ours is foreground, cancel the menu instead of
+        // wedging the desktop. A healthy menu is foreground
+        // immediately, so this never fires on one.
+        {
+            let owner_raw = owner.0 as isize;
+            std::thread::spawn(move || unsafe {
+                std::thread::sleep(
+                    std::time::Duration::from_millis(750));
+                if !MENU_ACTIVE.load(
+                    std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let fg = GetForegroundWindow();
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                let mut class = [0u16; 16];
+                let n = GetClassNameW(fg, &mut class);
+                let class = String::from_utf16_lossy(
+                    &class[..n.max(0) as usize]);
+                if fg.0 as isize != owner_raw
+                    && fg_pid != std::process::id()
+                    && class != "#32768" {
+                    MENU_WATCHDOG_CANCELLED.store(true,
+                        std::sync::atomic::Ordering::Relaxed);
+                    let _ = PostMessageW(
+                        Some(HWND(owner_raw as *mut _)),
+                        WM_CANCELMODE, WPARAM(0), LPARAM(0));
+                }
+            });
+        }
+        MENU_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         let cmd = TrackPopupMenu(menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             x as i32, y as i32, None, owner, None);
+        MENU_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         // Required so the menu fully dismisses (MS docs).
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
@@ -1081,11 +1173,17 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
             foreground,
             deactivated: MENU_DEACTIVATED.load(
                 std::sync::atomic::Ordering::Relaxed),
+            attached,
+            alt_fallback,
+            watchdog_cancelled: MENU_WATCHDOG_CANCELLED.load(
+                std::sync::atomic::Ordering::Relaxed),
         }
     }
     #[cfg(not(windows))]
     { let _ = (items, x, y);
-      MenuOutcome { cmd: None, foreground: false, deactivated: false } }
+      MenuOutcome { cmd: None, foreground: false, deactivated: false,
+                attached: false, alt_fallback: false,
+                watchdog_cancelled: false } }
 }
 
 /// Desktop right-click menu items: 1 new picket, 2 add Homestead
