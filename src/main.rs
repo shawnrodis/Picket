@@ -138,6 +138,10 @@ struct Host {
     dblclick_rx: std::sync::mpsc::Receiver<win::DesktopEvent>,
     update_rx: Option<std::sync::mpsc::Receiver<Option<updater::UpdateInfo>>>,
     update: Option<updater::UpdateInfo>,
+    // Install chained onto the in-flight fresh check:
+    // Some(true) = reinstall (install even if up to date),
+    // Some(false) = update now (only if still offered).
+    pending_install: Option<bool>,
     status: String,
     peek_until: Option<Instant>,
     show_settings: bool,
@@ -318,6 +322,7 @@ fn main() {
         dblclick_rx: win::desktop_events(),
         update_rx: Some(updater::check_async()),
         update: None,
+        pending_install: None,
         status: String::new(),
         peek_until: None,
         show_settings: !tray_boot,
@@ -378,6 +383,25 @@ impl Host {
         }
         win::set_desktop_icons_visible(true);
         if self.dirty { self.cfg.save(); }
+    }
+
+    /// Start an update check unless one is already in flight
+    /// (that result is fresh enough to chain onto).
+    fn start_update_check(&mut self) {
+        if self.update_rx.is_none() {
+            self.last_update_check = Instant::now();
+            self.update_rx = Some(updater::check_async());
+        }
+    }
+
+    /// Reopening Settings (tray, second launch, Configure) also
+    /// re-checks for updates: a patch can land while the host sits
+    /// in the tray between the periodic checks.
+    fn open_settings(&mut self) {
+        if !self.show_settings {
+            self.show_settings = true;
+            self.start_update_check();
+        }
     }
 
     fn tick(&mut self) {
@@ -441,7 +465,7 @@ impl Host {
                             self.cfg.hidden = !self.cfg.hidden;
                             self.dirty = true;
                         }
-                        Some(5) => self.show_settings = true,
+                        Some(5) => self.open_settings(),
                         Some(6) => self.quitting = true,
                         _ => {}
                     }
@@ -499,7 +523,7 @@ impl Host {
                 match id.as_str() {
                     "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
                     "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
-                    "settings" => self.show_settings = true,
+                    "settings" => self.open_settings(),
                     "quit" => self.quitting = true,
                     _ => {}
                 }
@@ -507,15 +531,43 @@ impl Host {
         }
         if let Some(rx) = &self.update_rx {
             if let Ok(u) = rx.try_recv() {
-                // Clear the "Checking..." status with the result —
-                // it used to hang forever after a manual check.
-                if self.status.starts_with("Checking") {
-                    self.status = match &u {
-                        Some(info) if info.offer =>
-                            format!("Update available: {}", info.tag),
-                        Some(_) => "You're up to date.".into(),
-                        None => "Update check failed — try again.".into(),
-                    };
+                let pending = self.pending_install.take();
+                match (&u, pending) {
+                    // Never install an older release over this build.
+                    (Some(info), Some(_))
+                        if updater::is_newer(updater::VERSION, &info.tag) =>
+                    {
+                        self.status = format!(
+                            "Latest release {} is older than v{} — not installing.",
+                            info.tag, updater::VERSION);
+                    }
+                    (Some(info), Some(force)) if force || info.offer => {
+                        let info = info.clone();
+                        self.status = "Downloading...".into();
+                        match updater::download_and_install(&info) {
+                            Ok(()) => self.quitting = true,
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    (Some(_), Some(_)) =>
+                        self.status = "You're up to date.".into(),
+                    (None, Some(_)) =>
+                        self.status =
+                            "Update check failed — try again.".into(),
+                    _ => {
+                        // Clear the "Checking..." status with the
+                        // result — it used to hang forever after a
+                        // manual check.
+                        if self.status.starts_with("Checking") {
+                            self.status = match &u {
+                                Some(info) if info.offer =>
+                                    format!("Update available: {}", info.tag),
+                                Some(_) => "You're up to date.".into(),
+                                None =>
+                                    "Update check failed — try again.".into(),
+                            };
+                        }
+                    }
                 }
                 self.update = u;
                 self.update_rx = None;
@@ -523,13 +575,12 @@ impl Host {
                 && self.last_update_check.elapsed() > Duration::from_secs(20) {
                 self.status = "Update check timed out — try again.".into();
                 self.update_rx = None;
+                self.pending_install = None;
             }
         }
         // Tray-resident for days: re-check so patches are seen.
-        if self.update_rx.is_none()
-            && self.last_update_check.elapsed() > Duration::from_secs(600) {
-            self.last_update_check = Instant::now();
-            self.update_rx = Some(updater::check_async());
+        if self.last_update_check.elapsed() > Duration::from_secs(600) {
+            self.start_update_check();
         }
         if self.last_scan.elapsed() > Duration::from_secs(2) {
             self.last_scan = Instant::now();
@@ -947,7 +998,7 @@ impl Host {
                 }
                 "openRecycle" => win::open_recycle_bin(),
                 "emptyRecycle" => win::empty_recycle_bin(),
-                "configure" => self.show_settings = true,
+                "configure" => self.open_settings(),
                 _ => {}
             }
             return;
@@ -959,7 +1010,7 @@ impl Host {
                 "quit" => self.quitting = true,
                 // Boot relaunch while already running: stay in tray.
                 "tray" => {}
-                _ => self.show_settings = true,
+                _ => self.open_settings(),
             }
             return;
         }
@@ -996,7 +1047,7 @@ impl Host {
                     self.seq.collapse_done(id);
                 }
             }
-            "configure" => self.show_settings = true,
+            "configure" => self.open_settings(),
             "rename" => {
                 let title = v["title"].as_str().unwrap_or("").to_string();
                 if !title.trim().is_empty() {
@@ -1506,24 +1557,18 @@ impl Host {
                 self.status = "Rules applied.".into();
             }
             "checkUpdate" => {
-                self.last_update_check = Instant::now();
-                self.update_rx = Some(updater::check_async());
+                self.start_update_check();
                 self.status = "Checking...".into();
             }
-            "updateNow" | "reinstall" => match &self.update {
-                Some(u) => {
-                    let u = u.clone();
-                    match updater::download_and_install(&u) {
-                        Ok(()) => self.quitting = true,
-                        Err(e) => self.status = e,
-                    }
-                }
-                None => {
-                    self.last_update_check = Instant::now();
-                    self.update_rx = Some(updater::check_async());
-                    self.status = "Checking for latest build...".into();
-                }
-            },
+            // Never install the cached check result (it may be
+            // stale, or missing on the first click): run a fresh
+            // check and chain the install onto its result. The
+            // tick handler refuses a downgrade.
+            name @ ("updateNow" | "reinstall") => {
+                self.pending_install = Some(name == "reinstall");
+                self.start_update_check();
+                self.status = "Checking for latest build...".into();
+            }
             "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
             "toggleHidden" => {
                 self.cfg.hidden = !self.cfg.hidden;
