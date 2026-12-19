@@ -1207,6 +1207,7 @@ impl Host {
                     self.dirty = true;
                 }
             }
+            "audit" => self.audit_icons(),
             "applyRules" => {
                 for f in &mut self.cfg.fences { f.excluded.clear(); }
                 self.desktop_items = model::desktop_items();
@@ -1280,6 +1281,109 @@ impl Host {
             }
             _ => {}
         }
+    }
+
+    /// Verify every desktop icon is in exactly one picket and
+    /// rule routing is honoured; fix missing/duplicated icons.
+    /// Manual placement (explicit membership in a picket the
+    /// rules would not choose) is reported, not undone.
+    fn audit_icons(&mut self) {
+        self.desktop_items = model::desktop_items();
+        let key = |p: &PathBuf| p.file_name().unwrap_or_default()
+            .to_string_lossy().to_lowercase();
+        let appearances = |cfg: &Config,
+                           desktop: &[PathBuf]|
+            -> std::collections::HashMap<String, Vec<usize>> {
+            let mut map: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (i, f) in cfg.fences.iter().enumerate() {
+                if matches!(f.kind(), FenceKind::Portal { .. }) {
+                    continue;
+                }
+                for p in f.items(desktop, &cfg.rules) {
+                    map.entry(key(&p)).or_default().push(i);
+                }
+            }
+            map
+        };
+        let before = appearances(&self.cfg, &self.desktop_items);
+        let mut missing: Vec<PathBuf> = Vec::new();
+        let mut duplicated: Vec<PathBuf> = Vec::new();
+        let mut misrouted = 0usize;
+        for p in &self.desktop_items {
+            match before.get(&key(p)) {
+                None => missing.push(p.clone()),
+                Some(v) if v.len() > 1 => duplicated.push(p.clone()),
+                Some(v) => {
+                    if let Some(target) = model::route(p, &self.cfg.rules) {
+                        if !model::title_matches(
+                            &target, &self.cfg.fences[v[0]].title) {
+                            misrouted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Fix duplicates: keep the rule-target picket (else the
+        // first), strip explicit membership + exclude elsewhere
+        // so rule routing cannot re-add it there.
+        for p in &duplicated {
+            let holders = before[&key(p)].clone();
+            let keep = model::route(p, &self.cfg.rules)
+                .and_then(|t| holders.iter().copied().find(|&i|
+                    model::title_matches(&t, &self.cfg.fences[i].title)))
+                .unwrap_or(holders[0]);
+            for &i in &holders {
+                if i == keep { continue; }
+                let f = &mut self.cfg.fences[i];
+                for tab in &mut f.tabs {
+                    if let FenceKind::Group { items } = &mut tab.kind {
+                        items.retain(|q| key(q) != key(p));
+                    }
+                }
+                if !f.excluded.contains(p) {
+                    f.excluded.push(p.clone());
+                }
+            }
+        }
+        // Fix missing: place in the rule-target picket (created
+        // if needed), or a Desktop picket when no rule applies.
+        for p in &missing {
+            let target = model::route(p, &self.cfg.rules)
+                .unwrap_or_else(|| "Desktop".to_string());
+            let idx = match self.cfg.fences.iter().position(|f|
+                model::title_matches(&target, &f.title)
+                    && !matches!(f.kind(), FenceKind::Portal { .. })) {
+                Some(i) => i,
+                None => {
+                    let mut f = Fence::group(&target, 40.0, 40.0,
+                                             520.0, 420.0);
+                    f.page = self.cfg.page;
+                    self.cfg.fences.push(f);
+                    self.cfg.fences.len() - 1
+                }
+            };
+            let f = &mut self.cfg.fences[idx];
+            f.excluded.retain(|q| key(q) != key(p));
+            let ti = f.active_tab.min(f.tabs.len().saturating_sub(1));
+            if let FenceKind::Group { items } = &mut f.tabs[ti].kind {
+                if !items.contains(p) { items.push(p.clone()); }
+            }
+        }
+        if !missing.is_empty() { self.enforce_no_overlap(); }
+        let after = appearances(&self.cfg, &self.desktop_items);
+        let still_missing = self.desktop_items.iter()
+            .filter(|p| !after.contains_key(&key(p))).count();
+        let still_dup = after.values().filter(|v| v.len() > 1).count();
+        self.dirty = true;
+        self.status = format!(
+            "Audit: {} desktop icons checked. Missing: {} (fixed), \
+             duplicated: {} (fixed), in a picket the rules would \
+             not choose: {} (manual placement kept). Now: {} \
+             missing, {} duplicated.",
+            self.desktop_items.len(), missing.len(), duplicated.len(),
+            misrouted, still_missing, still_dup);
+        self.diag_log(format!("audit {}", self.status));
     }
 
     fn after_import(&mut self, notes: Vec<String>) {

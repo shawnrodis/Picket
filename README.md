@@ -6,7 +6,9 @@ Desktop icon groups for Windows, with smooth scrolling. I used a
 desktop grouping app for years and my only real complaint was the
 scroll — stepped and janky on a high-refresh monitor. Picket
 scrolls like it should: pixel-smooth with momentum, paced by your
-display.
+display. Optimized for 60 FPS and up — on high-refresh monitors
+(120/144/165 Hz) scrolling and animations run at the full refresh
+rate, not capped at 60.
 
 Free and open source (GPL-3.0).
 

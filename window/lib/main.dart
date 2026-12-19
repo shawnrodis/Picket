@@ -3584,7 +3584,18 @@ class _SettingsPageState extends State<SettingsPage> {
           style: TextStyle(fontSize: 13, color: _muted),
         ),
         const SizedBox(height: 10),
-        _primaryButton('Apply rules now', () => _action('applyRules')),
+        Wrap(spacing: 10, runSpacing: 8, children: <Widget>[
+          _primaryButton('Apply rules now', () => _action('applyRules')),
+          _button('Audit icons', () => _action('audit'),
+              icon: Icons.fact_check_outlined),
+        ]),
+        const SizedBox(height: 8),
+        Text(
+          'Audit checks every desktop icon is in exactly one '
+          'picket — none missing, none duplicated — and fixes '
+          'what it finds.',
+          style: TextStyle(fontSize: 13, color: _muted),
+        ),
       ]),
       _card('Name-based rules', <Widget>[
         Row(
