@@ -3123,21 +3123,10 @@ class _RecyclePageState extends State<RecyclePage> {
     });
   }
 
-  Future<void> _menu(Offset at) async {
-    final choice = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
-      items: const <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(value: 'open', child: Text('Open')),
-        PopupMenuItem<String>(
-            value: 'empty', child: Text('Empty Recycle Bin')),
-      ],
-    );
-    if (choice == 'open') {
-      widget.host.send(<String, dynamic>{'type': 'openRecycle'});
-    } else if (choice == 'empty') {
-      widget.host.send(<String, dynamic>{'type': 'emptyRecycle'});
-    }
+  void _menu() {
+    // Host shows a native menu; a Flutter popup in this tiny
+    // window clips text and can never be dismissed from outside.
+    widget.host.send(<String, dynamic>{'type': 'recycleMenu'});
   }
 
   @override
@@ -3150,7 +3139,7 @@ class _RecyclePageState extends State<RecyclePage> {
         behavior: HitTestBehavior.opaque,
         onPointerDown: (PointerDownEvent e) {
           if (e.buttons == 2) {
-            unawaited(_menu(e.position));
+            _menu();
             return;
           }
           _downPos = e.localPosition;

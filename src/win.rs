@@ -836,39 +836,74 @@ pub fn focus_settings_window() {
     }
 }
 
+/// Native popup menu owned by a hidden window of OUR process.
+/// The previous owner was Explorer's Progman window: a modal
+/// TrackPopupMenu owned by another process never receives the
+/// messages that dismiss it, so right-clicking the desktop
+/// froze input until Ctrl+Alt+Delete. Returns chosen id.
+pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        let class_name: Vec<u16> =
+            "PicketMenuOwner".encode_utf16().chain([0]).collect();
+        let hinst = GetModuleHandleW(None).ok()?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc); // already-registered is fine
+        let owner = CreateWindowExW(
+            WINDOW_EX_STYLE(0), PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(), WS_POPUP,
+            x as i32, y as i32, 0, 0, None, None, Some(hinst.into()),
+            None).ok()?;
+        let menu = CreatePopupMenu().ok()?;
+        for (id, label) in items {
+            if *id == 0 {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let wide: Vec<u16> =
+                    label.encode_utf16().chain([0]).collect();
+                let _ = AppendMenuW(menu, MF_STRING, *id as usize,
+                                    PCWSTR(wide.as_ptr()));
+            }
+        }
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            x as i32, y as i32, None, owner, None);
+        // Required so the menu fully dismisses (MS docs).
+        let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        let _ = DestroyWindow(owner);
+        if cmd.0 > 0 { Some(cmd.0) } else { None }
+    }
+    #[cfg(not(windows))]
+    { let _ = (items, x, y); None }
+}
+
 /// Native desktop right-click menu. Returns the chosen id:
 /// 1 new picket, 2 add Homestead widget, 3 peek,
 /// 4 enable/disable, 5 configure, 6 quit. None if dismissed.
 pub fn desktop_menu(x: f32, y: f32, enabled: bool) -> Option<i32> {
-    #[cfg(windows)]
-    unsafe {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::*;
-        let menu = CreatePopupMenu().ok()?;
-        let add = |id: u32, label: &str| {
-            let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
-            let _ = AppendMenuW(menu, MF_STRING, id as usize,
-                                PCWSTR(wide.as_ptr()));
-        };
-        add(1, "New picket");
-        add(2, "Add Homestead widget");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(3, "Peek");
-        add(4, if enabled { "Disable Picket" } else { "Enable Picket" });
-        add(5, "Configure Picket...");
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(6, "Quit Picket");
-        let owner_name: Vec<u16> =
-            "Progman".encode_utf16().chain([0]).collect();
-        let owner = FindWindowW(PCWSTR(owner_name.as_ptr()), None)
-            .unwrap_or_default();
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            x as i32, y as i32, None, owner, None);
-        let _ = DestroyMenu(menu);
-        if cmd.0 > 0 { Some(cmd.0) } else { None }
-    }
-    #[cfg(not(windows))]
-    { let _ = (x, y, enabled); None }
+    popup_menu(&[
+        (1, "New picket"),
+        (2, "Add Homestead widget"),
+        (0, ""),
+        (3, "Peek"),
+        (4, if enabled { "Disable Picket" } else { "Enable Picket" }),
+        (5, "Configure Picket..."),
+        (0, ""),
+        (6, "Quit Picket"),
+    ], x, y)
 }

@@ -931,6 +931,20 @@ impl Host {
         }
         if key == "recycle" {
             match ty {
+                "recycleMenu" => {
+                    // Native menu: a Flutter popup inside the
+                    // 84x104 bin window clips its text and its
+                    // dismiss barrier is unreachable.
+                    let (cx, cy) = win::cursor_pos();
+                    match win::popup_menu(&[
+                        (1, "Open"),
+                        (2, "Empty Recycle Bin"),
+                    ], cx, cy) {
+                        Some(1) => win::open_recycle_bin(),
+                        Some(2) => win::empty_recycle_bin(),
+                        _ => {}
+                    }
+                }
                 "openRecycle" => win::open_recycle_bin(),
                 "emptyRecycle" => win::empty_recycle_bin(),
                 "configure" => self.show_settings = true,
