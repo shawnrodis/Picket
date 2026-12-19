@@ -33,6 +33,28 @@ Free and open source (GPL-3.0).
 
 - **v1.1.0** — Pin/keep-open toggle on pickets (titlebar pin + menu), Homestead mini camera preview with 12 fps / Native frame-rate options (12 fps default, same as Homestead), Homestead-style widget cards/gauge, smoother text rendering.
 
+## Homestead widgets
+
+Picket can show a Homestead picket with weather, thermostat, car,
+and a mini camera preview. It reads from the Homestead app running
+on the same PC — there is no cloud link between them.
+
+Setup:
+
+1. Run Homestead on this PC and sign in there as usual.
+2. In Picket Settings, turn on **Enable Homestead widgets**.
+3. Click **Add Homestead widget picket** (or right-click the
+   desktop and choose it).
+4. Pin it open with the titlebar pin if you want it to stay expanded.
+
+How it works: Homestead serves a small read-only snapshot on this
+computer only at `http://127.0.0.1:18780/widgets`. Picket polls it
+for weather/thermostat/car/camera data. No passwords, camera
+addresses, or stream URLs are in that snapshot, and nothing leaves
+the PC. If Homestead isn't running, the picket just says so and
+fills in when it starts. Camera frame rate in the picket matches
+Homestead's options: **12 fps** (default) or **Native**.
+
 ## Install
 
 Download `Picket-Setup-*.exe` from the
