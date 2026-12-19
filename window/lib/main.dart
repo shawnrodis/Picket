@@ -1098,6 +1098,7 @@ class _PicketPageState extends State<PicketPage>
   int _collapseNowNonce = 0;
   int _expandGrantNonce = 0;
   bool _waitingExpand = false;
+  Timer? _hoverIntentTimer;
 
   // Selection is a notifier so selecting an icon rebuilds only the
   // two affected cells, not the whole grid.
@@ -1246,6 +1247,7 @@ class _PicketPageState extends State<PicketPage>
   @override
   void dispose() {
     _collapseTimer?.cancel();
+    _hoverIntentTimer?.cancel();
     _diagEndTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
@@ -1542,6 +1544,21 @@ class _PicketPageState extends State<PicketPage>
     _collapseTimer?.cancel();
     if (!_hover) setState(() => _hover = true);
     if (_rolled && _rollupEnabled && !_hoverExpanded) {
+      // Hover intent: a drive-by across title bars must not
+      // open (or, when switching, collapse the current picket).
+      // 90ms of dwell, cancelled on exit.
+      _hoverIntentTimer?.cancel();
+      _hoverIntentTimer =
+          Timer(const Duration(milliseconds: 90), _hoverIntentFired);
+    }
+  }
+
+  void _hoverIntentFired() {
+    if (!mounted || !_hover || !_rolled || !_rollupEnabled ||
+        _hoverExpanded) {
+      return;
+    }
+    {
       if (asBool(_state['otherHoverOpen'], false) &&
           !_revealAnimating) {
         // Another picket is open or closing: queue with the
@@ -1560,6 +1577,7 @@ class _PicketPageState extends State<PicketPage>
 
   void _onHoverExit() {
     _diag.event('hover-exit');
+    _hoverIntentTimer?.cancel();
     if (_hover) setState(() => _hover = false);
     if (_waitingExpand) {
       _waitingExpand = false;
@@ -1875,7 +1893,7 @@ class _PicketPageState extends State<PicketPage>
   void _precacheIcons() {
     if (!mounted) return;
     final dpr = ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
-    final decode = math.max(1, (_iconSize * dpr).round());
+    final decode = math.max(1, (_iconSize * _uiScale * dpr).round());
     final paths = <String>{
       for (final raw in _items)
         if (asString(asJson(raw)['icon']).isNotEmpty)
@@ -2605,7 +2623,8 @@ class _PicketPageState extends State<PicketPage>
                 ]),
                 _CameraPreview(name: asString(cam['name']),
                     fpsMode: fpsMode,
-                    initialPng: asString(cam['frame_png'])),
+                    initialPng: asString(cam['frame_png']),
+                    displayScale: _uiScale),
               ]);
           }),
         ],
@@ -2816,15 +2835,20 @@ class _PicketPageState extends State<PicketPage>
     final fade = asBool(style['fade_until_mouseover'], false);
     _diag.enabled = asBool(style['diagnostics_enabled'], true);
 
+    // Icon grid pre-rendered even while rolled (clipped by the
+    // titlebar window/region): opening never pays grid build +
+    // first paint. The Homestead view stays gated so its
+    // camera poll only runs while open.
     final content = Column(
       children: <Widget>[
         _titlebar(titlebarTint, opacity),
-        if (_displayExpanded && tabs.length > 1) _tabsRow(),
-        if (_displayExpanded && portal != null) _portalBar(portal),
-        if (_displayExpanded)
-          Expanded(child: asBool(_fence['widget'], false)
-              ? _homesteadView()
-              : _itemsView()),
+        if (tabs.length > 1) _tabsRow(),
+        if (portal != null) _portalBar(portal),
+        Expanded(child: asBool(_fence['widget'], false)
+            ? (_displayExpanded
+                ? _homesteadView()
+                : const SizedBox.expand())
+            : _itemsView()),
       ],
     );
 
@@ -2988,8 +3012,9 @@ class _TempGauge extends StatelessWidget {
 /// snapshot at the selected frame rate (12 fps = 83ms, Native =
 /// ~30fps fetch; frames change at the camera's own rate).
 class _CameraPreview extends StatefulWidget {
-  const _CameraPreview({required this.name, required this.fpsMode, required this.initialPng});
+  const _CameraPreview({required this.name, required this.fpsMode, required this.initialPng, this.displayScale = 1});
   final String name; final String fpsMode; final String initialPng;
+  final double displayScale;
   @override State<_CameraPreview> createState() => _CameraPreviewState();
 }
 class _CameraPreviewState extends State<_CameraPreview> {
@@ -3033,8 +3058,16 @@ class _CameraPreviewState extends State<_CameraPreview> {
           child: _png == null
               ? const Center(child: Text('Waiting for camera frame…',
                   style: TextStyle(color: Colors.white54, fontSize: 12)))
-              : Image.memory(Uint8List.fromList(_png!), fit: BoxFit.contain,
-                  gaplessPlayback: true, filterQuality: FilterQuality.medium))),
+              : LayoutBuilder(builder: (context, cons) =>
+                  Image.memory(Uint8List.fromList(_png!),
+                      fit: BoxFit.contain,
+                      // Decode at display size, not camera size.
+                      cacheWidth: math.max(1, (cons.maxWidth *
+                              widget.displayScale *
+                              MediaQuery.devicePixelRatioOf(context))
+                          .round()),
+                      gaplessPlayback: true,
+                      filterQuality: FilterQuality.medium)))),
     );
   }
 }
