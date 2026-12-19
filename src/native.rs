@@ -291,7 +291,7 @@ mod stub {
 mod imp {
     use super::*;
     use crate::model::SortMode;
-    use crate::scroll::SmoothScroll;
+    use crate::scroll::{is_drag, scroll_gesture, SmoothScroll, VelocityTracker};
     use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -576,13 +576,14 @@ mod imp {
         item: Option<PathBuf>,
         mode: DownMode,
         last_y: i32,
-        last_t: Instant,
-        vel: f32,
+        start_t: Instant,
+        tracker: VelocityTracker,
     }
     #[derive(PartialEq, Clone, Copy)]
     enum DownMode { Undecided, Scroll, ItemDrag, Scrollbar }
     struct TouchState { id: u32, x: i32, y: i32, last_y: i32,
-                        last_t: Instant, vel: f32, moved: bool }
+                        start_t: Instant, tracker: VelocityTracker,
+                        moved: bool }
 
     impl Wnd {
         fn id(&self) -> u64 { self.data.fence.id }
@@ -1430,12 +1431,13 @@ mod imp {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                if promoted_mouse() { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 w.hover_enter();
                 // Tabs mouseover switching.
                 if w.style.tabs_mouseover && w.expanded {
                     if let Some(ty) = w.layout().tabs_y {
-                        if y as f32 >= ty && y as f32 <= ty + 20.0 {
+                        if y as f32 >= ty - 4.0 && y as f32 <= ty + 28.0 {
                             let mut tx = 8.0;
                             for (i, tab) in w.data.fence.tabs.iter().enumerate() {
                                 let tw = 14.0 + tab.title.len() as f32 * 7.0;
@@ -1451,21 +1453,31 @@ mod imp {
                 }
                 if let Some(mut down) = w.down.take() {
                     let now = Instant::now();
-                    let dt = now.duration_since(down.last_t)
-                        .as_secs_f32().max(0.001);
+                    down.tracker.add(
+                        now.duration_since(down.start_t).as_secs_f32(),
+                        y as f32);
                     match down.mode {
                         DownMode::Undecided => {
-                            if (x - down.x).abs() > 6 || (y - down.y).abs() > 6 {
-                                down.mode = if down.item.is_some() {
+                            let (dx, dy) = ((x - down.x) as f32,
+                                            (y - down.y) as f32);
+                            if is_drag(dx, dy) {
+                                // Vertical = app-drawer scroll even
+                                // starting on an icon (touch and
+                                // Moonlight/Parsec mouse-as-touch);
+                                // horizontal moves the icon out.
+                                down.mode = if down.item.is_some()
+                                    && !scroll_gesture(dx, dy) {
                                     DownMode::ItemDrag
                                 } else { DownMode::Scroll };
+                                if down.mode == DownMode::Scroll {
+                                    w.scroll.drag_by(dy);
+                                    w.draw();
+                                }
                             }
                         }
                         DownMode::Scroll => {
                             let dy = (y - down.last_y) as f32;
-                            let target = w.scroll.offset - dy;
-                            w.scroll.jump_to(target);
-                            down.vel = -dy / dt;
+                            w.scroll.drag_by(dy);
                             w.draw();
                         }
                         DownMode::Scrollbar => {
@@ -1478,7 +1490,6 @@ mod imp {
                         _ => {}
                     }
                     down.last_y = y;
-                    down.last_t = now;
                     w.down = Some(down);
                 }
                 LRESULT(0)
@@ -1488,21 +1499,22 @@ mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                if promoted_mouse() { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 let _ = SetFocus(Some(hwnd));
                 if y < TITLE_H as i32 {
-                    if x < 30 {
+                    if x < 44 {
                         let mut pt = POINT { x, y };
                         let _ = ClientToScreen(hwnd, &mut pt);
                         w.show_menu(pt.x, pt.y + 30);
-                    } else if x > w.data.fence.w as i32 - 30 {
+                    } else if x > w.data.fence.w as i32 - 44 {
                         let _ = w.tx.send(Event::Delete(w.id()));
                     }
                     return LRESULT(0);
                 }
                 // Tabs.
                 if let Some(ty) = w.layout().tabs_y {
-                    if y as f32 >= ty && y as f32 <= ty + 20.0 {
+                    if y as f32 >= ty - 4.0 && y as f32 <= ty + 28.0 {
                         let mut tx = 8.0;
                         for (i, tab) in w.data.fence.tabs.iter().enumerate() {
                             let tw = 14.0 + tab.title.len() as f32 * 7.0;
@@ -1523,7 +1535,7 @@ mod imp {
                 }
                 // Portal bar.
                 if let Some(py) = w.layout().portal_y {
-                    if y as f32 >= py && y as f32 <= py + 22.0 {
+                    if y as f32 >= py - 2.0 && y as f32 <= py + 30.0 {
                         let root = w.data.portal_root.clone()
                             .unwrap_or_default();
                         if w.data.portal_dir != root && x >= 6 && x <= 58 {
@@ -1547,12 +1559,13 @@ mod imp {
                 // Scrollbar grab.
                 let l = w.layout();
                 if w.scroll.max > 0.0
-                    && x as f32 >= l.view.0 + l.view.2 - 8.0
+                    && x as f32 >= l.view.0 + l.view.2 - 24.0
                     && y as f32 >= l.view.1
                     && y as f32 <= l.view.1 + l.view.3 {
                     w.down = Some(Down { x, y, item: None,
                         mode: DownMode::Scrollbar, last_y: y,
-                        last_t: Instant::now(), vel: 0.0 });
+                        start_t: Instant::now(),
+                        tracker: VelocityTracker::default() });
                     SetCapture(hwnd);
                     return LRESULT(0);
                 }
@@ -1562,11 +1575,13 @@ mod imp {
                     w.draw();
                 }
                 w.down = Some(Down { x, y, item, mode: DownMode::Undecided,
-                    last_y: y, last_t: Instant::now(), vel: 0.0 });
+                    last_y: y, start_t: Instant::now(),
+                    tracker: VelocityTracker::default() });
                 SetCapture(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                if promoted_mouse() { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 if let Some(down) = w.down.take() {
                     let _ = ReleaseCapture();
@@ -1581,11 +1596,7 @@ mod imp {
                             }
                         }
                         DownMode::Scroll => {
-                            if down.vel.abs() > 50.0 {
-                                w.scroll.target = (w.scroll.offset
-                                    + down.vel * 0.35)
-                                    .clamp(0.0, w.scroll.max);
-                            }
+                            w.scroll.fling(down.tracker.velocity());
                         }
                         _ => {}
                     }
@@ -1593,6 +1604,7 @@ mod imp {
                 LRESULT(0)
             }
             WM_LBUTTONDBLCLK => {
+                if promoted_mouse() { return LRESULT(0); }
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
                 if let Some(p) = w.item_at(x, y) {
                     w.open_item(&p);
@@ -1691,69 +1703,103 @@ mod imp {
                 }
                 LRESULT(0)
             }
-            WM_TOUCH => {
-                handle_touch(w, hwnd, wparam, lparam);
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP
+            | WM_NCPOINTERDOWN | WM_NCPOINTERUPDATE
+            | WM_NCPOINTERUP => {
+                handle_pointer(w, hwnd, msg, wparam, lparam);
+                LRESULT(0)
+            }
+            WM_POINTERCAPTURECHANGED => {
+                if let Some(t) = w.touch.take() {
+                    if t.moved { w.scroll.fling(t.tracker.velocity()); }
+                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 
-    unsafe fn handle_touch(w: &mut Wnd, hwnd: HWND,
-                           wparam: WPARAM, lparam: LPARAM) {
-        use windows::Win32::UI::Input::Touch::*;
-        let count = (wparam.0 & 0xffff) as u32;
-        let mut inputs = vec![TOUCHINPUT::default(); count as usize];
-        let handle = HTOUCHINPUT(lparam.0 as *mut _);
-        let _ = count;
-        if GetTouchInputInfo(handle, &mut inputs,
-            std::mem::size_of::<TOUCHINPUT>() as i32).is_err() {
-            return;
+    /// Mouse messages promoted from touch/pen carry this
+    /// signature in GetMessageExtraInfo; WM_POINTER already
+    /// handled the gesture, so ignore the duplicate.
+    unsafe fn promoted_mouse() -> bool {
+        (GetMessageExtraInfo().0 as u32 & 0xFFFF_FF00) == 0xFF51_5700
+    }
+
+    /// WM_POINTER touch/pen: unified gesture with the mouse
+    /// path — tap (within slop) selects / double-tap opens /
+    /// title tap toggles rollup; vertical drag scrolls 1:1
+    /// with rubber-band overscroll; release flings with
+    /// Android-style inertia from a smoothed velocity.
+    unsafe fn handle_pointer(w: &mut Wnd, hwnd: HWND, msg: u32,
+                             wparam: WPARAM, lparam: LPARAM) {
+        use windows::Win32::UI::Input::Pointer::GetPointerInfo;
+        let id = (wparam.0 & 0xffff) as u32;
+        let mut info = Default::default();
+        if GetPointerInfo(id, &mut info).is_err() { return; }
+        if info.pointerType != PT_TOUCH && info.pointerType != PT_PEN {
+            return; // real mouse keeps the mouse path
         }
-        for input in &inputs {
-            // Touch coords are hundredths of a pixel, screen space.
-            let mut pt = POINT { x: input.x / 100, y: input.y / 100 };
-            let _ = ScreenToClient(hwnd, &mut pt);
-            let (x, y) = (pt.x, pt.y);
-            let now = Instant::now();
-            if input.dwFlags.contains(TOUCHEVENTF_DOWN) {
-                w.touch = Some(TouchState { id: input.dwID, x, y,
-                    last_y: y, last_t: now, vel: 0.0, moved: false });
-            } else if input.dwFlags.contains(TOUCHEVENTF_MOVE) {
+        let mut pt = POINT { x: lo(lparam.0), y: hi(lparam.0) };
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let (x, y) = (pt.x, pt.y);
+        let now = Instant::now();
+        w.hover_enter();
+        match msg {
+            WM_POINTERDOWN | WM_NCPOINTERDOWN => {
+                let _ = SetFocus(Some(hwnd));
+                let mut tracker = VelocityTracker::default();
+                tracker.add(0.0, y as f32);
+                w.touch = Some(TouchState { id, x, y, last_y: y,
+                    start_t: now, tracker, moved: false });
+                if y >= TITLE_H as i32 {
+                    if let Some(p) = w.item_at(x, y) {
+                        w.selected = Some(p);
+                        w.draw();
+                    }
+                }
+            }
+            WM_POINTERUPDATE | WM_NCPOINTERUPDATE => {
                 if let Some(mut t) = w.touch.take() {
-                    if t.id == input.dwID {
-                        let dt = now.duration_since(t.last_t)
-                            .as_secs_f32().max(0.001);
-                        let dy = (y - t.last_y) as f32;
-                        if (y - t.y).abs() > 8 || (x - t.x).abs() > 8 {
+                    if t.id == id {
+                        t.tracker.add(now.duration_since(t.start_t)
+                            .as_secs_f32(), y as f32);
+                        let (dx, dy) = ((x - t.x) as f32,
+                                        (y - t.y) as f32);
+                        if !t.moved && is_drag(dx, dy)
+                            && scroll_gesture(dx, dy) {
                             t.moved = true;
-                        }
-                        if t.moved && w.expanded {
-                            let target = w.scroll.offset - dy;
-                            w.scroll.jump_to(target);
-                            t.vel = -dy / dt;
+                            if w.expanded {
+                                w.scroll.drag_by(dy);
+                                w.draw();
+                            }
+                        } else if t.moved && w.expanded {
+                            w.scroll.drag_by((y - t.last_y) as f32);
                             w.draw();
                         }
                         t.last_y = y;
-                        t.last_t = now;
                     }
                     w.touch = Some(t);
                 }
-            } else if input.dwFlags.contains(TOUCHEVENTF_UP) {
-                if let Some(t) = w.touch.take() {
+            }
+            _ => { // up
+                if let Some(mut t) = w.touch.take() {
+                    if t.id != id { w.touch = Some(t); return; }
+                    t.tracker.add(now.duration_since(t.start_t)
+                        .as_secs_f32(), y as f32);
                     if t.moved {
-                        // Fling like an app drawer.
-                        if t.vel.abs() > 50.0 {
-                            w.scroll.target = (w.scroll.offset
-                                + t.vel * 0.35).clamp(0.0, w.scroll.max);
-                        }
+                        w.scroll.fling(t.tracker.velocity());
                     } else if y < TITLE_H as i32 {
-                        // Tap titlebar toggles open/closed.
-                        w.toggle_rollup_local();
+                        if x >= 44
+                            && x <= w.data.fence.w as i32 - 44 {
+                            w.toggle_rollup_local();
+                        }
                     } else if let Some(p) = w.item_at(x, y) {
                         let double = w.last_tap.is_some_and(|(at, lx, ly)|
-                            now.duration_since(at) < Duration::from_millis(400)
-                            && (x - lx).abs() < 30 && (y - ly).abs() < 30);
+                            now.duration_since(at)
+                                < Duration::from_millis(400)
+                            && (x - lx).abs() < 44
+                            && (y - ly).abs() < 44);
                         w.selected = Some(p.clone());
                         if double {
                             w.open_item(&p);
@@ -1766,7 +1812,6 @@ mod imp {
                 }
             }
         }
-        let _ = CloseTouchInputHandle(handle);
     }
 
     pub struct Manager {
@@ -1965,9 +2010,6 @@ mod imp {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA,
                                   Box::into_raw(wnd) as isize);
                 DragAcceptFiles(hwnd, true);
-                use windows::Win32::UI::Input::Touch::RegisterTouchWindow;
-                let _ = RegisterTouchWindow(hwnd,
-                    windows::Win32::UI::Input::Touch::REGISTER_TOUCH_WINDOW_FLAGS(0));
                 // 6 ms tick: scroll/height/flash animation paced
                 // by DwmFlush while moving, idle ticks are cheap
                 // no-ops (no redraw unless something changed).
