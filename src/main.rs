@@ -76,6 +76,9 @@ struct Host {
     respawn_after: HashMap<String, Instant>,
     pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
     collapse_nonce: u64,
+    /// Sequencing: no picket starts opening until this instant
+    /// (another picket's closing animation has finished).
+    expand_gate_until_ms: u64,
     // Capture-all desktop shots: temporarily expand every picket
     // (config untouched) and step the host through hide settings
     // -> desktop -> pickets open -> restore settings.
@@ -254,6 +257,7 @@ fn main() {
         respawn_after: HashMap::new(),
         pending_combine: None,
         collapse_nonce: 0,
+        expand_gate_until_ms: 0,
         force_expand: false,
         capture_stage: None,
         settings_tab_restore: 0,
@@ -760,6 +764,7 @@ impl Host {
                 "homestead_camera_fps_mode": self.cfg.homestead_camera_fps_mode,
             },
             "collapseNonce": self.collapse_nonce,
+            "expandGateUntilMs": self.expand_gate_until_ms,
             "pendingCombine": self.pending_combine
                 .filter(|(src, ..)| *src == fence.id)
                 .and_then(|(_, dst, ..)| self.cfg.fences.iter()
@@ -834,6 +839,16 @@ impl Host {
                 post_camera_setting(self.homestead_tx.clone(), body);
             }
             "setCameraFpsMode" => { let m = v["mode"].as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; self.dirty=true; }
+            "animStart" => {
+                if v["kind"].as_str() == Some("collapse") {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64).unwrap_or(0);
+                    // Closing animation (280ms) must finish before
+                    // another picket's opening initiates.
+                    self.expand_gate_until_ms = now + 300;
+                }
+            }
             "configure" => self.show_settings = true,
             "rename" => {
                 let title = v["title"].as_str().unwrap_or("").to_string();

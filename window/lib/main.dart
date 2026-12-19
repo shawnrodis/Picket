@@ -1084,6 +1084,8 @@ class _PicketPageState extends State<PicketPage>
   Timer? _settleTimer;
   Timer? _diagEndTimer;
   bool _revealSawAnimating = false;
+  double? _revealH;
+  Timer? _expandGateTimer;
 
   // Selection is a notifier so selecting an icon rebuilds only the
   // two affected cells, not the whole grid.
@@ -1164,7 +1166,7 @@ class _PicketPageState extends State<PicketPage>
     SchedulerBinding.instance.addTimingsCallback(_diag.addTimings);
     _heightAnim = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 280),
     )..addListener(_heightAnimTick);
     kWindowChannel.setMethodCallHandler(_onNativeCall);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1197,6 +1199,7 @@ class _PicketPageState extends State<PicketPage>
   @override
   void dispose() {
     _collapseTimer?.cancel();
+    _expandGateTimer?.cancel();
     _diagEndTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
@@ -1370,6 +1373,21 @@ class _PicketPageState extends State<PicketPage>
   /// surface stretch icons vertically and step through relayouts;
   /// a region clip costs nothing and content never distorts.
   void _animateReveal(bool expand) {
+    // Sequencing: if another picket is still closing, wait for
+    // its animation to complete before opening this one.
+    if (expand && !_revealAnimating) {
+      final gate = asInt(_state['expandGateUntilMs'], 0);
+      final wait = gate - DateTime.now().millisecondsSinceEpoch;
+      if (wait > 0) {
+        _expandGateTimer?.cancel();
+        _expandGateTimer = Timer(Duration(milliseconds: wait), () {
+          if (mounted && _expanded) _animateReveal(true);
+        });
+        return;
+      }
+    }
+    _send(<String, dynamic>{
+      'type': 'animStart', 'kind': expand ? 'expand' : 'collapse'});
     _knownX ??= asDouble(_fence['x'], 0);
     _knownY ??= asDouble(_fence['y'], 0);
     _knownW ??= asDouble(_fence['w'], 400);
@@ -1388,10 +1406,13 @@ class _PicketPageState extends State<PicketPage>
     _diagEndTimer?.cancel();
     _diag.begin(expand ? 'expand' : 'collapse');
     _heightTween = Tween<double>(
-      begin: expand ? _titlebarPhysical : _fullHeight,
+      // Start from the current reveal height so reversing
+      // mid-animation never jumps.
+      begin: _revealH ?? (expand ? _titlebarPhysical : _fullHeight),
       end: expand ? _fullHeight : _titlebarPhysical,
     ).animate(
-      CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
+      CurvedAnimation(parent: _heightAnim!,
+          curve: expand ? Curves.easeOutQuart : Curves.easeInOutCubic),
     );
     unawaited(_heightAnim!.forward(from: 0));
   }
@@ -1399,6 +1420,7 @@ class _PicketPageState extends State<PicketPage>
   void _heightAnimTick() {
     final h = _heightTween?.value;
     if (h == null) return;
+    _revealH = h;
     if (_heightAnim?.isAnimating ?? false) _revealSawAnimating = true;
     // forward(from: 0) notifies listeners synchronously before the
     // ticker starts; treating that first tick as "done" ended the
