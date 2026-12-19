@@ -233,6 +233,7 @@ impl Config {
     }
     /// Daily layout backup, keep most recent 7.
     pub fn daily_backup(&mut self) {
+        if !self.daily_backups { return; }
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         if self.last_backup_day == today { return; }
         self.last_backup_day = today.clone();

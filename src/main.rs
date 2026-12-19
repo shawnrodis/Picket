@@ -170,6 +170,7 @@ struct Host {
     tray_rx: Option<std::sync::mpsc::Receiver<String>>,
     dirty: bool,
     last_scan: Instant,
+    last_backup_check: Instant,
     last_update_check: Instant,
     last_icon_hide: Instant,
     peek_key_was_down: bool,
@@ -382,6 +383,7 @@ fn main() {
         tray_rx,
         dirty: false,
         last_scan: Instant::now(),
+        last_backup_check: Instant::now(),
         last_update_check: Instant::now(),
         last_icon_hide: Instant::now(),
         peek_key_was_down: false,
@@ -515,6 +517,13 @@ impl Host {
 
     fn tick(&mut self) {
         self.seq.tick_timeout();
+        // Auto backup: daily, even if the app stays open across
+        // midnight (checked hourly; daily_backup no-ops same-day
+        // and when the toggle is off).
+        if self.last_backup_check.elapsed() > Duration::from_secs(3600) {
+            self.last_backup_check = Instant::now();
+            self.cfg.daily_backup();
+        }
         while let Ok((kind, outcome, opened)) = self.menu_rx.try_recv() {
             self.menu_open = false;
             let cmd = outcome.cmd;

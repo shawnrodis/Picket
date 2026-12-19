@@ -99,27 +99,45 @@ pub fn import_fences_xml(xml: &str) -> ImportReport {
     ImportReport { fences, notes }
 }
 
-/// Newest backup in the Fences Backups folder, if any.
-pub fn import_latest_backup() -> ImportReport {
-    let dir = fences_backup_dir();
-    let mut xmls: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().map(|e| e.path())
-            .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("xml")).unwrap_or(false))
-            .collect())
-        .unwrap_or_default();
+pub fn picket_backup_dir() -> PathBuf {
+    crate::model::config_dir().join("Backups")
+}
+
+fn newest_xml(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut xmls: Vec<PathBuf> = dirs.iter()
+        .flat_map(|dir| std::fs::read_dir(dir)
+            .map(|rd| rd.flatten().map(|e| e.path())
+                .filter(|p| p.extension()
+                    .map(|e| e.eq_ignore_ascii_case("xml")).unwrap_or(false))
+                .collect::<Vec<_>>())
+            .unwrap_or_default())
+        .collect();
     xmls.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    match xmls.last().and_then(|p| std::fs::read_to_string(p).ok()) {
-        Some(xml) => import_fences_xml(&xml),
+    xmls.pop()
+}
+
+/// Newest backup across BOTH the Fences Backups folder and
+/// Picket's own daily-backup folder, whichever was written last.
+pub fn import_latest_backup() -> ImportReport {
+    let dirs = [fences_backup_dir(), picket_backup_dir()];
+    match newest_xml(&dirs)
+        .and_then(|p| std::fs::read_to_string(&p).ok().map(|xml| (p, xml))) {
+        Some((path, xml)) => {
+            let mut report = import_any_xml(&xml);
+            let source = if path.starts_with(&dirs[1]) { "Picket" } else { "Fences" };
+            report.notes.push(format!(
+                "Used the newest backup: {} ({source}).",
+                path.file_name().unwrap_or_default().to_string_lossy()));
+            report
+        }
         None => ImportReport { fences: vec![], notes: vec![format!(
-            "No backup file found in {}.", dir.display())] },
+            "No backup file found in {} or {}.",
+            dirs[0].display(), dirs[1].display())] },
     }
 }
 
 pub fn has_backup() -> bool {
-    std::fs::read_dir(fences_backup_dir())
-        .map(|rd| rd.flatten().any(|e| e.path().extension()
-            .map(|x| x.eq_ignore_ascii_case("xml")).unwrap_or(false)))
-        .unwrap_or(false)
+    newest_xml(&[fences_backup_dir(), picket_backup_dir()]).is_some()
 }
 
 pub fn apply_import(cfg: &mut Config, report: ImportReport) -> Vec<String> {
@@ -152,6 +170,22 @@ mod tests {
             _ => panic!("expected portal"),
         }
     }
+    #[test]
+    fn newest_across_both_folders() {
+        let base = std::env::temp_dir()
+            .join(format!("picket-newest-{}", std::process::id()));
+        let (a, b) = (base.join("fences"), base.join("picket"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("old.xml"), "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(b.join("new.xml"), "x").unwrap();
+        std::fs::write(b.join("ignore.txt"), "x").unwrap();
+        assert_eq!(newest_xml(&[a, b]).unwrap()
+            .file_name().unwrap(), "new.xml");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }
 
 fn esc(s: &str) -> String {
