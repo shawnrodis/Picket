@@ -183,6 +183,9 @@ impl App {
                 placed.push((f.x, f.y, f.w, vh));
             }
         }
+        // Create the snap-preview overlay now, hidden: creating
+        // any window mid-drag breaks the OS drag (see win.rs).
+        win::snap_preview_init();
         win::set_start_with_windows(cfg.start_with_windows);
         cfg.daily_backup();
         if cfg.hide_desktop_icons {
@@ -240,6 +243,10 @@ impl App {
         }
     }
     fn save(&mut self) {
+        // Never write config / toggle the desktop icon layer
+        // mid-drag: sync_pos marked dirty every frame, so this
+        // ran per frame and flickered Explorer under the drag.
+        if self.dragging_fence.is_some() { return; }
         if self.dirty {
             win::set_desktop_icons_visible(!self.cfg.hide_desktop_icons);
             self.cfg.save();
@@ -373,7 +380,9 @@ impl eframe::App for App {
             self.last_update_check = Instant::now();
             self.update_rx = Some(updater::check_async());
         }
-        if self.last_scan.elapsed() > Duration::from_secs(2) {
+        if self.dragging_fence.is_some() {
+            self.last_scan = Instant::now();
+        } else if self.last_scan.elapsed() > Duration::from_secs(2) {
             self.desktop_items = model::desktop_items();
             self.last_scan = Instant::now();
         }
@@ -381,31 +390,6 @@ impl eframe::App for App {
         if !self.pending_fences.is_empty() {
             let pending = std::mem::take(&mut self.pending_fences);
             self.cfg.fences.extend(pending);
-        }
-        // Drag a fence onto another to combine as tabs.
-        if self.dragging_fence.is_some()
-            && !win::key_down(win::VK_LBUTTON) {
-            let src_id = self.dragging_fence.take().unwrap();
-            if self.cfg.tabs_enabled {
-                let (cx, cy) = win::cursor_pos();
-                let target = self.cfg.fences.iter()
-                    .find(|f| f.id != src_id
-                        && cx >= f.x && cx <= f.x + f.w
-                        && cy >= f.y && cy <= f.y + 34.0)
-                    .map(|f| f.id);
-                if let Some(tid) = target {
-                    if let Some(pos) = self.cfg.fences.iter()
-                        .position(|f| f.id == src_id) {
-                        let src = self.cfg.fences.remove(pos);
-                        if let Some(dst) = self.cfg.fences.iter_mut()
-                            .find(|f| f.id == tid) {
-                            dst.tabs.extend(src.tabs);
-                            dst.active_tab = dst.tabs.len() - 1;
-                        }
-                        self.dirty = true;
-                    }
-                }
-            }
         }
         // Pages: Alt+Left / Alt+Right.
         if self.cfg.pages_enabled {
@@ -468,8 +452,13 @@ impl eframe::App for App {
             }
             // Live snap preview: ghost outline where the dragged
             // picket will land (corner/edge/neighbour), so the
-            // snap is visible before release. Mouse-passthrough,
-            // never moves the dragged window itself (no wobble).
+            // snap is visible before release. Native layered
+            // overlay (win::snap_preview_*), NOT an egui viewport:
+            // spawning a viewport mid-OS-drag broke drag capture
+            // and painted an opaque white bar. The overlay is
+            // pre-created, colour-key transparent, mouse-
+            // passthrough and never activates.
+            let mut preview_shown = false;
             if let Some(drag_id) = self.dragging_fence {
                 if self.cfg.snap_enabled && !win::key_down(win::VK_SHIFT) {
                     if let Some(f) = self.cfg.fences.iter()
@@ -485,39 +474,27 @@ impl eframe::App for App {
                         let (nx, ny) = resolve_overlap(nx, ny, f.w, cur_h,
                             &win::work_areas(), &others);
                         if (nx - f.x).abs() > 1.0 || (ny - f.y).abs() > 1.0 {
-                            let builder = egui::ViewportBuilder::default()
-                                .with_title("Picket snap preview")
-                                .with_position([nx, ny])
-                                .with_inner_size([f.w, cur_h])
-                                .with_decorations(false)
-                                .with_transparent(true)
-                                .with_taskbar(false)
-                                .with_resizable(false)
-                                .with_has_shadow(false)
-                                .with_mouse_passthrough(true)
-                                .with_window_level(egui::WindowLevel::AlwaysOnTop);
-                            ctx.show_viewport_immediate(
-                                egui::ViewportId::from_hash_of("snap-preview"),
-                                builder, |ui, _class| {
-                                    let r = ui.max_rect().shrink(1.5);
-                                    ui.painter().rect_stroke(r, 8.0,
-                                        egui::Stroke::new(3.0,
-                                            egui::Color32::from_rgb(150, 120, 255)),
-                                        egui::StrokeKind::Inside);
-                                    ui.painter().rect_filled(r, 8.0,
-                                        egui::Color32::from_rgba_unmultiplied(
-                                            150, 120, 255, 36));
-                                });
+                            win::snap_preview_show(nx, ny, f.w, cur_h);
+                            preview_shown = true;
                         }
                     }
                 }
                 ctx.request_repaint();
+            }
+            if !preview_shown {
+                win::snap_preview_hide();
             }
             // Re-pin to desktop bottom periodically (Explorer restarts,
             // focus changes can raise windows).
             // Time-based, not frame-count: % 120 frames at high
             // refresh was under a second, and SetWindowPos that
             // often made small pickets wobble. 30 s is plenty.
+            if self.dragging_fence.is_some() {
+                // No re-pin SetWindowPos anywhere near a drag,
+                // and none immediately on release either.
+                self.last_pin = Instant::now();
+                self.last_icon_hide = Instant::now();
+            }
             if self.last_pin.elapsed() > Duration::from_secs(30)
                 && self.dragging_fence.is_none()
                 && self.resizing_fence.is_none() {
@@ -557,36 +534,52 @@ impl App {
             || self.hover_expanded.contains(&fence.id)
             || self.resizing_fence == Some(fence.id);
         let target_h = if expanded { fence.h } else { 34.0 };
+        let any_drag = self.dragging_fence.is_some();
         let cur = self.anim_h.entry(fence.id).or_insert(target_h);
-        if self.dragging_fence == Some(fence.id)
-            || self.resizing_fence == Some(fence.id) {
+        if any_drag {
+            // Height frozen for every picket during a drag: no
+            // animation step, no size change, nothing for the
+            // OS drag to fight.
+        } else if self.resizing_fence == Some(fence.id) {
             // No height animation fighting a drag/resize: lagging
             // height lets the pointer outrun the bottom edge,
             // which read as hover-leave and rolled the picket up.
             *cur = target_h;
         }
-        let k = 1.0 - (-dt / 0.09).exp();
-        *cur += (target_h - *cur) * k;
-        if (target_h - *cur).abs() < 1.0 { *cur = target_h; }
-        else { ctx.request_repaint(); }
+        if !any_drag {
+            let k = 1.0 - (-dt / 0.09).exp();
+            *cur += (target_h - *cur) * k;
+            if (target_h - *cur).abs() < 1.0 { *cur = target_h; }
+            else { ctx.request_repaint(); }
+        }
         let height = *cur;
         let mut builder = egui::ViewportBuilder::default()
             .with_title(format!("Picket picket {}", fence.id));
-        if self.dragging_fence != Some(fence.id) {
-            builder = builder.with_position([fence.x, fence.y]);
+        if !any_drag {
+            // Position, size and window level are only asserted
+            // when nothing is being dragged. Re-applying them
+            // every frame during an OS drag (SetWindowPos for
+            // every picket, HWND_BOTTOM for the dragged one)
+            // fought the drag and wobbled, worst at fractional
+            // DPI where logical->physical rounding oscillates.
+            // During a drag the builder carries no geometry at
+            // all: pure OS drag, zero app repositioning until
+            // release, when snap/overlap apply once.
+            builder = builder
+                .with_position([fence.x, fence.y])
+                .with_inner_size([fence.w, height])
+                .with_window_level(if peeking {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::AlwaysOnBottom
+                });
         }
         let builder = builder
-            .with_inner_size([fence.w, height])
             .with_decorations(false)
             .with_transparent(true)
             .with_taskbar(false)
             .with_resizable(false)
-            .with_has_shadow(false)
-            .with_window_level(if peeking {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::AlwaysOnBottom
-            });
+            .with_has_shadow(false);
         let vid = egui::ViewportId::from_hash_of(("picket", fence.id));
         let mut action = FenceAction::default();
         ctx.show_viewport_immediate(vid, builder, |ui, _class| {
@@ -616,7 +609,8 @@ impl App {
             self.resizing_fence = None;
             self.hover_seen.insert(fence.id, Instant::now());
         }
-        if fence.rolled_up && self.cfg.rollup_enabled {
+        if fence.rolled_up && self.cfg.rollup_enabled
+            && self.dragging_fence != Some(fence.id) {
             if self.resizing_fence == Some(fence.id) {
                 self.hover_seen.insert(fence.id, Instant::now());
                 self.hover_expanded.insert(fence.id);
@@ -1261,6 +1255,30 @@ impl App {
             self.dirty = true;
             return;
         }
+        // Drag-release is owned here (fence_ui clears
+        // dragging_fence and sets act.snap). The root UI used
+        // to also watch for button-up and clear dragging_fence
+        // first, re-enabling builder positioning while the OS
+        // drag was still finishing — a jump/wobble on release,
+        // and snap sometimes never fired.
+        if act.snap && self.cfg.tabs_enabled {
+            let (cx, cy) = win::cursor_pos();
+            let target = self.cfg.fences.iter().enumerate()
+                .find(|(i, o)| *i != idx
+                    && cx >= o.x && cx <= o.x + o.w
+                    && cy >= o.y && cy <= o.y + 34.0)
+                .map(|(_, o)| o.id);
+            if let Some(tid) = target {
+                let src = self.cfg.fences.remove(idx);
+                if let Some(dst) = self.cfg.fences.iter_mut()
+                    .find(|f| f.id == tid) {
+                    dst.tabs.extend(src.tabs);
+                    dst.active_tab = dst.tabs.len() - 1;
+                }
+                self.dirty = true;
+                return;
+            }
+        }
         let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter().enumerate()
             .filter(|(i, _)| *i != idx)
             .map(|(_, f)| (f.x, f.y, f.w,
@@ -1294,7 +1312,11 @@ impl App {
             if (f.x - pos.x).abs() > 0.5 || (f.y - pos.y).abs() > 0.5 {
                 f.x = pos.x;
                 f.y = pos.y;
-                self.dirty = true;
+                // In-memory only mid-drag (snap preview reads
+                // it); dirty/save happens once on release.
+                if self.dragging_fence.is_none() {
+                    self.dirty = true;
+                }
             }
         }
         if act.snap {

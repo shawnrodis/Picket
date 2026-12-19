@@ -47,6 +47,31 @@ pub fn pin_to_desktop(title: &str) {
     let _ = title;
 }
 
+/// Snap-preview ghost outline: a native layered window created
+/// once, hidden, at startup. It must NOT be an egui viewport:
+/// spawning a viewport mid-OS-drag broke the drag capture and
+/// painted an opaque white bar before its transparent surface
+/// composited. This one is WS_EX_LAYERED | WS_EX_TRANSPARENT |
+/// WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW with a colour-keyed
+/// interior, shown/hidden with SWP_NOACTIVATE only, so it can
+/// never take focus, clicks, or the drag.
+pub fn snap_preview_init() {
+    #[cfg(windows)]
+    unsafe { imp::snap_preview_init() }
+}
+
+pub fn snap_preview_show(x: f32, y: f32, w: f32, h: f32) {
+    #[cfg(windows)]
+    unsafe { imp::snap_preview_show(x, y, w, h) }
+    #[cfg(not(windows))]
+    let _ = (x, y, w, h);
+}
+
+pub fn snap_preview_hide() {
+    #[cfg(windows)]
+    unsafe { imp::snap_preview_hide() }
+}
+
 pub enum DesktopEvent {
     DoubleClick,
     /// Left+right mouse drag on the desktop: draw a fence.
@@ -203,6 +228,94 @@ mod imp {
             (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize));
         let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    // --- Snap preview overlay (see snap_preview_init) ---
+    static mut PREVIEW: Option<HWND> = None;
+    static mut PREVIEW_RECT: (i32, i32, i32, i32) = (0, 0, 0, 0);
+    // Colour key for the transparent interior. Magenta never
+    // appears in the violet outline, so only the border shows.
+    const KEY: COLORREF = COLORREF(0x00FF_00FF);
+    const OUTLINE: COLORREF = COLORREF(0x00FF_7896); // rgb(150,120,255)
+
+    unsafe extern "system" fn preview_proc(
+        hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                // Key-colour interior (keyed out = see-through),
+                // violet border. No white anywhere.
+                let key_brush = CreateSolidBrush(KEY);
+                FillRect(hdc, &rc, key_brush);
+                let _ = DeleteObject(key_brush.into());
+                let pen = CreatePen(PS_SOLID, 3, OUTLINE);
+                let old_pen = SelectObject(hdc, pen.into());
+                let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                let _ = Rectangle(hdc, rc.left + 1, rc.top + 1,
+                                  rc.right - 1, rc.bottom - 1);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(pen.into());
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub unsafe fn snap_preview_init() {
+        if PREVIEW.is_some() { return; }
+        let class: Vec<u16> = "PicketSnapPreview".encode_utf16()
+            .chain([0]).collect();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(preview_proc),
+            lpszClassName: PCWSTR(class.as_ptr()),
+            hbrBackground: HBRUSH::default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW,
+            PCWSTR(class.as_ptr()), PCWSTR::null(), WS_POPUP,
+            0, 0, 10, 10, None, None, None, None);
+        if let Ok(hwnd) = hwnd {
+            if !hwnd.is_invalid() {
+                let _ = SetLayeredWindowAttributes(
+                    hwnd, KEY, 0, LWA_COLORKEY);
+                PREVIEW = Some(hwnd);
+            }
+        }
+    }
+
+    pub unsafe fn snap_preview_show(x: f32, y: f32, w: f32, h: f32) {
+        snap_preview_init();
+        let Some(hwnd) = PREVIEW else { return };
+        let rect = (x.round() as i32, y.round() as i32,
+                    w.round() as i32, h.round() as i32);
+        if rect == PREVIEW_RECT && IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        PREVIEW_RECT = rect;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST),
+            rect.0, rect.1, rect.2.max(1), rect.3.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+
+    pub unsafe fn snap_preview_hide() {
+        if let Some(hwnd) = PREVIEW {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        PREVIEW_RECT = (0, 0, 0, 0);
     }
 
     static mut TX: Option<std::sync::mpsc::Sender<super::DesktopEvent>> = None;
