@@ -128,6 +128,13 @@ impl Sequencer {
     }
 }
 
+/// Which native menu a result belongs to (menus run on their
+/// own thread; the host loop must never block behind one).
+enum MenuKind {
+    Desktop(f32, f32),
+    Recycle,
+}
+
 struct Host {
     cfg: Config,
     desktop_items: Vec<PathBuf>,
@@ -174,6 +181,9 @@ struct Host {
     homestead_rx: std::sync::mpsc::Receiver<Option<Value>>,
     homestead_tx: std::sync::mpsc::Sender<Option<Value>>,
     homestead_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    menu_tx: std::sync::mpsc::Sender<(MenuKind, Option<i32>)>,
+    menu_rx: std::sync::mpsc::Receiver<(MenuKind, Option<i32>)>,
+    menu_open: bool,
 }
 
 fn window_exe() -> PathBuf {
@@ -312,6 +322,7 @@ fn main() {
         });
     }
     let (tray, tray_rx) = make_tray();
+    let (menu_tx, menu_rx) = std::sync::mpsc::channel();
     let mut host = Host {
         cfg,
         desktop_items: model::desktop_items(),
@@ -352,6 +363,9 @@ fn main() {
         homestead_rx,
         homestead_tx: homestead_tx_host,
         homestead_on,
+        menu_tx,
+        menu_rx,
+        menu_open: false,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -404,8 +418,59 @@ impl Host {
         }
     }
 
+    /// Show a native menu on its own thread; result lands in
+    /// menu_rx. One menu at a time.
+    fn show_menu(&mut self, kind: MenuKind,
+                 items: Vec<(i32, String)>, x: f32, y: f32) {
+        if self.menu_open { return; }
+        self.menu_open = true;
+        let tx = self.menu_tx.clone();
+        win::popup_menu_async(items, x, y, move |cmd| {
+            let _ = tx.send((kind, cmd));
+        });
+    }
+
+    fn desktop_menu_action(&mut self, cmd: Option<i32>, x: f32, y: f32) {
+        match cmd {
+            Some(1) => {
+                let mut f = Fence::group(
+                    "New picket", x, y, 520.0, 420.0);
+                f.page = self.cfg.page;
+                f.rolled_up = false;
+                self.cfg.fences.push(f);
+                self.enforce_no_overlap();
+                self.dirty = true;
+            }
+            Some(2) => self.add_homestead_widget(x, y),
+            Some(3) => {
+                self.peek_until = Some(
+                    Instant::now() + Duration::from_secs(3));
+            }
+            Some(4) => {
+                self.cfg.hidden = !self.cfg.hidden;
+                self.dirty = true;
+            }
+            Some(5) => self.open_settings(),
+            Some(6) => self.quitting = true,
+            _ => {}
+        }
+    }
+
     fn tick(&mut self) {
         self.seq.tick_timeout();
+        while let Ok((kind, cmd)) = self.menu_rx.try_recv() {
+            self.menu_open = false;
+            match kind {
+                MenuKind::Desktop(x, y) => {
+                    self.desktop_menu_action(cmd, x, y)
+                }
+                MenuKind::Recycle => match cmd {
+                    Some(1) => win::open_recycle_bin(),
+                    Some(2) => win::empty_recycle_bin(),
+                    _ => {}
+                },
+            }
+        }
         while let Ok((key, stream)) = self.conn_rx.try_recv() {
             if let Some(c) = self.children.get_mut(&key) {
                 c.writer = Some(stream);
@@ -446,29 +511,8 @@ impl Host {
                     }
                 }
                 win::DesktopEvent::ContextMenu(x, y) => {
-                    match win::desktop_menu(x, y, !self.cfg.hidden) {
-                        Some(1) => {
-                            let mut f = Fence::group(
-                                "New picket", x, y, 520.0, 420.0);
-                            f.page = self.cfg.page;
-                            f.rolled_up = false;
-                            self.cfg.fences.push(f);
-                            self.enforce_no_overlap();
-                            self.dirty = true;
-                        }
-                        Some(2) => self.add_homestead_widget(x, y),
-                        Some(3) => {
-                            self.peek_until = Some(
-                                Instant::now() + Duration::from_secs(3));
-                        }
-                        Some(4) => {
-                            self.cfg.hidden = !self.cfg.hidden;
-                            self.dirty = true;
-                        }
-                        Some(5) => self.open_settings(),
-                        Some(6) => self.quitting = true,
-                        _ => {}
-                    }
+                    let items = win::desktop_menu_items(!self.cfg.hidden);
+                    self.show_menu(MenuKind::Desktop(x, y), items, x, y);
                 }
                 win::DesktopEvent::CreateRect(x, y, w, h) => {
                     if self.cfg.create_gesture {
@@ -987,14 +1031,10 @@ impl Host {
                     // 84x104 bin window clips its text and its
                     // dismiss barrier is unreachable.
                     let (cx, cy) = win::cursor_pos();
-                    match win::popup_menu(&[
-                        (1, "Open"),
-                        (2, "Empty Recycle Bin"),
-                    ], cx, cy) {
-                        Some(1) => win::open_recycle_bin(),
-                        Some(2) => win::empty_recycle_bin(),
-                        _ => {}
-                    }
+                    self.show_menu(MenuKind::Recycle, vec![
+                        (1, "Open".to_string()),
+                        (2, "Empty Recycle Bin".to_string()),
+                    ], cx, cy);
                 }
                 "openRecycle" => win::open_recycle_bin(),
                 "emptyRecycle" => win::empty_recycle_bin(),

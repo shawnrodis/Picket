@@ -3138,7 +3138,7 @@ class _RecyclePageState extends State<RecyclePage> {
       body: Listener(
         behavior: HitTestBehavior.opaque,
         onPointerDown: (PointerDownEvent e) {
-          if (e.buttons == 2) {
+          if (e.buttons & 2 != 0) {
             _menu();
             return;
           }
@@ -3163,12 +3163,16 @@ class _RecyclePageState extends State<RecyclePage> {
           final now = DateTime.now();
           if (_lastTapAt != null &&
               now.difference(_lastTapAt!) <
-                  const Duration(milliseconds: 400)) {
+                  const Duration(milliseconds: 500)) {
             _lastTapAt = null;
             widget.host.send(<String, dynamic>{'type': 'openRecycle'});
           } else {
             _lastTapAt = now;
           }
+        },
+        onPointerCancel: (PointerCancelEvent e) {
+          _downPos = null;
+          _dragStarted = false;
         },
         child: Container(
           margin: const EdgeInsets.all(2),

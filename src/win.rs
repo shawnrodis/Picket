@@ -45,7 +45,23 @@ pub fn register_jump_list() {
 }
 
 pub fn open_recycle_bin() {
-    open_path(Path::new("shell:RecycleBinFolder"));
+    // ShellExecute on "shell:RecycleBinFolder" silently does
+    // nothing; Explorer is what resolves shell: locations.
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain([0]).collect()
+        };
+        let verb = wide("open");
+        let exe = wide("explorer.exe");
+        let arg = wide("shell:RecycleBinFolder");
+        let _ = ShellExecuteW(None, PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()), PCWSTR(arg.as_ptr()), None,
+            SW_SHOWNORMAL);
+    }
 }
 
 pub fn empty_recycle_bin() {
@@ -836,20 +852,51 @@ pub fn focus_settings_window() {
     }
 }
 
-/// Native popup menu owned by a hidden window of OUR process.
-/// The previous owner was Explorer's Progman window: a modal
-/// TrackPopupMenu owned by another process never receives the
-/// messages that dismiss it, so right-clicking the desktop
-/// froze input until Ctrl+Alt+Delete. Returns chosen id.
+/// Native popup menu owned by a window of OUR process, shown on
+/// a dedicated thread so the host loop never blocks behind it
+/// (a stuck menu used to freeze picket/bin event handling too).
+/// The chosen id (None if dismissed) goes to `done`.
+///
+/// Dismissal is the hard part: TrackPopupMenu only closes on an
+/// outside click / Esc when its owner is the FOREGROUND window.
+/// The host is a background process, so a plain
+/// SetForegroundWindow is refused by the foreground lock and
+/// the menu stayed open forever. The owner is therefore a real
+/// (1x1, tool-window) visible window, brought foreground via
+/// AttachThreadInput to the current foreground thread, with the
+/// Alt-key nudge as fallback; if another app activates anyway,
+/// WM_ACTIVATEAPP cancels the menu outright.
+pub fn popup_menu_async(
+    items: Vec<(i32, String)>, x: f32, y: f32,
+    done: impl FnOnce(Option<i32>) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let refs: Vec<(i32, &str)> = items.iter()
+            .map(|(id, label)| (*id, label.as_str())).collect();
+        done(popup_menu(&refs, x, y));
+    });
+}
+
 pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
     #[cfg(windows)]
     unsafe {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::Threading::{
+            AttachThreadInput, GetCurrentThreadId,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            keybd_event, SetFocus, KEYEVENTF_KEYUP, VK_MENU,
+        };
         use windows::Win32::UI::WindowsAndMessaging::*;
         unsafe extern "system" fn wndproc(
             hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if msg == WM_ACTIVATEAPP && w.0 == 0 {
+                // Another app took activation: cancel the menu
+                // instead of leaving it stranded on screen.
+                let _ = EndMenu();
+            }
             DefWindowProcW(hwnd, msg, w, l)
         }
         let class_name: Vec<u16> =
@@ -863,9 +910,9 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
         };
         let _ = RegisterClassW(&wc); // already-registered is fine
         let owner = CreateWindowExW(
-            WINDOW_EX_STYLE(0), PCWSTR(class_name.as_ptr()),
+            WS_EX_TOOLWINDOW, PCWSTR(class_name.as_ptr()),
             PCWSTR::null(), WS_POPUP,
-            x as i32, y as i32, 0, 0, None, None, Some(hinst.into()),
+            x as i32, y as i32, 1, 1, None, None, Some(hinst.into()),
             None).ok()?;
         let menu = CreatePopupMenu().ok()?;
         for (id, label) in items {
@@ -878,7 +925,29 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
                                     PCWSTR(wide.as_ptr()));
             }
         }
+        let _ = ShowWindow(owner, SW_SHOWNA);
+        // Take foreground from whoever has it (Explorer, after a
+        // desktop right-click): attach input queues so the
+        // foreground lock lets us through.
+        let fg = GetForegroundWindow();
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != me
+            && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(owner);
         let _ = SetForegroundWindow(owner);
+        let _ = SetFocus(Some(owner));
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        if GetForegroundWindow() != owner {
+            // Fallback: a synthetic Alt press grants foreground
+            // rights to the calling process.
+            keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
+            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+            let _ = SetForegroundWindow(owner);
+            let _ = SetFocus(Some(owner));
+        }
         let cmd = TrackPopupMenu(menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             x as i32, y as i32, None, owner, None);
@@ -892,11 +961,10 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
     { let _ = (items, x, y); None }
 }
 
-/// Native desktop right-click menu. Returns the chosen id:
-/// 1 new picket, 2 add Homestead widget, 3 peek,
-/// 4 enable/disable, 5 configure, 6 quit. None if dismissed.
-pub fn desktop_menu(x: f32, y: f32, enabled: bool) -> Option<i32> {
-    popup_menu(&[
+/// Desktop right-click menu items: 1 new picket, 2 add Homestead
+/// widget, 3 peek, 4 enable/disable, 5 configure, 6 quit.
+pub fn desktop_menu_items(enabled: bool) -> Vec<(i32, String)> {
+    [
         (1, "New picket"),
         (2, "Add Homestead widget"),
         (0, ""),
@@ -905,5 +973,5 @@ pub fn desktop_menu(x: f32, y: f32, enabled: bool) -> Option<i32> {
         (5, "Configure Picket..."),
         (0, ""),
         (6, "Quit Picket"),
-    ], x, y)
+    ].iter().map(|(id, label)| (*id, label.to_string())).collect()
 }
