@@ -111,6 +111,7 @@ fn main() {
                 let v: Value = serde_json::from_str(hello.trim()).unwrap_or(Value::Null);
                 let key = match v["hello"].as_str() {
                     Some("settings") => "settings".to_string(),
+                    Some("recycle") => "recycle".to_string(),
                     Some("show-settings") => "host".to_string(),
                     Some("picket") => format!("picket:{}", v["id"].as_u64().unwrap_or(0)),
                     _ => return,
@@ -343,6 +344,8 @@ impl Host {
         }
         let (mode, id) = if key == "settings" {
             ("settings", "0".to_string())
+        } else if key == "recycle" {
+            ("recycle", "0".to_string())
         } else {
             ("picket", key.trim_start_matches("picket:").to_string())
         };
@@ -393,6 +396,12 @@ impl Host {
         let mut desired: Vec<String> = Vec::new();
         if self.show_settings { desired.push("settings".into()); }
         if !self.cfg.hidden {
+            // Desktop icons are hidden as a layer, which would
+            // take the Recycle Bin with them; it stays loose as
+            // its own little window instead.
+            if self.cfg.hide_desktop_icons {
+                desired.push("recycle".into());
+            }
             for f in &self.cfg.fences {
                 if f.page == self.cfg.page {
                     desired.push(format!("picket:{}", f.id));
@@ -407,6 +416,8 @@ impl Host {
         for key in desired {
             let state = if key == "settings" {
                 self.settings_state()
+            } else if key == "recycle" {
+                self.recycle_state()
             } else {
                 let id: u64 = key.trim_start_matches("picket:")
                     .parse().unwrap_or(0);
@@ -468,6 +479,18 @@ impl Host {
             self.icon_cache.insert(path.clone(), out.clone());
         }
         out
+    }
+
+    fn recycle_state(&mut self) -> String {
+        let icon = self.icon_png(&PathBuf::from("shell:RecycleBinFolder"));
+        let (_, sh) = win::screen_size();
+        json!({
+            "type": "state",
+            "icon": icon,
+            "x": 14,
+            "y": (sh - 160).max(0),
+            "visible": !self.cfg.hidden,
+        }).to_string()
     }
 
     fn picket_state(&mut self, id: u64) -> Option<String> {
@@ -567,6 +590,15 @@ impl Host {
         let ty = v["type"].as_str().unwrap_or("");
         if key == "settings" {
             self.handle_settings_event(v);
+            return;
+        }
+        if key == "recycle" {
+            match ty {
+                "openRecycle" => win::open_recycle_bin(),
+                "emptyRecycle" => win::empty_recycle_bin(),
+                "configure" => self.show_settings = true,
+                _ => {}
+            }
             return;
         }
         if key == "host" {

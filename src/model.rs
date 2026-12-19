@@ -132,6 +132,11 @@ pub fn desktop_items() -> Vec<PathBuf> {
         for p in list_dir(&d) {
             let key = p.file_name().unwrap_or_default()
                 .to_string_lossy().to_lowercase();
+            // Recycle Bin stays loose on the desktop, never
+            // swallowed into a picket.
+            if key == "recycle bin.lnk" || key == "recycle bin" {
+                continue;
+            }
             if !seen.contains(&key) {
                 seen.push(key);
                 out.push(p);

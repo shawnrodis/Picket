@@ -3,6 +3,38 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picket_window/main.dart';
 
 void main() {
+  test('wheel spring settles without overshoot at any refresh rate', () {
+    for (final hz in <int>[60, 165, 240]) {
+      final chase = WheelChase(300);
+      var x = 0.0;
+      var frames = 0;
+      while (!chase.settled && frames < hz * 2) {
+        x = chase.step(x, 1 / hz);
+        expect(x, lessThanOrEqualTo(300));
+        frames++;
+      }
+      expect(chase.settled, isTrue);
+      expect(x, 300);
+      // Settles in well under half a second at every rate.
+      expect(frames / hz, lessThan(0.5));
+    }
+  });
+
+  test('wheel spring velocity is continuous across retargets', () {
+    final chase = WheelChase(100);
+    var x = 0.0;
+    var prevStep = 0.0;
+    for (var i = 0; i < 10; i++) {
+      final next = chase.step(x, 1 / 165);
+      prevStep = next - x;
+      x = next;
+    }
+    chase.target = 200; // another wheel tick mid-flight
+    final next = chase.step(x, 1 / 165);
+    // No velocity kick: step grows gently, never jumps multiples.
+    expect(next - x, lessThan(prevStep * 1.5 + 1));
+  });
+
   testWidgets('picket renders titlebar and items from host state',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(420, 320);
@@ -128,5 +160,64 @@ void main() {
     expect(find.text('Version 1.0.0'), findsOneWidget);
     expect(find.text('Venmo @Shawn-Rodis'), findsOneWidget);
     expect(find.text(r'Cash App $ShawnRodis'), findsOneWidget);
+  });
+
+  testWidgets('titlebar tap pins picket open', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(420, 320);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final host = Host();
+    host.state.value = <String, dynamic>{
+      'type': 'state',
+      'fence': <String, dynamic>{
+        'id': 1, 'title': 'Programs', 'x': 0, 'y': 0, 'w': 420, 'h': 320,
+        'rolled_up': true, 'active_tab': 0, 'sort': 'Name',
+        'list_view': false, 'icon_size': null, 'opacity': null,
+        'tint': null, 'locked': false,
+        'tabs': <dynamic>[<String, dynamic>{'title': 'Programs'}],
+      },
+      'items': <dynamic>[],
+      'portal': null,
+      'style': <String, dynamic>{
+        'opacity': 0.55, 'tint': <int>[10, 10, 14],
+        'titlebar_tint': <int>[5, 5, 8], 'icon_size': 40,
+        'show_titles': true, 'hide_scrollbars': true,
+        'corner_radius': 10, 'fade_until_mouseover': false,
+        'rollup_enabled': true, 'tabs_enabled': true,
+        'tabs_mouseover': false, 'lock_all': false, 'snap_enabled': true,
+      },
+      'visible': true, 'peek': false,
+    };
+    await tester.pumpWidget(PicketRoot(mode: 'picket', host: host));
+    await tester.pump();
+    await tester.tapAt(const Offset(210, 17));
+    await tester.pump();
+    expect(
+      host.sentWithoutSocket
+          .any((Json e) => e['type'] == 'toggleRollup'),
+      isTrue,
+    );
+  });
+
+  testWidgets('recycle bin loose icon opens on double tap',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(84, 104);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final host = Host();
+    host.state.value = <String, dynamic>{
+      'type': 'state', 'icon': '', 'x': 14, 'y': 14, 'visible': true,
+    };
+    await tester.pumpWidget(PicketRoot(mode: 'recycle', host: host));
+    await tester.pump();
+    expect(find.text('Recycle Bin'), findsOneWidget);
+    await tester.tapAt(const Offset(42, 52));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tapAt(const Offset(42, 52));
+    await tester.pump();
+    expect(
+      host.sentWithoutSocket.any((Json e) => e['type'] == 'openRecycle'),
+      isTrue,
+    );
   });
 }

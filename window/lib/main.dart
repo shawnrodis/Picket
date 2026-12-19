@@ -204,7 +204,9 @@ class PicketRoot extends StatelessWidget {
           ),
           home: isSettings
               ? SettingsPage(host: host, state: state)
-              : PicketPage(host: host, state: state),
+              : (mode == 'recycle'
+                  ? RecyclePage(host: host, state: state)
+                  : PicketPage(host: host, state: state)),
         );
       },
     );
@@ -627,6 +629,40 @@ class SlatsIcon extends StatelessWidget {
 // Picket window
 // ---------------------------------------------------------------------------
 
+/// Critically-damped spring for wheel scrolling. The old exponential
+/// chase jumped to full velocity on every wheel tick (velocity
+/// discontinuity = visible stutter, worst on high-res wheels sending
+/// many small deltas). A spring keeps velocity continuous across
+/// ticks: it eases in, peaks, and settles with no overshoot — the
+/// same trick egui's smoothed delta + chase produced, but in one
+/// integrator. Exact integration, so 60/165/240 Hz land identically.
+class WheelChase {
+  WheelChase(this.target);
+
+  double target;
+  double velocity = 0;
+  bool settled = false;
+
+  /// Natural frequency (rad/s). 26 settles a notch in ~160 ms.
+  static const double omega = 26;
+
+  /// Advance [current] by [dt] seconds; returns the new offset.
+  /// Sets [settled] when close enough to snap exactly to target.
+  double step(double current, double dt) {
+    final d = current - target;
+    if (d.abs() < 0.25 && velocity.abs() < 10) {
+      velocity = 0;
+      settled = true;
+      return target;
+    }
+    final decay = math.exp(-omega * dt);
+    final coeff = velocity + omega * d;
+    final next = target + (d + coeff * dt) * decay;
+    velocity = (velocity - omega * coeff * dt) * decay;
+    return next;
+  }
+}
+
 class PicketPage extends StatefulWidget {
   const PicketPage({super.key, required this.host, required this.state});
 
@@ -656,15 +692,14 @@ class _PicketPageState extends State<PicketPage>
   String? get _selectedPath => _selected.value;
   set _selectedPath(String? v) => _selected.value = v;
 
-  // Wheel target-chase (the egui version's feel): wheel ticks move a
-  // target, displayed offset chases it with a 55 ms exponential time
-  // constant. The Ticker is driven by the engine's vsync (DWM), so
-  // frames pace at the monitor's max refresh — 165 Hz on the main
-  // display, no 60 fps cap anywhere in the runner or Dart side.
-  // Restarting animateTo per tick was the stutter, worst on
-  // high-res wheels.
-  double? _wheelTarget;
+  // Wheel scrolling: ticks move a target, displayed offset follows
+  // with a critically-damped spring (see WheelChase). The Ticker is
+  // driven by the engine's vsync (DWM), so frames pace at the
+  // monitor's max refresh — 165 Hz on the main display, no 60 fps
+  // cap anywhere in the runner or Dart side.
+  WheelChase? _chase;
   Ticker? _chaseTicker;
+  String _precachedIcons = '';
   Duration? _lastChaseTick;
 
   // Rollup expand/collapse height animation (ease, vsync-paced).
@@ -687,6 +722,9 @@ class _PicketPageState extends State<PicketPage>
   bool? _lastLocked;
   String? _lastPortalDir;
   Offset _menuAnchor = Offset.zero;
+  Offset? _titleDownPos;
+  DateTime? _titleDownAt;
+  bool _titleDragStarted = false;
 
   Json get _state => widget.state ?? const <String, dynamic>{};
   Json get _fence => asJson(_state['fence']);
@@ -716,7 +754,10 @@ class _PicketPageState extends State<PicketPage>
       duration: const Duration(milliseconds: 220),
     )..addListener(_heightAnimTick);
     kWindowChannel.setMethodCallHandler(_onNativeCall);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncFromState());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncFromState();
+      _precacheIcons();
+    });
   }
 
   @override
@@ -724,7 +765,10 @@ class _PicketPageState extends State<PicketPage>
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.state, widget.state)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _syncFromState();
+        if (mounted) {
+          _syncFromState();
+          _precacheIcons();
+        }
       });
     }
   }
@@ -1186,10 +1230,44 @@ class _PicketPageState extends State<PicketPage>
       fit: BoxFit.contain,
       cacheWidth: decode,
       cacheHeight: decode,
-      filterQuality: FilterQuality.medium,
+      filterQuality: FilterQuality.low,
       gaplessPlayback: true,
       errorBuilder: (BuildContext c, Object e, StackTrace? s) => fallback(),
     );
+  }
+
+  /// Decode every icon up front, in small chunks between frames, so
+  /// rows entering the viewport mid-scroll never pay file-read +
+  /// decode on the scroll frame. That decode-on-entry was a prime
+  /// stutter source in a 100-icon picket.
+  void _precacheIcons() {
+    if (!mounted) return;
+    final dpr = ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+    final decode = math.max(1, (_iconSize * dpr).round());
+    final paths = <String>{
+      for (final raw in _items)
+        if (asString(asJson(raw)['icon']).isNotEmpty)
+          asString(asJson(raw)['icon']),
+    }.toList();
+    final signature = '$decode:${paths.join('|')}';
+    if (signature == _precachedIcons) return;
+    _precachedIcons = signature;
+    unawaited(() async {
+      for (var i = 0; i < paths.length; i += 12) {
+        if (!mounted || signature != _precachedIcons) return;
+        await Future.wait(<Future<void>>[
+          for (final path in paths.skip(i).take(12))
+            precacheImage(
+              ResizeImage(FileImage(File(path)),
+                  width: decode, height: decode),
+              context,
+            ).catchError((Object _) {}),
+        ]);
+        // Yield between chunks: precaching must never become the
+        // jank it exists to prevent.
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+      }
+    }());
   }
 
   void _select(String path) {
@@ -1294,11 +1372,13 @@ class _PicketPageState extends State<PicketPage>
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
+              // No text shadow: a blur per label re-rasters at
+              // fractional scroll offsets; white on frosted
+              // black reads fine without it.
               style: const TextStyle(
                 fontSize: 11,
                 height: 1.15,
                 color: Colors.white,
-                shadows: <Shadow>[Shadow(color: Colors.black54, blurRadius: 3)],
               ),
             ),
           ],
@@ -1369,29 +1449,22 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _chaseTick(Duration elapsed) {
-    if (!_scroll.hasClients || _wheelTarget == null) {
+    if (!_scroll.hasClients || _chase == null) {
       _stopChase();
       return;
     }
     final position = _scroll.position;
-    final target = _wheelTarget!
+    _chase!.target = _chase!.target
         .clamp(position.minScrollExtent, position.maxScrollExtent)
         .toDouble();
-    _wheelTarget = target;
     final last = _lastChaseTick;
     _lastChaseTick = elapsed;
     // First tick after (re)start: assume one 165 Hz frame.
     final dt = last == null
         ? 1 / 165
         : ((elapsed - last).inMicroseconds / 1e6).clamp(1 / 480, 0.05);
-    final diff = target - position.pixels;
-    if (diff.abs() < 0.5) {
-      position.jumpTo(target);
-      _stopChase();
-      return;
-    }
-    final alpha = 1 - math.exp(-dt / 0.055);
-    position.jumpTo(position.pixels + diff * alpha);
+    position.jumpTo(_chase!.step(position.pixels, dt.toDouble()));
+    if (_chase!.settled) _stopChase();
   }
 
   void _startChase() {
@@ -1402,7 +1475,7 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _stopChase() {
-    _wheelTarget = null;
+    _chase = null;
     _lastChaseTick = null;
     _chaseTicker?.stop();
   }
@@ -1415,10 +1488,18 @@ class _PicketPageState extends State<PicketPage>
     GestureBinding.instance.pointerSignalResolver.register(event, (e) {
       if (e is! PointerScrollEvent || !_scroll.hasClients) return;
       final position = _scroll.position;
-      final base = _wheelTarget ?? position.pixels;
-      _wheelTarget = (base + e.scrollDelta.dy)
+      final base = _chase?.target ?? position.pixels;
+      final target = (base + e.scrollDelta.dy)
           .clamp(position.minScrollExtent, position.maxScrollExtent)
           .toDouble();
+      // Retarget the running spring: velocity carries over, so
+      // back-to-back ticks accelerate smoothly instead of kicking.
+      if (_chase == null) {
+        _chase = WheelChase(target);
+      } else {
+        _chase!.target = target;
+        _chase!.settled = false;
+      }
       _startChase();
     });
   }
@@ -1438,7 +1519,12 @@ class _PicketPageState extends State<PicketPage>
     target = (target - _cellHeight)
         .clamp(position.minScrollExtent, position.maxScrollExtent)
         .toDouble();
-    _wheelTarget = target;
+    if (_chase == null) {
+      _chase = WheelChase(target);
+    } else {
+      _chase!.target = target;
+      _chase!.settled = false;
+    }
     _startChase();
   }
 
@@ -1516,8 +1602,15 @@ class _PicketPageState extends State<PicketPage>
         physics: const ClampingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics(),
         ),
-        cacheExtent: 800,
+        // Normal pickets build every cell once up front (layout is
+        // cheap; building rows mid-scroll is not). Huge portal
+        // folders keep a bounded cache.
+        cacheExtent: items.length <= 400 ? 100000 : 1200,
         addAutomaticKeepAlives: false,
+        // Cells carry their own RepaintBoundary; the sliver default
+        // would wrap a second layer around every cell.
+        addRepaintBoundaries: false,
+        addSemanticIndexes: false,
         padding: const EdgeInsets.all(6),
         itemCount: items.length,
         itemExtent: _rowHeight,
@@ -1532,8 +1625,10 @@ class _PicketPageState extends State<PicketPage>
             physics: const ClampingScrollPhysics(
               parent: AlwaysScrollableScrollPhysics(),
             ),
-            cacheExtent: 800,
+            cacheExtent: items.length <= 400 ? 100000 : 1200,
             addAutomaticKeepAlives: false,
+            addRepaintBoundaries: false,
+            addSemanticIndexes: false,
             padding: const EdgeInsets.all(6),
             gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
               maxCrossAxisExtent: _cellWidth,
@@ -1569,15 +1664,49 @@ class _PicketPageState extends State<PicketPage>
 
   Widget _titlebar(List<int> titlebarTint, double opacity) {
     final title = asString(_fence['title'], 'Picket');
-    return GestureDetector(
+    // Manual pointer handling, not GestureDetector tap-vs-pan: the
+    // pan recognizer kept winning the arena, so click-to-pin never
+    // fired — pickets only hover-opened and rolled back up the
+    // moment the mouse left for the desktop. Here a press that
+    // releases within 6 px pins/unpins; moving past 6 px starts
+    // the native window drag.
+    return Listener(
       behavior: HitTestBehavior.opaque,
-      onTap: _toggleRollup,
-      onPanStart: _locked
-          ? null
-          : (DragStartDetails d) => nativeCall('startDrag'),
-      onSecondaryTapDown: (TapDownDetails d) {
-        _menuAnchor = d.globalPosition;
-        unawaited(_showMenu());
+      onPointerDown: (PointerDownEvent e) {
+        if (e.buttons == 2) {
+          _menuAnchor = e.position;
+          unawaited(_showMenu());
+          return;
+        }
+        if (e.buttons != 1 || e.localPosition.dx < 40) return;
+        _titleDownPos = e.localPosition;
+        _titleDownAt = DateTime.now();
+        _titleDragStarted = false;
+      },
+      onPointerMove: (PointerMoveEvent e) {
+        final down = _titleDownPos;
+        if (down == null || _titleDragStarted || _locked) return;
+        if ((e.localPosition - down).distance > 6) {
+          _titleDragStarted = true;
+          nativeCall('startDrag');
+        }
+      },
+      onPointerUp: (PointerUpEvent e) {
+        final down = _titleDownPos;
+        final at = _titleDownAt;
+        _titleDownPos = null;
+        _titleDownAt = null;
+        if (down == null || _titleDragStarted) return;
+        if ((e.localPosition - down).distance <= 6 &&
+            at != null &&
+            DateTime.now().difference(at) <
+                const Duration(milliseconds: 500)) {
+          _toggleRollup();
+        }
+      },
+      onPointerCancel: (_) {
+        _titleDownPos = null;
+        _titleDownAt = null;
       },
       child: Container(
         height: kTitlebarHeight,
@@ -1850,6 +1979,17 @@ class _PicketPageState extends State<PicketPage>
     ];
   }
 
+  /// Fade-until-mouseover wrapper, only in the tree when enabled:
+  /// an always-present AnimatedOpacity is a full-window layer.
+  Widget _maybeFade(bool fade, Widget child) {
+    if (!fade) return child;
+    return AnimatedOpacity(
+      opacity: _hover ? 1 : 0.35,
+      duration: const Duration(milliseconds: 200),
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.state == null) {
@@ -1903,10 +2043,9 @@ class _PicketPageState extends State<PicketPage>
               _menuAnchor = d.globalPosition;
               unawaited(_showMenu());
             },
-            child: AnimatedOpacity(
-              opacity: fade && !_hover ? 0.35 : 1,
-              duration: const Duration(milliseconds: 200),
-              child: Stack(
+            child: _maybeFade(
+              fade,
+              Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
                   Container(
@@ -1922,10 +2061,10 @@ class _PicketPageState extends State<PicketPage>
                         color: Colors.white.withValues(alpha: 0.09),
                       ),
                     ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(radius),
-                      child: content,
-                    ),
+                    // No ClipRRect: it forces a full-window
+                    // saveLayer every frame. DWM already rounds
+                    // the window corners natively.
+                    child: content,
                   ),
                   ..._glowEdges(_snapSides, 0.95),
                   ..._glowEdges(_settleSides, _settleOpacity),
@@ -1933,6 +2072,141 @@ class _PicketPageState extends State<PicketPage>
                 ],
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loose Recycle Bin (desktop icons are hidden as a layer; the bin
+// stays loose on the desktop like a normal desktop icon)
+// ---------------------------------------------------------------------------
+
+class RecyclePage extends StatefulWidget {
+  const RecyclePage({super.key, required this.host, required this.state});
+
+  final Host host;
+  final Json? state;
+
+  @override
+  State<RecyclePage> createState() => _RecyclePageState();
+}
+
+class _RecyclePageState extends State<RecyclePage> {
+  bool _placed = false;
+  bool _selected = false;
+  Offset? _downPos;
+  DateTime? _lastTapAt;
+  bool _dragStarted = false;
+
+  @override
+  void didUpdateWidget(RecyclePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _place();
+  }
+
+  void _place() {
+    if (_placed || widget.state == null) return;
+    _placed = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      nativeCall('setGeometry', <String, dynamic>{
+        'x': asDouble(widget.state?['x'], 14),
+        'y': asDouble(widget.state?['y'], 14),
+        'w': 84,
+        'h': 104,
+      });
+    });
+  }
+
+  Future<void> _menu(Offset at) async {
+    final choice = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+      items: const <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(value: 'open', child: Text('Open')),
+        PopupMenuItem<String>(
+            value: 'empty', child: Text('Empty Recycle Bin')),
+      ],
+    );
+    if (choice == 'open') {
+      widget.host.send(<String, dynamic>{'type': 'openRecycle'});
+    } else if (choice == 'empty') {
+      widget.host.send(<String, dynamic>{'type': 'emptyRecycle'});
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _place();
+    final icon = asString(widget.state?['icon']);
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (PointerDownEvent e) {
+          if (e.buttons == 2) {
+            unawaited(_menu(e.position));
+            return;
+          }
+          _downPos = e.localPosition;
+          _dragStarted = false;
+          setState(() => _selected = true);
+        },
+        onPointerMove: (PointerMoveEvent e) {
+          final down = _downPos;
+          if (down == null || _dragStarted) return;
+          if ((e.localPosition - down).distance > 6) {
+            _dragStarted = true;
+            nativeCall('startDrag');
+          }
+        },
+        onPointerUp: (PointerUpEvent e) {
+          final down = _downPos;
+          _downPos = null;
+          if (down == null || _dragStarted) return;
+          if ((e.localPosition - down).distance > 6) return;
+          final now = DateTime.now();
+          if (_lastTapAt != null &&
+              now.difference(_lastTapAt!) <
+                  const Duration(milliseconds: 400)) {
+            _lastTapAt = null;
+            widget.host.send(<String, dynamic>{'type': 'openRecycle'});
+          } else {
+            _lastTapAt = now;
+          }
+        },
+        child: Container(
+          margin: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            color: _selected
+                ? kAccent.withValues(alpha: 0.35)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              if (icon.isNotEmpty)
+                Image.file(File(icon),
+                    width: 48, height: 48, fit: BoxFit.contain)
+              else
+                const Icon(Icons.delete_outline,
+                    size: 48, color: Colors.white),
+              const SizedBox(height: 4),
+              const Text(
+                'Recycle Bin',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: Colors.white,
+                  shadows: <Shadow>[
+                    Shadow(color: Colors.black, blurRadius: 4),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ),

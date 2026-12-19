@@ -17,6 +17,8 @@ enum class WindowMode {
   kPicket,
   // Normal overlapped settings window.
   kSettings,
+  // Loose Recycle Bin desktop icon (frameless, transparent).
+  kRecycle,
 };
 
 // A window that does nothing but host a Flutter view, plus the thin Win32

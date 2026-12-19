@@ -17,6 +17,20 @@ pub fn open_path(p: &Path) {
     let _ = p;
 }
 
+pub fn open_recycle_bin() {
+    open_path(Path::new("shell:RecycleBinFolder"));
+}
+
+pub fn empty_recycle_bin() {
+    #[cfg(windows)]
+    unsafe {
+        // No flags: Explorer's own confirmation prompt, like
+        // right-clicking the real Recycle Bin.
+        let _ = windows::Win32::UI::Shell::SHEmptyRecycleBinW(
+            None, windows::core::PCWSTR::null(), 0);
+    }
+}
+
 pub fn shortcut_target(p: &Path) -> Option<String> {
     // .url files are plain text; .lnk parsing is left to the shell
     // (target rules match .url + filename for now).
@@ -185,6 +199,11 @@ mod imp {
         ensure_com();
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
+        if p.to_string_lossy() == "shell:RecycleBinFolder" {
+            return shell_icon(p).or_else(|| {
+                icon_from_location(r"C:\Windows\System32\shell32.dll", 31)
+            });
+        }
         match ext.as_str() {
             "lnk" => lnk_icon(p).or_else(|| shell_icon(p)),
             "url" => url_icon(p).or_else(|| shell_icon(p)),

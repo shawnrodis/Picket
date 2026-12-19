@@ -489,9 +489,11 @@ HWND CreateSnapGhost() {
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
                              WindowMode mode)
     : project_(project), mode_(mode) {
-  if (mode_ == WindowMode::kPicket) {
+  if (mode_ != WindowMode::kSettings) {
     // Other picket processes find each other by this class name.
-    window_class_name_ = L"PicketWindow";
+    window_class_name_ =
+        mode_ == WindowMode::kRecycle ? L"PicketRecycleWindow"
+                                      : L"PicketWindow";
     window_style_ = WS_POPUP | WS_CLIPCHILDREN;
     // No taskbar button, no Alt-Tab entry.
     window_ex_style_ = WS_EX_TOOLWINDOW;
@@ -536,6 +538,12 @@ bool FlutterWindow::OnCreate() {
 
   if (mode_ == WindowMode::kPicket) {
     ApplyPicketBackdrop();
+  } else if (mode_ == WindowMode::kRecycle) {
+    // Transparent desktop-icon window: extend the DWM frame so
+    // the Flutter surface alpha shows the wallpaper through,
+    // with no acrylic panel behind the icon.
+    const MARGINS margins{-1, -1, -1, -1};
+    ::DwmExtendFrameIntoClientArea(GetHandle(), &margins);
   }
 
   // Register the channel before the first frame so Dart can set the real
@@ -664,7 +672,7 @@ void FlutterWindow::SetupMethodChannel() {
                 1, static_cast<int>(std::lround(GetDouble(*arguments, "h", 0))));
             UINT flags = SWP_NOACTIVATE;
             HWND insert_after = nullptr;
-            if (mode_ == WindowMode::kPicket && !peek_) {
+            if (mode_ != WindowMode::kSettings && !peek_) {
               insert_after = HWND_BOTTOM;
             } else {
               flags |= SWP_NOZORDER;
@@ -985,10 +993,15 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
     rect->bottom = std::min(rect->bottom, bounds.bottom);
   }
 
-  const long min_width =
-      mode_ == WindowMode::kPicket ? kPicketMinWidth : kSettingsMinWidth;
-  const long min_height =
-      mode_ == WindowMode::kPicket ? kPicketMinHeight : kSettingsMinHeight;
+  const long min_width = mode_ == WindowMode::kSettings
+                             ? kSettingsMinWidth
+                             : (mode_ == WindowMode::kRecycle ? 64
+                                                              : kPicketMinWidth);
+  const long min_height = mode_ == WindowMode::kSettings
+                              ? kSettingsMinHeight
+                              : (mode_ == WindowMode::kRecycle
+                                     ? 80
+                                     : kPicketMinHeight);
   if (RectWidth(*rect) < min_width) {
     if (sizing_left) {
       rect->left = rect->right - min_width;
@@ -1123,7 +1136,7 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
     case WM_WINDOWPOSCHANGING: {
       // Pickets live at the bottom of the z-order, even while being
       // dragged, unless peeking. Position and size are never touched.
-      if (mode_ == WindowMode::kPicket && !peek_) {
+      if (mode_ != WindowMode::kSettings && !peek_) {
         auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
         if (pos != nullptr) {
           pos->hwndInsertAfter = HWND_BOTTOM;
@@ -1137,11 +1150,13 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
       auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
       if (info != nullptr) {
         info->ptMinTrackSize.x = static_cast<LONG>(
-            mode_ == WindowMode::kPicket ? kPicketMinWidth
-                                         : kSettingsMinWidth);
+            mode_ == WindowMode::kSettings
+                ? kSettingsMinWidth
+                : (mode_ == WindowMode::kRecycle ? 64 : kPicketMinWidth));
         info->ptMinTrackSize.y = static_cast<LONG>(
-            mode_ == WindowMode::kPicket ? kPicketMinHeight
-                                         : kSettingsMinHeight);
+            mode_ == WindowMode::kSettings
+                ? kSettingsMinHeight
+                : (mode_ == WindowMode::kRecycle ? 80 : kPicketMinHeight));
       }
       return 0;
     }
