@@ -491,20 +491,26 @@ mod imp {
     }
 
     unsafe fn is_desktop(mut hwnd: HWND) -> bool {
-        for _ in 0..4 {
-            if hwnd.is_invalid() { return false; }
+        // Walk the whole parent chain to the root window.
+        // SHELLDLL_DefView alone is NOT the desktop: every
+        // File Explorer folder window contains one, and
+        // matching it hijacked Explorer's right-click menu
+        // (and empty clicks) with Picket's desktop menu.
+        let mut chain: Vec<String> = Vec::new();
+        for _ in 0..16 {
+            if hwnd.is_invalid() { break; }
             let mut buf = [0u16; 64];
             let n = GetClassNameW(hwnd, &mut buf);
-            let class = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-            if class == "Progman" || class == "WorkerW" || class == "SHELLDLL_DefView" {
-                return true;
-            }
+            chain.push(
+                String::from_utf16_lossy(&buf[..n.max(0) as usize]));
             match GetParent(hwnd) {
-                Ok(p) => hwnd = p,
-                Err(_) => return false,
+                Ok(p) if !p.is_invalid() => hwnd = p,
+                _ => break,
             }
         }
-        false
+        let refs: Vec<&str> =
+            chain.iter().map(|c| c.as_str()).collect();
+        super::class_chain_is_desktop(&refs)
     }
 }
 
@@ -1011,4 +1017,42 @@ pub fn desktop_menu_items(enabled: bool) -> Vec<(i32, String)> {
         (0, ""),
         (6, "Quit Picket"),
     ].iter().map(|(id, label)| (*id, label.to_string())).collect()
+}
+
+/// Is this window class chain (child -> root) the desktop?
+/// Only when the ROOT window is Progman/WorkerW. A File
+/// Explorer folder (CabinetWClass root) contains a
+/// SHELLDLL_DefView just like the desktop does, so matching
+/// DefView anywhere in the chain hijacks Explorer clicks.
+pub fn class_chain_is_desktop(chain: &[&str]) -> bool {
+    if chain.iter().any(|c| matches!(*c,
+        "CabinetWClass" | "ExploreWClass")) {
+        return false;
+    }
+    matches!(chain.last(), Some(&"Progman") | Some(&"WorkerW"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::class_chain_is_desktop;
+    #[test]
+    fn desktop_chains_match() {
+        assert!(class_chain_is_desktop(
+            &["SysListView32", "SHELLDLL_DefView", "Progman"]));
+        assert!(class_chain_is_desktop(
+            &["SysListView32", "SHELLDLL_DefView", "WorkerW"]));
+        assert!(class_chain_is_desktop(&["WorkerW"]));
+        assert!(class_chain_is_desktop(&["Progman"]));
+    }
+    #[test]
+    fn explorer_chains_do_not_match() {
+        // File Explorer folder window: same DefView, different root.
+        assert!(!class_chain_is_desktop(&[
+            "SysListView32", "SHELLDLL_DefView", "DUIViewWndClassName",
+            "DirectUIHWND", "ShellTabWindowClass", "CabinetWClass"]));
+        assert!(!class_chain_is_desktop(
+            &["SHELLDLL_DefView", "ExploreWClass"]));
+        assert!(!class_chain_is_desktop(&["Chrome_WidgetWin_1"]));
+        assert!(!class_chain_is_desktop(&[]));
+    }
 }
