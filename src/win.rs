@@ -79,16 +79,123 @@ mod imp {
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    pub unsafe fn file_icon_rgba(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
-        let wide: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
+    fn ensure_com() {
+        // Shell-link icon resolution (IShellLink / IExtractIcon behind
+        // SHGetFileInfo) needs COM on this thread. Without it many
+        // .lnk files come back as the generic white document icon
+        // while plain .exe icons still work.
+        thread_local! { static INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        INIT.with(|done| {
+            if !done.get() {
+                done.set(true);
+                unsafe {
+                    let _ = windows::Win32::System::Com::CoInitializeEx(
+                        None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+                }
+            }
+        });
+    }
+
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+
+    unsafe fn expand_env(s: &str) -> String {
+        use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+        let src = wide(s);
+        let mut buf = vec![0u16; 1024];
+        let n = ExpandEnvironmentStringsW(PCWSTR(src.as_ptr()), Some(&mut buf));
+        if n == 0 || n as usize > buf.len() { return s.to_string(); }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    /// Icon stored at (file, index) — a .lnk IconLocation or a .url
+    /// IconFile. ExtractIconEx handles .exe/.dll/.ico uniformly.
+    unsafe fn icon_from_location(file: &str, index: i32) -> Option<(usize, usize, Vec<u8>)> {
+        if file.is_empty() { return None; }
+        let path = expand_env(file);
+        let w = wide(&path);
+        let mut large = HICON::default();
+        let n = ExtractIconExW(PCWSTR(w.as_ptr()), index,
+            Some(&mut large), None, 1);
+        if n == 0 || large.is_invalid() { return None; }
+        hicon_rgba(large)
+    }
+
+    /// Resolve a .lnk through IShellLink: explicit IconLocation first,
+    /// then the target's own icon.
+    unsafe fn lnk_icon(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::{CoCreateInstance, IPersistFile,
+            CLSCTX_INPROC_SERVER, STGM};
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None,
+            CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let w = wide(&p.to_string_lossy());
+        persist.Load(PCWSTR(w.as_ptr()), STGM(0)).ok()?; // STGM_READ
+        let mut buf = vec![0u16; 1024];
+        let mut index: i32 = 0;
+        if link.GetIconLocation(&mut buf, &mut index).is_ok() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                let loc = String::from_utf16_lossy(&buf[..end]);
+                if let Some(icon) = icon_from_location(&loc, index) {
+                    return Some(icon);
+                }
+            }
+        }
+        let mut buf = vec![0u16; 1024];
+        if link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).is_ok() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                let target = expand_env(&String::from_utf16_lossy(&buf[..end]));
+                if let Some(icon) = shell_icon(Path::new(&target)) {
+                    return Some(icon);
+                }
+            }
+        }
+        None
+    }
+
+    /// .url files carry IconFile=/IconIndex= as plain text.
+    unsafe fn url_icon(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
+        let text = std::fs::read_to_string(p).ok()?;
+        let (mut file, mut index) = (String::new(), 0i32);
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("IconFile=") { file = v.trim().into(); }
+            if let Some(v) = line.strip_prefix("IconIndex=") {
+                index = v.trim().parse().unwrap_or(0);
+            }
+        }
+        icon_from_location(&file, index)
+    }
+
+    unsafe fn shell_icon(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
+        let w = wide(&p.to_string_lossy());
         let mut info = SHFILEINFOW::default();
-        let r = SHGetFileInfoW(PCWSTR(wide.as_ptr()), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+        let r = SHGetFileInfoW(PCWSTR(w.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
             Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_LARGEICON);
         if r == 0 || info.hIcon.is_invalid() { return None; }
+        hicon_rgba(info.hIcon)
+    }
+
+    pub unsafe fn file_icon_rgba(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
+        ensure_com();
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "lnk" => lnk_icon(p).or_else(|| shell_icon(p)),
+            "url" => url_icon(p).or_else(|| shell_icon(p)),
+            _ => shell_icon(p),
+        }
+    }
+
+    unsafe fn hicon_rgba(icon: HICON) -> Option<(usize, usize, Vec<u8>)> {
         let mut ii = ICONINFO::default();
-        if GetIconInfo(info.hIcon, &mut ii).is_err() {
-            let _ = DestroyIcon(info.hIcon);
+        if GetIconInfo(icon, &mut ii).is_err() {
+            let _ = DestroyIcon(icon);
             return None;
         }
         let mut bmp = BITMAP::default();
@@ -96,7 +203,7 @@ mod imp {
                    Some(&mut bmp as *mut _ as *mut _));
         let (w, h) = (bmp.bmWidth as usize, bmp.bmHeight as usize);
         if w == 0 || h == 0 || w > 256 || h > 256 {
-            cleanup(info.hIcon, &ii);
+            cleanup(icon, &ii);
             return None;
         }
         let hdc = GetDC(None);
@@ -112,7 +219,7 @@ mod imp {
         let lines = GetDIBits(hdc, ii.hbmColor, 0, h as u32,
             Some(px.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
         ReleaseDC(None, hdc);
-        cleanup(info.hIcon, &ii);
+        cleanup(icon, &ii);
         if lines == 0 { return None; }
         // BGRA -> RGBA; some icons come back with zero alpha.
         let mut any_alpha = false;

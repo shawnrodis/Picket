@@ -410,13 +410,23 @@ impl Host {
         let mut out = String::new();
         if let Some((w, h, rgba)) = win::file_icon_rgba(path) {
             use sha2::Digest;
-            let hash = sha2::Sha256::digest(path.to_string_lossy().as_bytes());
+            // Key on path + mtime + size so a retargeted shortcut
+            // re-extracts. icons-v2: v1 cached generic document
+            // icons for .lnk files before COM init was added.
+            let meta = std::fs::metadata(path).ok();
+            let stamp = meta.as_ref().map(|m| {
+                let secs = m.modified().ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()).unwrap_or(0);
+                format!("{}|{}|{}", path.to_string_lossy(), secs, m.len())
+            }).unwrap_or_else(|| path.to_string_lossy().to_string());
+            let hash = sha2::Sha256::digest(stamp.as_bytes());
             let name = format!("{}.png",
                 hash.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>());
-            let dir = model::config_dir().join("icons");
+            let dir = model::config_dir().join("icons-v2");
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join(name);
-            if !file.exists() {
+            if std::fs::metadata(&file).map(|m| m.len() == 0).unwrap_or(true) {
                 if let Ok(f) = std::fs::File::create(&file) {
                     let mut enc = png::Encoder::new(
                         std::io::BufWriter::new(f), w as u32, h as u32);
@@ -429,7 +439,11 @@ impl Host {
             }
             out = file.to_string_lossy().to_string();
         }
-        self.icon_cache.insert(path.clone(), out.clone());
+        // Never cache a failure: a transient shell hiccup would
+        // otherwise stick for the whole session.
+        if !out.is_empty() {
+            self.icon_cache.insert(path.clone(), out.clone());
+        }
         out
     }
 

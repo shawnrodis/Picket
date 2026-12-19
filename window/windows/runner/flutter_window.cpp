@@ -240,19 +240,32 @@ void SnapMovingRect(RECT& rect,
     }
   }
   for (const RECT& other : other_pickets) {
+    // Edge alignment (tops line up in a row, lefts line up in a
+    // column) must not require overlap on the other axis: pickets
+    // side by side with a gap still align vertically. Only require
+    // the picket to be reasonably near on that axis so a distant
+    // picket on another monitor cannot hijack the drag.
+    constexpr long kAlignProximity = 512;
     if (NearOverlap(rect.top, rect.bottom, other.top, other.bottom,
-                    kSnapDistance)) {
+                    kAlignProximity)) {
       consider_dx(other.left - rect.left);    // align left edges
       consider_dx(other.right - rect.right);  // align right edges
+    }
+    if (NearOverlap(rect.left, rect.right, other.left, other.right,
+                    kAlignProximity)) {
+      consider_dy(other.top - rect.top);      // align top edges
+      consider_dy(other.bottom - rect.bottom);// align bottom edges
+    }
+    // Adjacency (sit flush against it) does require overlap.
+    if (NearOverlap(rect.top, rect.bottom, other.top, other.bottom,
+                    kSnapDistance)) {
       consider_dx(other.right - rect.left);   // sit right of it
       consider_dx(other.left - rect.right);   // sit left of it
     }
     if (NearOverlap(rect.left, rect.right, other.left, other.right,
                     kSnapDistance)) {
-      consider_dy(other.top - rect.top);
-      consider_dy(other.bottom - rect.bottom);
-      consider_dy(other.bottom - rect.top);
-      consider_dy(other.top - rect.bottom);
+      consider_dy(other.bottom - rect.top);   // sit below it
+      consider_dy(other.top - rect.bottom);   // sit above it
     }
   }
   ShiftRect(rect, best_dx, best_dy);
@@ -650,19 +663,41 @@ int FlutterWindow::ComputeSnappedSides(
     }
   }
   for (const RECT& other : other_pickets) {
-    if (NearOverlap(rect.top, rect.bottom, other.top, other.bottom, 0)) {
-      if (rect.left == other.right || rect.left == other.left) {
+    // Alignment glow matches SnapMovingRect: aligned edges glow even
+    // when the pickets do not overlap on the other axis (a row of
+    // pickets with aligned tops), within the same proximity.
+    constexpr long kAlignProximity = 512;
+    if (NearOverlap(rect.top, rect.bottom, other.top, other.bottom,
+                    kAlignProximity)) {
+      if (rect.left == other.left) {
         sides |= kSideLeft;
       }
-      if (rect.right == other.left || rect.right == other.right) {
+      if (rect.right == other.right) {
+        sides |= kSideRight;
+      }
+    }
+    if (NearOverlap(rect.left, rect.right, other.left, other.right,
+                    kAlignProximity)) {
+      if (rect.top == other.top) {
+        sides |= kSideTop;
+      }
+      if (rect.bottom == other.bottom) {
+        sides |= kSideBottom;
+      }
+    }
+    if (NearOverlap(rect.top, rect.bottom, other.top, other.bottom, 0)) {
+      if (rect.left == other.right) {
+        sides |= kSideLeft;
+      }
+      if (rect.right == other.left) {
         sides |= kSideRight;
       }
     }
     if (NearOverlap(rect.left, rect.right, other.left, other.right, 0)) {
-      if (rect.top == other.bottom || rect.top == other.top) {
+      if (rect.top == other.bottom) {
         sides |= kSideTop;
       }
-      if (rect.bottom == other.top || rect.bottom == other.bottom) {
+      if (rect.bottom == other.top) {
         sides |= kSideBottom;
       }
     }
@@ -746,6 +781,53 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
       }
     }
 
+    // Snap the dragged edge to a neighbouring picket's edge too:
+    // align with its far/near edge on either axis, same proximity
+    // rule as moving.
+    if ((::GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+      constexpr long kAlignProximity = 512;
+      for (const RECT& other : GetOtherPicketRects(GetHandle())) {
+        if (NearOverlap(rect->top, rect->bottom, other.top, other.bottom,
+                        kAlignProximity)) {
+          if (sizing_left) {
+            if (std::abs(rect->left - other.left) <= kSnapDistance) {
+              rect->left = other.left;
+            } else if (std::abs(rect->left - other.right) <=
+                       kSnapDistance) {
+              rect->left = other.right;
+            }
+          }
+          if (sizing_right) {
+            if (std::abs(rect->right - other.right) <= kSnapDistance) {
+              rect->right = other.right;
+            } else if (std::abs(rect->right - other.left) <=
+                       kSnapDistance) {
+              rect->right = other.left;
+            }
+          }
+        }
+        if (NearOverlap(rect->left, rect->right, other.left, other.right,
+                        kAlignProximity)) {
+          if (sizing_top) {
+            if (std::abs(rect->top - other.top) <= kSnapDistance) {
+              rect->top = other.top;
+            } else if (std::abs(rect->top - other.bottom) <=
+                       kSnapDistance) {
+              rect->top = other.bottom;
+            }
+          }
+          if (sizing_bottom) {
+            if (std::abs(rect->bottom - other.bottom) <= kSnapDistance) {
+              rect->bottom = other.bottom;
+            } else if (std::abs(rect->bottom - other.top) <=
+                       kSnapDistance) {
+              rect->bottom = other.top;
+            }
+          }
+        }
+      }
+    }
+
     // Never size past the virtual desktop.
     const RECT bounds = VirtualDesktopBounds();
     rect->left = std::max(rect->left, bounds.left);
@@ -774,6 +856,14 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
   }
 
   last_move_rect_ = *rect;
+  if (mode_ == WindowMode::kPicket) {
+    const int sides = ComputeSnappedSides(*rect);
+    if (sides != last_sent_snap_) {
+      SendSnap(sides);
+    } else {
+      snapped_sides_ = sides;
+    }
+  }
 }
 
 void FlutterWindow::HandleExitSizeMove() {
