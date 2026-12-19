@@ -1666,6 +1666,45 @@ class _PicketPageState extends State<PicketPage>
 
   Future<void> _showMenu() async {
     if (_menuOpen) return;
+    _menuOpen = true;
+    // The menu renders inside this window, so a rolled picket
+    // (titlebar height) clips it. Auto-expand first, let the
+    // reveal finish, then show the full menu.
+    if (!_expanded && _rolled && _rollupEnabled) {
+      _diag.event('menu-auto-expand');
+      _collapseTimer?.cancel();
+      _hoverIntentTimer?.cancel();
+      _send(<String, dynamic>{'type': 'expandRequest'});
+      if (asBool(_state['otherHoverOpen'], false) && !_revealAnimating) {
+        // Another picket is open/closing: host grants after its
+        // close finishes (grant handler expands us). Wait for
+        // that, capped so the menu never hangs.
+        _waitingExpand = true;
+        final deadline =
+            DateTime.now().add(const Duration(milliseconds: 900));
+        while (mounted && !_hoverExpanded &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+        }
+        _waitingExpand = false;
+      }
+      if (mounted && !_hoverExpanded) {
+        setState(() => _hoverExpanded = true);
+        _beginExpandReveal();
+      }
+    }
+    // Wait out any reveal in flight so the menu opens at full
+    // height, not mid-animation.
+    final animDeadline =
+        DateTime.now().add(const Duration(milliseconds: 600));
+    while (mounted && _revealAnimating &&
+        DateTime.now().isBefore(animDeadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+    }
+    if (!mounted) {
+      _menuOpen = false;
+      return;
+    }
     final fence = _fence;
     final style = _style;
     final listView = asBool(fence['list_view'], false);
@@ -1677,7 +1716,6 @@ class _PicketPageState extends State<PicketPage>
     final tint = fence['tint'] is List ? asRgb(fence['tint'], const [0, 0, 0]) : null;
     final showTitles = asBool(style['show_titles'], true);
     final size = MediaQuery.sizeOf(context);
-    _menuOpen = true;
     String? choice;
     try {
       choice = await showMenu<String>(
