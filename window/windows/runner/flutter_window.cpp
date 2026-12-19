@@ -767,6 +767,19 @@ void FlutterWindow::SetupMethodChannel() {
             }
           }
           result->Success();
+        } else if (method == "forceRedraw") {
+          // Clean repaint on demand: clears stale surface
+          // remnants (empty pill in the title bar after a
+          // menu/picket close) when no fresh frame follows.
+          if (hwnd != nullptr) {
+            ::RedrawWindow(hwnd, nullptr, nullptr,
+                           RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+                               RDW_ALLCHILDREN);
+          }
+          if (flutter_controller_) {
+            flutter_controller_->ForceRedraw();
+          }
+          result->Success();
         } else if (method == "setPeek") {
           peek_ = arguments ? GetBool(*arguments, "peek", false) : false;
           if (mode_ == WindowMode::kPicket && hwnd != nullptr) {

@@ -1086,6 +1086,10 @@ class _PicketPageState extends State<PicketPage>
   bool _hover = false;
   bool _hoverExpanded = false;
   bool _menuOpen = false;
+  // True while a closed menu's exit animation may still be
+  // painting; collapsing into it left an empty pill behind
+  // the title bar sometimes.
+  bool _menuSettling = false;
   String? _combinePromptFor;
   int _lastWheelMs = 0;
   int _collapseNonce = 0;
@@ -1438,6 +1442,18 @@ class _PicketPageState extends State<PicketPage>
   /// surface stretch icons vertically and step through relayouts;
   /// a region clip costs nothing and content never distorts.
   void _animateReveal(bool expand) {
+    if (!expand && (_menuOpen || _menuSettling)) {
+      // Never shrink under a menu (or its exit animation):
+      // the clipped remnant painted as an empty pill inside
+      // the title bar. Retry once the menu has settled.
+      _diag.event('collapse-deferred-menu');
+      Timer(const Duration(milliseconds: 120), () {
+        if (mounted && !_expanded && !_revealAnimating) {
+          _animateReveal(false);
+        }
+      });
+      return;
+    }
     _send(<String, dynamic>{
       'type': 'animStart', 'kind': expand ? 'expand' : 'collapse'});
     _knownX ??= asDouble(_fence['x'], 0);
@@ -1543,6 +1559,24 @@ class _PicketPageState extends State<PicketPage>
       });
       // Actual completion: host may now grant a queued opener.
       _send(<String, dynamic>{'type': 'animDone', 'kind': 'collapse'});
+      // The native force-redraw in setGeometryReveal renders
+      // the pre-collapse frame; if no fresh frame follows
+      // (occluded/idle), a stale menu remnant survives as an
+      // empty pill in the title bar. Force clean repaints
+      // after the post-collapse frame and once more shortly
+      // after, while still rolled.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_expanded) {
+          _diag.event('collapse-cleanup', 'post-frame');
+          nativeCall('forceRedraw', const <String, dynamic>{});
+        }
+      });
+      Timer(const Duration(milliseconds: 150), () {
+        if (mounted && !_expanded && !_revealAnimating) {
+          _diag.event('collapse-cleanup', 'delayed');
+          nativeCall('forceRedraw', const <String, dynamic>{});
+        }
+      });
     }
     if (mounted) setState(() {}); // drop _displayExpanded after collapse
   }
@@ -1629,7 +1663,8 @@ class _PicketPageState extends State<PicketPage>
     if (_keepOpen || !_hoverExpanded) return;
     // 350ms grace so brief excursions (menu, scrollbar) don't collapse.
     _collapseTimer = Timer(const Duration(milliseconds: 350), () {
-      if (!mounted || _hover || _menuOpen || _keepOpen) return;
+      if (!mounted || _hover || _menuOpen || _menuSettling ||
+          _keepOpen) return;
       setState(() => _hoverExpanded = false);
       _syncHeightOnly();
     });
@@ -1684,6 +1719,7 @@ class _PicketPageState extends State<PicketPage>
   Future<void> _showMenu() async {
     if (_menuOpen) return;
     _menuOpen = true;
+    _diag.event('menu-open', 'expanded=$_expanded');
     // The menu renders inside this window, so a rolled picket
     // (titlebar height) clips it. Auto-expand first, let the
     // reveal finish, then show the full menu.
@@ -1792,7 +1828,25 @@ class _PicketPageState extends State<PicketPage>
       );
     } finally {
       _menuOpen = false;
-      if (!_hover) _scheduleCollapse();
+      _diag.event('menu-close', choice == null ? 'dismissed' : 'choice');
+      // showMenu completes when the route pops, but its exit
+      // animation keeps painting briefly. Collapsing during
+      // it clipped the remnant into the title bar as an
+      // empty pill sometimes. Let it settle, force a clean
+      // frame, then collapse.
+      _menuSettling = true;
+      Timer(const Duration(milliseconds: 320), () {
+        _menuSettling = false;
+        if (!mounted) return;
+        _diag.event('menu-settled');
+        setState(() {});
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            nativeCall('forceRedraw', const <String, dynamic>{});
+          }
+        });
+        if (!_hover) _scheduleCollapse();
+      });
     }
     if (!mounted || choice == null) return;
     switch (choice) {
