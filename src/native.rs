@@ -14,7 +14,7 @@
 //! mid-drag. Settings stays egui; everything else (rules,
 //! import, backups, updater, scroll physics) is unchanged.
 
-use crate::model::{Fence, SortMode};
+use crate::model::{expanded_height, Fence, SortMode};
 use std::path::PathBuf;
 
 #[derive(Clone, PartialEq)]
@@ -162,6 +162,18 @@ pub fn hover_should_collapse(resizing: bool, since_seen: std::time::Duration) ->
     !resizing && since_seen > std::time::Duration::from_millis(350)
 }
 
+/// Is this grab point on a resize edge/corner (mirrors the
+/// WM_NCHITTEST zones)? A rolled picket is 34 px tall with a
+/// 30 px titlebar, so classifying grabs by titlebar alone
+/// mistook bottom-edge drags for titlebar drags and the
+/// resize was thrown away on release.
+pub fn resize_grab(x: f32, y: f32, w: f32, h: f32) -> bool {
+    let (e, c) = (8.0, 16.0);
+    (x < c && y < c) || (x > w - c && y < c)
+        || (x < c && y > h - c) || (x > w - c && y > h - c)
+        || y < e || y > h - e || x < e || x > w - e
+}
+
 /// Grid cell origin: view inset, scroll shifts rows only.
 pub fn grid_cell(view: (f32, f32), col: usize, row: usize,
                  cell_w: f32, cell_h: f32, offset: f32)
@@ -220,6 +232,20 @@ mod tests {
                    (2700.0, 100.0));
         assert_eq!(resolve_overlap(3900.0, 100.0, 300.0, 34.0, &two, &[]),
                    (3700.0, 100.0));
+    }
+
+    #[test]
+    fn rolled_bottom_edge_is_a_resize_grab() {
+        // Rolled picket: 520x34, titlebar 30. Bottom edge and
+        // bottom corners resize; titlebar centre drags.
+        assert!(resize_grab(260.0, 30.0, 520.0, 34.0));
+        assert!(resize_grab(260.0, 33.0, 520.0, 34.0));
+        assert!(resize_grab(4.0, 30.0, 520.0, 34.0));
+        assert!(resize_grab(516.0, 30.0, 520.0, 34.0));
+        assert!(!resize_grab(260.0, 15.0, 520.0, 34.0));
+        // Expanded picket edges.
+        assert!(resize_grab(260.0, 416.0, 520.0, 420.0));
+        assert!(!resize_grab(260.0, 200.0, 520.0, 420.0));
     }
 
     #[test]
@@ -562,7 +588,8 @@ mod imp {
         fn id(&self) -> u64 { self.data.fence.id }
         fn locked(&self) -> bool { self.data.fence.locked || self.style.lock_all }
         fn target_h(&self) -> f32 {
-            if self.expanded { self.data.fence.h } else { ROLLED_H }
+            if self.expanded { expanded_height(self.data.fence.h) }
+            else { ROLLED_H }
         }
         fn layout(&self) -> Layout {
             let f = &self.data.fence;
@@ -880,6 +907,37 @@ mod imp {
                 || !self.style.rollup_enabled;
             let _ = self.tx.send(Event::ToggleRollup(self.id()));
         }
+        /// Pointer entered the picket (client or titlebar).
+        /// The titlebar hit-tests as HTCAPTION, so hovering it
+        /// delivers WM_NCMOUSEMOVE, never WM_MOUSEMOVE — a
+        /// rolled picket is all titlebar, so hover-expand must
+        /// listen to both. Track leave for both areas too.
+        fn hover_enter(&mut self) {
+            self.hover_seen = Instant::now();
+            if self.hover { return; }
+            self.hover = true;
+            unsafe {
+                for flags in [TME_LEAVE, TME_LEAVE | TME_NONCLIENT] {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: flags,
+                        hwndTrack: self.hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            if self.data.fence.rolled_up && self.style.rollup_enabled {
+                self.expanded = true;
+            }
+            self.draw();
+        }
+        fn hover_leave(&mut self) {
+            if !self.hover { return; }
+            self.hover = false;
+            self.hover_seen = Instant::now();
+            self.draw();
+        }
         fn start_edit(&mut self, kind: EditKind) {
             self.end_edit(false);
             let f = &self.data.fence;
@@ -1072,10 +1130,31 @@ mod imp {
                 if crate::win::key_down(0x0D) { self.end_edit(true); }
                 else if crate::win::key_down(0x1B) { self.end_edit(false); }
             }
+            // Reconcile hover with the real cursor position.
+            // Client/non-client leave messages can arrive out
+            // of order when crossing the titlebar/body border,
+            // which would strand hover=false under a stationary
+            // pointer; the tick is the ground truth.
+            if !self.dragging && !self.resizing && self.edit.is_none() {
+                unsafe {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok()
+                        && GetWindowRect(self.hwnd, &mut rc).is_ok() {
+                        let inside = pt.x >= rc.left && pt.x < rc.right
+                            && pt.y >= rc.top && pt.y < rc.bottom;
+                        if inside {
+                            self.hover_enter();
+                        } else {
+                            self.hover_leave();
+                        }
+                    }
+                }
+            }
             // Hover collapse after grace.
             if self.data.fence.rolled_up && self.style.rollup_enabled
                 && self.expanded && !self.hover && !self.dragging
-                && !self.resizing
+                && !self.resizing && self.edit.is_none()
                 && hover_should_collapse(false,
                     now.duration_since(self.hover_seen)) {
                 self.expanded = false;
@@ -1167,21 +1246,32 @@ mod imp {
                 LRESULT(HTCLIENT as isize)
             }
             WM_ENTERSIZEMOVE => {
-                // Distinguish drag vs resize by hit-test of the
-                // grab point: titlebar = drag, edges = resize.
+                // Distinguish drag vs resize by the grab point:
+                // edges/corners = resize, titlebar centre = drag.
+                // (Titlebar height alone misclassifies the bottom
+                // edge of a rolled picket, which is nearly all
+                // titlebar.)
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let mut rc = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rc);
-                let ly = pt.y - rc.top;
-                if ly < TITLE_H as i32 {
+                let (lx, ly) = ((pt.x - rc.left) as f32,
+                                (pt.y - rc.top) as f32);
+                let (ww, hh) = ((rc.right - rc.left) as f32,
+                                (rc.bottom - rc.top) as f32);
+                if !resize_grab(lx, ly, ww, hh) {
                     w.dragging = true;
                 } else {
                     w.resizing = true;
                     w.expanded = true;
                     w.hover_seen = Instant::now();
-                    if (w.anim_h - w.data.fence.h).abs() > 0.5 {
-                        w.set_height(w.data.fence.h);
+                    // Bottom-edge drag on a rolled picket expands
+                    // from the rolled height, following the
+                    // cursor; other resizes open to full height.
+                    let bottom_grab = ly > hh - 16.0;
+                    let full = expanded_height(w.data.fence.h);
+                    if !bottom_grab && (w.anim_h - full).abs() > 0.5 {
+                        w.set_height(full);
                         w.draw();
                     }
                 }
@@ -1224,7 +1314,7 @@ mod imp {
                 let rc = &mut *(lparam.0 as *mut RECT);
                 // Min size.
                 if rc.right - rc.left < 220 { rc.right = rc.left + 220; }
-                if rc.bottom - rc.top < 120 { rc.bottom = rc.top + 120; }
+                if rc.bottom - rc.top < 64 { rc.bottom = rc.top + 64; }
                 // Stop at work-area edges (taskbar) and
                 // neighbours instead of overlapping them.
                 let others: Vec<(f32, f32, f32, f32)> = w.others.iter()
@@ -1310,8 +1400,13 @@ mod imp {
                     w.flash_until = Some(Instant::now()
                         + Duration::from_millis(400));
                 }
-                let full_h = if was_drag { w.data.fence.h }
-                    else { vis_h.max(120.0) };
+                // A resize ending below a usable expanded
+                // height (e.g. a bottom-edge click on a rolled
+                // picket) must not overwrite the stored full
+                // height; it springs back to it on expand.
+                let full_h = if was_drag || vis_h < 240.0 {
+                    expanded_height(w.data.fence.h)
+                } else { vis_h };
                 w.data.fence.x = rc.left as f32;
                 w.data.fence.y = rc.top as f32;
                 w.data.fence.w = (rc.right - rc.left) as f32;
@@ -1323,23 +1418,20 @@ mod imp {
                 w.draw();
                 LRESULT(0)
             }
+            WM_NCMOUSEMOVE => {
+                // Titlebar/edges hit-test as non-client
+                // (HTCAPTION/HTTOP/...), so this is the hover
+                // message a rolled picket actually receives.
+                w.hover_enter();
+                LRESULT(0)
+            }
+            WM_NCMOUSELEAVE => {
+                w.hover_leave();
+                LRESULT(0)
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = (lo(lparam.0), hi(lparam.0));
-                if !w.hover {
-                    w.hover = true;
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&mut tme);
-                    if w.data.fence.rolled_up && w.style.rollup_enabled {
-                        w.expanded = true;
-                    }
-                    w.draw();
-                }
-                w.hover_seen = Instant::now();
+                w.hover_enter();
                 // Tabs mouseover switching.
                 if w.style.tabs_mouseover && w.expanded {
                     if let Some(ty) = w.layout().tabs_y {
@@ -1391,10 +1483,8 @@ mod imp {
                 }
                 LRESULT(0)
             }
-            0x02A3 /* WM_MOUSELEAVE */ => {
-                w.hover = false;
-                w.hover_seen = Instant::now();
-                w.draw();
+            WM_MOUSELEAVE => {
+                w.hover_leave();
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {

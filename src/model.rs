@@ -145,12 +145,26 @@ pub fn config_dir() -> PathBuf {
 }
 pub fn config_path() -> PathBuf { config_dir().join("config.json") }
 
+/// Expanded height is the stored full height. A stored
+/// height at/below one icon row is corruption (a rolled or
+/// minimum resize height got saved as the full height), so
+/// repair it to a usable default instead of expanding to
+/// a single row.
+pub fn expanded_height(stored: f32) -> f32 {
+    if stored <= 140.0 { 420.0 } else { stored.max(240.0) }
+}
+
 impl Config {
     pub fn load() -> Self {
-        std::fs::read_to_string(config_path())
+        let mut cfg: Self = std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for f in cfg.fences.iter_mut()
+            .chain(cfg.layouts.values_mut().flatten()) {
+            f.h = expanded_height(f.h);
+        }
+        cfg
     }
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(config_dir());
@@ -395,6 +409,13 @@ pub fn route(p: &Path, rules: &[Rule]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expanded_height_repairs_one_row_corruption() {
+        assert_eq!(expanded_height(520.0), 520.0);
+        assert_eq!(expanded_height(120.0), 420.0);
+        assert_eq!(expanded_height(34.0), 420.0);
+        assert_eq!(expanded_height(200.0), 240.0);
+    }
     #[test]
     fn routing() {
         let rules = default_rules();
