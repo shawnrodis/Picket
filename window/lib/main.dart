@@ -3514,9 +3514,16 @@ class _SettingsPageState extends State<SettingsPage> {
             )),
         ]),
         const SizedBox(height: 8),
-        _button('Add Homestead widget picket',
-            () => _action('addHomesteadWidget'),
-            icon: Icons.widgets_outlined),
+        Wrap(spacing: 10, runSpacing: 8, children: <Widget>[
+          _button('Add Homestead widget picket',
+              () => _action('addHomesteadWidget'),
+              icon: Icons.widgets_outlined),
+          _button('Get Homestead on GitHub',
+              () => _action('openUrl', <String, dynamic>{
+                    'url': 'https://github.com/shawnrodis/Homestead',
+                  }),
+              icon: Icons.open_in_new),
+        ]),
       ]),
       _card('Basic options', <Widget>[
         _check(
