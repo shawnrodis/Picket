@@ -532,3 +532,45 @@ pub fn pick_backup_file(save: bool, initial_dir: &Path) -> Option<std::path::Pat
     #[cfg(not(windows))]
     { let _ = (save, initial_dir); None }
 }
+
+/// Single instance: named mutex held for process lifetime.
+/// False if another Picket host is already running.
+pub fn acquire_single_instance() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\PicketSingleInstance"
+            .encode_utf16().chain([0]).collect();
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => {
+                // Leak the handle: it must live as long as we do.
+                std::mem::forget(handle);
+                GetLastError() != ERROR_ALREADY_EXISTS
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Bring the settings window to front if it exists.
+pub fn focus_settings_window() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let class: Vec<u16> = "PicketSettingsWindow"
+            .encode_utf16().chain([0]).collect();
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), None) {
+            if !hwnd.is_invalid() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}

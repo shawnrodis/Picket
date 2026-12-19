@@ -72,8 +72,29 @@ fn window_exe() -> PathBuf {
 }
 
 fn main() {
+    // Single instance only: a second launch asks the running host
+    // to open settings and exits — never duplicate pickets/host.
+    if !win::acquire_single_instance() {
+        if let Ok(text) = std::fs::read_to_string(
+            model::config_dir().join("host-port")) {
+            if let Ok(port) = text.trim().parse::<u16>() {
+                if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                    use std::io::Write;
+                    let _ = s.write_all(
+                        b"{\"hello\":\"show-settings\"}\n{\"type\":\"showSettings\"}\n");
+                }
+            }
+        }
+        // Give the host a moment to open settings, then focus it.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        win::focus_settings_window();
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
+    let _ = std::fs::create_dir_all(model::config_dir());
+    let _ = std::fs::write(model::config_dir().join("host-port"),
+                           port.to_string());
     let (conn_tx, conn_rx) = std::sync::mpsc::channel();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<(String, String)>();
     std::thread::spawn(move || {
@@ -90,6 +111,7 @@ fn main() {
                 let v: Value = serde_json::from_str(hello.trim()).unwrap_or(Value::Null);
                 let key = match v["hello"].as_str() {
                     Some("settings") => "settings".to_string(),
+                    Some("show-settings") => "host".to_string(),
                     Some("picket") => format!("picket:{}", v["id"].as_u64().unwrap_or(0)),
                     _ => return,
                 };
@@ -545,6 +567,11 @@ impl Host {
         let ty = v["type"].as_str().unwrap_or("");
         if key == "settings" {
             self.handle_settings_event(v);
+            return;
+        }
+        if key == "host" {
+            // Second launch: open/focus settings on this instance.
+            self.show_settings = true;
             return;
         }
         let id: u64 = key.trim_start_matches("picket:").parse().unwrap_or(0);
