@@ -755,6 +755,17 @@ impl Host {
                 self.desktop_items = items;
                 self.state_dirty = true;
             }
+            // Self-heal duplicate/misrouted membership from older
+            // builds on every rescan; no Audit press needed.
+            let healed = model::reconcile_assignments(
+                &mut self.cfg.fences, &self.desktop_items,
+                &self.cfg.rules);
+            if healed > 0 {
+                self.diag_log(format!(
+                    "reconcile healed {healed} icon assignment(s)"));
+                self.dirty = true;
+                self.state_dirty = true;
+            }
         }
         // Resolution changes (Parsec client vs local). Keyed on
         // the PRIMARY monitor size, not the virtual desktop:

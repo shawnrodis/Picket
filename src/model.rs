@@ -425,6 +425,49 @@ pub fn visible_items(idx: usize, fences: &[Fence],
     out
 }
 
+/// Self-heal persisted membership: strip explicit membership
+/// from every picket except the assigned one, and clear a stale
+/// exclusion in the assigned picket that would hide the icon
+/// everywhere. Runs on every desktop rescan, so duplicates and
+/// misroutes from older builds fix themselves on update — no
+/// Audit / Apply-rules press needed. Returns icons healed.
+pub fn reconcile_assignments(fences: &mut [Fence],
+                             desktop: &[PathBuf], rules: &[Rule]) -> usize {
+    let mut healed = 0;
+    for p in desktop {
+        let Some(assigned) = assigned_fence(p, fences, rules) else {
+            continue;
+        };
+        // Keep an exclusion only when it marks a deliberate drag
+        // into the assigned picket against the rule target
+        // (assigned != routed).
+        let routed = route(p, rules).and_then(|t| fences.iter()
+            .position(|g| !g.widget
+                && matches!(g.kind(), FenceKind::Group { .. })
+                && title_matches(&t, &g.title)));
+        let mut changed = false;
+        for (i, f) in fences.iter_mut().enumerate() {
+            if i == assigned {
+                let before = f.excluded.len();
+                if routed == Some(assigned) || routed.is_none() {
+                    f.excluded.retain(|q| !same_item(q, p));
+                }
+                changed |= f.excluded.len() != before;
+            } else {
+                for tab in &mut f.tabs {
+                    if let FenceKind::Group { items } = &mut tab.kind {
+                        let before = items.len();
+                        items.retain(|q| !same_item(q, p));
+                        changed |= items.len() != before;
+                    }
+                }
+            }
+        }
+        if changed { healed += 1; }
+    }
+    healed
+}
+
 /// Rule targets match fence titles, with the Documents /
 /// Files & Documents names treated as the same fence (the
 /// first build created one name, rules used the other, and
@@ -617,8 +660,20 @@ mod tests {
         fences[1].excluded.push(item.clone());
         assert_eq!(assigned_fence(&item, &fences, &rules), Some(0));
         assert_eq!(visible_items(0, &fences, &desktop, &rules),
-                   vec![item]);
+                   vec![item.clone()]);
         assert!(visible_items(1, &fences, &desktop, &rules).is_empty());
+        // Reconcile persists the heal: stale Programs membership
+        // from the first scenario is stripped, override kept.
+        let mut fences = vec![
+            Fence::group("Programs", 0.0, 0.0, 100.0, 100.0),
+            Fence::group("Folders", 0.0, 0.0, 100.0, 100.0)];
+        if let FenceKind::Group { items } = &mut fences[0].tabs[0].kind {
+            items.push(item.clone());
+        }
+        assert_eq!(reconcile_assignments(&mut fences, &desktop, &rules), 1);
+        assert!(matches!(&fences[0].tabs[0].kind,
+            FenceKind::Group { items } if items.is_empty()));
+        assert_eq!(reconcile_assignments(&mut fences, &desktop, &rules), 0);
     }
     #[test]
     fn name_rule_first() {
