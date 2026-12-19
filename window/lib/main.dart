@@ -1586,7 +1586,7 @@ class _PicketPageState extends State<PicketPage>
               icon: _rolled ? Icons.expand_more : Icons.expand_less),
           _menuItem('addTab', 'Add tab', icon: Icons.tab_outlined),
           _menuItem('keepOpen', 'Keep open (pin)', checked: _keepOpen, icon: Icons.push_pin_outlined),
-          _menuItem('lock', 'Lock position', checked: _locked),
+          _menuItem('lock', 'Lock position', checked: _locked, icon: _locked ? Icons.lock : Icons.lock_open_outlined),
           _menuItem('delete', 'Delete', icon: Icons.delete_outline),
           _menuItem('configure', 'Configure', icon: Icons.settings_outlined),
         ],
@@ -2259,15 +2259,23 @@ class _PicketPageState extends State<PicketPage>
                     size: 16, color: _keepOpen ? kAccent : const Color.fromRGBO(190,190,205,1)),
               ),
             ),
+            // Lock shortcut: tap to lock/unlock position.
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _send(<String, dynamic>{'type': 'toggleLock'}),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                child: Icon(_locked ? Icons.lock : Icons.lock_open_outlined,
+                    size: 16,
+                    color: _locked ? kAccent : const Color.fromRGBO(190,190,205,1)),
+              ),
+            ),
             SizedBox(
-              width: 30,
-              child: _locked
-                  ? const Icon(Icons.lock_outline,
-                      size: 14, color: Color.fromRGBO(190, 190, 205, 1))
-                  : (_rolled
-                      ? const Icon(Icons.expand_more,
-                          size: 16, color: Color.fromRGBO(190, 190, 205, 1))
-                      : null),
+              width: 22,
+              child: _rolled
+                  ? const Icon(Icons.expand_more,
+                      size: 16, color: Color.fromRGBO(190, 190, 205, 1))
+                  : null,
             ),
           ],
         ),
