@@ -2538,7 +2538,10 @@ class _PicketPageState extends State<PicketPage>
                     size: 16 * ts, color: _keepOpen ? kAccent : const Color.fromRGBO(190,190,205,1)),
               ),
             ),
-            // Lock shortcut: tap to lock/unlock position.
+            // Lock shortcut: tap to lock/unlock position. Neutral
+            // color either way (the purple accent clashed with some
+            // wallpapers); state reads from fill and opacity instead:
+            // locked is a solid white lock, unlocked a dim outline.
             GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () => _send(<String, dynamic>{'type': 'toggleLock'}),
@@ -2547,7 +2550,9 @@ class _PicketPageState extends State<PicketPage>
                     horizontal: 6 * ts, vertical: 7 * ts),
                 child: Icon(_locked ? Icons.lock : Icons.lock_open_outlined,
                     size: 16 * ts,
-                    color: _locked ? kAccent : const Color.fromRGBO(190,190,205,1)),
+                    color: _locked
+                        ? Colors.white
+                        : const Color.fromRGBO(180, 180, 180, 0.65)),
               ),
             ),
             SizedBox(
