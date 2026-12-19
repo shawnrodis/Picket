@@ -195,6 +195,9 @@ fn main() {
         respawn_after: HashMap::new(),
     };
     while !host.quitting {
+        // Tray icon callbacks arrive as window messages on this
+        // thread; pump or right-click does nothing.
+        win::pump_messages();
         host.tick();
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1159,9 +1162,22 @@ fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver
     let tray = icon.and_then(|icon| tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu)).with_tooltip("Picket").with_icon(icon).build().ok());
     let (tx, rx) = std::sync::mpsc::channel();
+    let tx_menu = tx.clone();
     std::thread::spawn(move || {
         while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().recv() {
-            let _ = tx.send(ev.id.0.clone());
+            let _ = tx_menu.send(ev.id.0.clone());
+        }
+    });
+    // Left-click opens settings; right-click shows the menu.
+    std::thread::spawn(move || {
+        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().recv() {
+            if let tray_icon::TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            } = ev {
+                let _ = tx.send("settings".to_string());
+            }
         }
     });
     (tray, Some(rx))

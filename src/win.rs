@@ -455,6 +455,24 @@ mod imp {
     }
 }
 
+/// Drain this thread's Win32 message queue. The tray icon's hidden
+/// window lives on the host thread; without a pump its right-click
+/// callback (and the context menu) never fires — the icon shows,
+/// clicks do nothing. Called every host tick.
+pub fn pump_messages() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 pub fn key_down(vk: i32) -> bool {
     #[cfg(windows)]
     unsafe {
