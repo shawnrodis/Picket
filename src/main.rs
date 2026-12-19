@@ -84,6 +84,7 @@ struct Host {
     settings_tab_restore: usize,
     homestead: Option<Value>,
     homestead_rx: std::sync::mpsc::Receiver<Option<Value>>,
+    homestead_tx: std::sync::mpsc::Sender<Option<Value>>,
     homestead_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -202,6 +203,7 @@ fn main() {
         std::sync::atomic::AtomicBool::new(cfg.homestead_widgets));
     let (homestead_tx, homestead_rx) =
         std::sync::mpsc::channel::<Option<Value>>();
+    let homestead_tx_host = homestead_tx.clone();
     {
         let on = homestead_on.clone();
         std::thread::spawn(move || {
@@ -216,7 +218,7 @@ fn main() {
                     });
                     let _ = homestead_tx.send(data);
                 }
-                std::thread::sleep(Duration::from_secs(10));
+                std::thread::sleep(Duration::from_secs(2));
             }
         });
     }
@@ -257,6 +259,7 @@ fn main() {
         settings_tab_restore: 0,
         homestead: None,
         homestead_rx,
+        homestead_tx: homestead_tx_host,
         homestead_on,
     };
     while !host.quitting {
@@ -267,6 +270,19 @@ fn main() {
         std::thread::sleep(Duration::from_millis(50));
     }
     host.shutdown();
+}
+
+/// Write a camera frame-rate/quality change to Homestead (the
+/// source of truth) and push its fresh snapshot back into state,
+/// so Picket and Homestead agree immediately.
+fn post_camera_setting(tx: std::sync::mpsc::Sender<Option<Value>>, body: Value) {
+    std::thread::spawn(move || {
+        let data = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2)).build().ok()
+            .and_then(|c| c.post("http://127.0.0.1:18780/widgets/camera")
+                .json(&body).send().ok()?.json::<Value>().ok());
+        if data.is_some() { let _ = tx.send(data); }
+    });
 }
 
 impl Host {
@@ -404,7 +420,21 @@ impl Host {
         }
         if let Some(rx) = &self.update_rx {
             if let Ok(u) = rx.try_recv() {
+                // Clear the "Checking..." status with the result —
+                // it used to hang forever after a manual check.
+                if self.status.starts_with("Checking") {
+                    self.status = match &u {
+                        Some(info) if info.offer =>
+                            format!("Update available: {}", info.tag),
+                        Some(_) => "You're up to date.".into(),
+                        None => "Update check failed — try again.".into(),
+                    };
+                }
                 self.update = u;
+                self.update_rx = None;
+            } else if self.status.starts_with("Checking")
+                && self.last_update_check.elapsed() > Duration::from_secs(20) {
+                self.status = "Update check timed out — try again.".into();
                 self.update_rx = None;
             }
         }
@@ -796,6 +826,13 @@ impl Host {
             }
             "toggleLock" => self.with_fence(id, |f| f.locked = !f.locked),
             "toggleKeepOpen" => self.with_fence(id, |f| { f.keep_open = !f.keep_open; if f.keep_open { f.rolled_up = false; } }),
+            "setCameraSetting" => {
+                // Linked with Homestead: forward to its camera record.
+                let mut body = json!({ "id": v["id"].as_str().unwrap_or("") });
+                if let Some(m) = v["fps_mode"].as_str() { body["fps_mode"] = json!(m); }
+                if let Some(t) = v["template"].as_str() { body["template"] = json!(t); }
+                post_camera_setting(self.homestead_tx.clone(), body);
+            }
             "setCameraFpsMode" => { let m = v["mode"].as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; self.dirty=true; }
             "configure" => self.show_settings = true,
             "rename" => {
@@ -1304,6 +1341,7 @@ impl Host {
                 self.status = "Rules applied.".into();
             }
             "checkUpdate" => {
+                self.last_update_check = Instant::now();
                 self.update_rx = Some(updater::check_async());
                 self.status = "Checking...".into();
             }
@@ -1316,6 +1354,7 @@ impl Host {
                     }
                 }
                 None => {
+                    self.last_update_check = Instant::now();
                     self.update_rx = Some(updater::check_async());
                     self.status = "Checking for latest build...".into();
                 }

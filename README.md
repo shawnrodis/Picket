@@ -31,6 +31,7 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.1.0 patched 2026-12-19** — Homestead gauges now match the full app exactly (voltage zones/curve, temperature gradient, setpoint marker); camera frame rate and quality are linked with Homestead both ways, per camera; update-check status no longer hangs on "Checking...".
 - **v1.1.0** — Pin/keep-open toggle on pickets (titlebar pin + menu), Homestead mini camera preview with 12 fps / Native frame-rate options (12 fps default, same as Homestead), Homestead-style widget cards/gauge, smoother text rendering.
 
 ## Homestead widgets
@@ -47,7 +48,7 @@ Setup:
    desktop and choose it).
 4. Pin it open with the titlebar pin if you want it to stay expanded.
 
-How it works: Homestead serves a small read-only snapshot on this
+How it works: Homestead serves a small snapshot on this
 computer only at `http://127.0.0.1:18780/widgets`. Picket polls it
 for weather/thermostat/car/camera data. No passwords, camera
 addresses, or stream URLs are in that snapshot, and nothing leaves

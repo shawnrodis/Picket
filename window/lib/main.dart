@@ -2417,6 +2417,11 @@ class _PicketPageState extends State<PicketPage>
         line('${asString(t['name'], 'Thermostat')}'
             '${t['humidity'] != null ? ' · humidity ${fmtNum(t['humidity'])}%' : ''}'
             '${t['operation'] != null ? ' · ${t['operation']}' : ''}'),
+        // Same gauge as full Homestead: 40-100F gradient segments,
+        // setpoint marker tick.
+        _TempGauge(value: (t['temp_f'] as num?)?.toDouble() ?? 0,
+            min: 40, max: 100,
+            marker: target is num ? target.toDouble() : null),
       ]));
     }
     final car = d['car'];
@@ -2434,33 +2439,59 @@ class _PicketPageState extends State<PicketPage>
         line('${asString(c['name'], 'Car')} · '
             '${fmtNum(c['battery_voltage'], 1)}V', bold: true, size: 18),
         if (flags.isNotEmpty) line(flags.join(' · ')),
-        if (c['cabin_temp_f'] != null)
+        _VoltageGauge(voltage: (c['battery_voltage'] as num?)?.toDouble() ?? 0),
+        if (c['cabin_temp_f'] != null) ...<Widget>[
           line('Cabin ${fmtNum(c['cabin_temp_f'])}°F'),
-        _SegmentGauge(value: (c['battery_voltage'] as num?)?.toDouble() ?? 0,
-            min: 11.0, max: 15.0, dangerBelow: 11.6),
+          // Same cabin gauge as full Homestead: 0-120F gradient.
+          _TempGauge(value: (c['cabin_temp_f'] as num).toDouble(),
+              min: 0, max: 120),
+        ],
       ]));
     }
     final cameras = asList(d['cameras']);
     if (cameras.isNotEmpty) {
-      final fpsMode = asString(_style['homestead_camera_fps_mode'], 'low');
+      // Frame rate AND quality are Homestead's own per-camera
+      // settings, read from its snapshot and written back to it:
+      // change either app and the other follows immediately.
       rows.add(section('Cameras', <Widget>[
-        // Frame rate: same options/default as Homestead (12 fps / Native).
-        Row(children: <Widget>[
-          line('Frame rate', size: 12),
-          const SizedBox(width: 8),
-          for (final m in const <List<String>>[['low','12 fps'],['native','Native']])
-            Padding(padding: const EdgeInsets.only(right: 6), child: ChoiceChip(
-              label: Text(m[1], style: const TextStyle(fontSize: 11)),
-              selected: fpsMode == m[0],
-              selectedColor: const Color(0xFF6366F1),
-              onSelected: (_) => _send(<String,dynamic>{'type':'setCameraFpsMode','mode':m[0]}),
-            )),
-        ]),
-        for (final cam in cameras) ...<Widget>[
-          line('📷 ${asString(asJson(cam)['name'])}'),
-          _CameraPreview(name: asString(asJson(cam)['name']),
-              fpsMode: fpsMode,
-              initialPng: asString(asJson(cam)['frame_png'])),
+        for (final camRaw in cameras) ...<Widget>[
+          Builder(builder: (context) {
+            final cam = asJson(camRaw);
+            final fpsMode = asString(cam['fps_mode'], 'low');
+            final template = asString(cam['template']);
+            Widget chip(String label, bool selected, VoidCallback onTap) =>
+                Padding(padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text(label, style: const TextStyle(fontSize: 11)),
+                    selected: selected,
+                    selectedColor: const Color(0xFF6366F1),
+                    onSelected: (_) { if (!selected) onTap(); },
+                  ));
+            return Column(crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                line('📷 ${asString(cam['name'])}'),
+                if (template == 'tapo1' || template == 'tapo2')
+                  Row(children: <Widget>[
+                    for (final q in const <List<String>>[
+                        ['tapo1', 'Stream 1 · HD'], ['tapo2', 'Stream 2 · SD']])
+                      chip(q[1], template == q[0], () => _send(<String, dynamic>{
+                        'type': 'setCameraSetting', 'id': asString(cam['id']),
+                        'template': q[0]})),
+                  ]),
+                Row(children: <Widget>[
+                  line('Frame rate', size: 12),
+                  const SizedBox(width: 8),
+                  for (final m in const <List<String>>[
+                      ['low', '12 fps'], ['native', 'Native']])
+                    chip(m[1], fpsMode == m[0], () => _send(<String, dynamic>{
+                      'type': 'setCameraSetting', 'id': asString(cam['id']),
+                      'fps_mode': m[0]})),
+                ]),
+                _CameraPreview(name: asString(cam['name']),
+                    fpsMode: fpsMode,
+                    initialPng: asString(cam['frame_png'])),
+              ]);
+          }),
         ],
       ]));
     }
@@ -2735,23 +2766,76 @@ class _PicketPageState extends State<PicketPage>
 }
 
 
-/// Homestead-style 14-segment gauge.
-class _SegmentGauge extends StatelessWidget {
-  const _SegmentGauge({required this.value, required this.min, required this.max, this.dangerBelow});
-  final double value; final double min; final double max; final double? dangerBelow;
+/// Homestead gauges, identical mapping/colours to the full app:
+/// 14 rounded segments, gap 3, track #2A3245.
+const Color _gaugeTrack = Color(0xFF2A3245);
+
+Widget _gaugeRow(int lit, Color Function(int) litColor, {double? markerFrac}) {
+  return Padding(padding: const EdgeInsets.symmetric(vertical: 4),
+    child: LayoutBuilder(builder: (context, cons) {
+      final w = cons.maxWidth;
+      return Stack(children: <Widget>[
+        Row(children: <Widget>[
+          for (var i = 0; i < 14; i++)
+            Expanded(child: Container(height: 20,
+              margin: EdgeInsets.only(right: i == 13 ? 0 : 3),
+              decoration: BoxDecoration(
+                color: i < lit ? litColor(i) : _gaugeTrack,
+                borderRadius: BorderRadius.circular(2)))),
+        ]),
+        if (markerFrac != null)
+          Positioned(left: (markerFrac.clamp(0.0, 1.0) * w) - 1,
+            top: 0, bottom: 0,
+            child: Container(width: 2, color: const Color(0xFFE7EBF2))),
+      ]);
+    }));
+}
+
+/// Voltage: fill curve 11.0V empty -> 12.7V full (pow 1.6),
+/// zones red <=11.6, orange <12.0, green >=12.0 (Homestead/drone.rs).
+class _VoltageGauge extends StatelessWidget {
+  const _VoltageGauge({required this.voltage});
+  final double voltage;
+  @override Widget build(BuildContext context) {
+    final frac = ((voltage - 11.0) / 1.7).clamp(0.0, 1.0);
+    final lit = (math.pow(frac, 1.6) * 14).round().clamp(0, 14);
+    final color = voltage <= 11.6 ? const Color(0xFFF43F5E)
+        : voltage < 12.0 ? const Color(0xFFF97316)
+        : const Color(0xFF22C55E);
+    return _gaugeRow(lit, (_) => color);
+  }
+}
+
+/// Temperature: each lit segment coloured by position on
+/// Homestead's blue->cyan->green->yellow->orange->red gradient.
+Color _tempGradient(double frac) {
+  const stops = <List<Object>>[
+    [0.0, Color(0xFF2563EB)], [0.25, Color(0xFF06B6D4)],
+    [0.5, Color(0xFF22C55E)], [0.7, Color(0xFFEAB308)],
+    [0.85, Color(0xFFF97316)], [1.0, Color(0xFFF43F5E)],
+  ];
+  final f = frac.clamp(0.0, 1.0);
+  for (var i = 0; i + 1 < stops.length; i++) {
+    final f0 = stops[i][0] as double, f1 = stops[i + 1][0] as double;
+    if (f <= f1) {
+      return Color.lerp(stops[i][1] as Color, stops[i + 1][1] as Color,
+          f1 > f0 ? (f - f0) / (f1 - f0) : 0)!;
+    }
+  }
+  return stops.last[1] as Color;
+}
+
+class _TempGauge extends StatelessWidget {
+  const _TempGauge({required this.value, required this.min,
+      required this.max, this.marker});
+  final double value; final double min; final double max;
+  final double? marker;
   @override Widget build(BuildContext context) {
     final frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
-    final lit = (frac * 14).round();
-    final danger = dangerBelow != null && value <= dangerBelow!;
-    return Padding(padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(children: <Widget>[
-        for (var i = 0; i < 14; i++)
-          Expanded(child: Container(height: 8, margin: const EdgeInsets.only(right: 2),
-            decoration: BoxDecoration(
-              color: i < lit ? (danger ? const Color(0xFFEF4444) : const Color(0xFF6366F1))
-                             : Colors.white.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(2)))),
-      ]));
+    final lit = (frac * 14).round().clamp(0, 14);
+    return _gaugeRow(lit, (i) => _tempGradient((i + 0.5) / 14),
+        markerFrac: marker == null ? null
+            : ((marker! - min) / (max - min)).clamp(0.0, 1.0));
   }
 }
 
@@ -3502,17 +3586,11 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 8),
         _cfgCheck('homestead_widgets', 'Enable Homestead widgets', false),
         const SizedBox(height: 8),
-        Row(children: <Widget>[
-          Text('Camera frame rate', style: TextStyle(fontSize: 14, color: _text)),
-          const SizedBox(width: 10),
-          for (final m in const <List<String>>[['low','12 fps'],['native','Native']])
-            Padding(padding: const EdgeInsets.only(right: 6), child: ChoiceChip(
-              label: Text(m[1]),
-              selected: asString(_config['homestead_camera_fps_mode'], 'low') == m[0],
-              selectedColor: kAccent,
-              onSelected: (_) => _set('homestead_camera_fps_mode', m[0]),
-            )),
-        ]),
+        Text(
+          'Camera frame rate and quality are linked with Homestead: '
+          'change them in either app and the other follows.',
+          style: TextStyle(fontSize: 13, color: _text),
+        ),
         const SizedBox(height: 8),
         Wrap(spacing: 10, runSpacing: 8, children: <Widget>[
           _button('Add Homestead widget picket',
