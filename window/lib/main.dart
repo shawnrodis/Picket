@@ -1176,7 +1176,9 @@ class _PicketPageState extends State<PicketPage>
   double get _titlebarPhysical => kTitlebarHeight * _uiScale * _dpr;
   double get _targetHeight => _expanded ? _fullHeight : _titlebarPhysical;
   double get _cornerRadiusPhysical =>
-      asDouble(_style['corner_radius'], 10).clamp(0, 32).toDouble() * _dpr;
+      asDouble(_style['corner_radius'], 10).clamp(0, 32).toDouble() *
+      _uiScale *
+      _dpr;
 
   void _send(Json event) => widget.host.send(event);
 
@@ -1415,8 +1417,9 @@ class _PicketPageState extends State<PicketPage>
       // Pin/unpin from host state: same clip-reveal as hover.
       if (_knownH == null) {
         _knownH = h;
-        nativeCall('setGeometry', <String, dynamic>{
+        nativeCall('setGeometryReveal', <String, dynamic>{
           'x': x, 'y': y, 'w': w, 'h': h,
+          'reveal': h, 'radius': _cornerRadiusPhysical,
         });
       } else {
         _animateReveal(_expanded);
@@ -1509,20 +1512,27 @@ class _PicketPageState extends State<PicketPage>
     _diagEndTimer = Timer(const Duration(milliseconds: 150), _diag.end);
     if (_expanded) {
       _revealH = null;
-      nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
+      // Keep a rounded region matching the final size instead
+      // of clearing it: clearing left square acrylic corners
+      // peeking behind the rounded titlebar as an empty pill.
+      nativeCall('setRevealHeight', <String, dynamic>{
+        'h': _fullHeight, 'radius': _cornerRadiusPhysical,
+      });
       _knownH = _fullHeight;
       _send(<String, dynamic>{'type': 'animDone', 'kind': 'expand'});
     } else {
       _revealH = null;
       _knownH = _titlebarPhysical;
-      // Atomic shrink + region clear, same native call, so no
-      // intermediate frame shows a clipped or full picket.
+      // Atomic shrink + region resize to the titlebar pill,
+      // same native call, so no intermediate frame shows a
+      // clipped or full picket and no square acrylic blob is
+      // left behind the titlebar.
       nativeCall('setGeometryReveal', <String, dynamic>{
         'x': _knownX ?? asDouble(_fence['x'], 0),
         'y': _knownY ?? asDouble(_fence['y'], 0),
         'w': _knownW ?? asDouble(_fence['w'], 400),
         'h': _titlebarPhysical,
-        'reveal': 0,
+        'reveal': _titlebarPhysical,
         'radius': _cornerRadiusPhysical,
       });
       // Actual completion: host may now grant a queued opener.
@@ -1540,8 +1550,9 @@ class _PicketPageState extends State<PicketPage>
       _knownY ??= asDouble(_fence['y'], 0);
       _knownW ??= asDouble(_fence['w'], 400);
       _knownH = h;
-      nativeCall('setGeometry', <String, dynamic>{
+      nativeCall('setGeometryReveal', <String, dynamic>{
         'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': h,
+        'reveal': h, 'radius': _cornerRadiusPhysical,
       });
       return;
     }
@@ -4427,6 +4438,16 @@ class _SettingsPageState extends State<SettingsPage> {
     final label = asBool(update['isNewer'], false)
         ? 'Update available: ${asString(update['tag'])}'
         : 'Patched build available';
+    // Pressing Update now used to look dead: all feedback went
+    // to the status line below the fold at the page bottom.
+    // Show progress/failure in the banner itself.
+    final status = asString(_state['status']);
+    final busy = asBool(update['busy'], false);
+    final showStatus = status.isNotEmpty &&
+        (busy ||
+            status.contains('failed') ||
+            status.contains('timed out') ||
+            status.contains('up to date'));
     return Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -4440,16 +4461,33 @@ class _SettingsPageState extends State<SettingsPage> {
           const Icon(Icons.system_update_outlined, size: 18, color: kAccent),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
-              label,
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-                color: _light ? _text : const Color.fromRGBO(140, 220, 160, 1),
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color:
+                        _light ? _text : const Color.fromRGBO(140, 220, 160, 1),
+                  ),
+                ),
+                if (showStatus)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      status,
+                      style: TextStyle(fontSize: 12, color: _muted),
+                    ),
+                  ),
+              ],
             ),
           ),
-          _primaryButton('Update now', () => _action('updateNow')),
+          _primaryButton(
+            busy ? 'Working…' : 'Update now',
+            busy ? () {} : () => _action('updateNow'),
+          ),
         ],
       ),
     );

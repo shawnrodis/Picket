@@ -160,6 +160,7 @@ struct Host {
     // Some(true) = reinstall (install even if up to date),
     // Some(false) = update now (only if still offered).
     pending_install: Option<bool>,
+    pending_since: Option<Instant>,
     status: String,
     peek_until: Option<Instant>,
     show_settings: bool,
@@ -370,6 +371,7 @@ fn main() {
         update_rx: Some(updater::check_async()),
         update: None,
         pending_install: None,
+        pending_since: None,
         status: String::new(),
         peek_until: None,
         show_settings: !tray_boot,
@@ -640,6 +642,7 @@ impl Host {
         if let Some(rx) = &self.update_rx {
             if let Ok(u) = rx.try_recv() {
                 let pending = self.pending_install.take();
+                self.pending_since = None;
                 match (&u, pending) {
                     // Never install an older release over this build.
                     (Some(info), Some(_))
@@ -680,10 +683,20 @@ impl Host {
                 self.update = u;
                 self.update_rx = None;
             } else if self.status.starts_with("Checking")
-                && self.last_update_check.elapsed() > Duration::from_secs(20) {
+                && self.pending_since
+                    .map(|t| t.elapsed() > Duration::from_secs(25))
+                    .unwrap_or_else(|| self.last_update_check.elapsed()
+                        > Duration::from_secs(25)) {
+                // Timed out from when the user asked, not from when
+                // an earlier background check happened to start:
+                // chaining onto a stale in-flight check used to
+                // orphan the pending install instantly and the
+                // banner button looked dead.
+                self.diag_log("update check timed out".into());
                 self.status = "Update check timed out — try again.".into();
                 self.update_rx = None;
                 self.pending_install = None;
+                self.pending_since = None;
             }
         }
         // Tray-resident for days: re-check so patches are seen.
@@ -1128,6 +1141,9 @@ impl Host {
                 .collect::<Vec<_>>(),
             "update": self.update.as_ref().map(|u| json!({
                 "tag": u.tag, "isNewer": u.is_newer, "offer": u.offer,
+                "busy": self.pending_install.is_some()
+                    || self.status.starts_with("Checking")
+                    || self.status.starts_with("Downloading"),
             })),
             "configDir": model::config_dir().to_string_lossy(),
             "restoreTab": self.settings_tab_restore,
@@ -1727,12 +1743,45 @@ impl Host {
                 self.start_update_check();
                 self.status = "Checking...".into();
             }
-            // Never install the cached check result (it may be
-            // stale, or missing on the first click): run a fresh
-            // check and chain the install onto its result. The
-            // tick handler refuses a downgrade.
-            name @ ("updateNow" | "reinstall") => {
-                self.pending_install = Some(name == "reinstall");
+            // Banner "Update now": the banner only exists because
+            // a check already offered this exact asset, so install
+            // that offer directly (digest-verified on download,
+            // downgrade refused). Re-checking first made the
+            // button look dead whenever the fresh check chained
+            // onto a stale in-flight one or failed silently with
+            // its status below the fold. "Reinstall / patch" has
+            // no cached offer to trust, so it fresh-checks and
+            // chains the install onto the result.
+            "updateNow" => {
+                self.diag_log(format!(
+                    "updateNow clicked cached_offer={}",
+                    self.update.as_ref().map(|u| u.offer).unwrap_or(false)));
+                match self.update.clone() {
+                    Some(info) if info.offer
+                        && !updater::is_newer(updater::VERSION, &info.tag) =>
+                    {
+                        self.status = "Downloading...".into();
+                        match updater::download_and_install(&info) {
+                            Ok(()) => self.quitting = true,
+                            Err(e) => {
+                                self.diag_log(format!(
+                                    "updateNow install failed: {e}"));
+                                self.status = e;
+                            }
+                        }
+                    }
+                    _ => {
+                        self.pending_install = Some(false);
+                        self.pending_since = Some(Instant::now());
+                        self.start_update_check();
+                        self.status = "Checking for latest build...".into();
+                    }
+                }
+            }
+            "reinstall" => {
+                self.diag_log("reinstall clicked".into());
+                self.pending_install = Some(true);
+                self.pending_since = Some(Instant::now());
                 self.start_update_check();
                 self.status = "Checking for latest build...".into();
             }

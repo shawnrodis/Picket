@@ -621,6 +621,28 @@ void FlutterWindow::ApplyPicketBackdrop() {
   }
 }
 
+void FlutterWindow::ApplyRevealRegion() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr || mode_ != WindowMode::kPicket) {
+    return;
+  }
+  if (reveal_h_ <= 0) {
+    ::SetWindowRgn(hwnd, nullptr, TRUE);
+    return;
+  }
+  RECT rect{};
+  ::GetWindowRect(hwnd, &rect);
+  const long w = rect.right - rect.left;
+  const long win_h = rect.bottom - rect.top;
+  const long h = std::min(reveal_h_, win_h);
+  HRGN region = ::CreateRoundRectRgn(0, 0, w + 1, h + 1,
+                                     reveal_radius_ * 2,
+                                     reveal_radius_ * 2);
+  if (region != nullptr && !::SetWindowRgn(hwnd, region, FALSE)) {
+    ::DeleteObject(region);
+  }
+}
+
 void FlutterWindow::SetupMethodChannel() {
   channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -677,7 +699,18 @@ void FlutterWindow::SetupMethodChannel() {
             } else {
               flags |= SWP_NOZORDER;
             }
+            RECT before{};
+            ::GetWindowRect(hwnd, &before);
             ::SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
+            // Keep the rounded region glued to the new size: a
+            // stale region (or none) leaves square acrylic
+            // corners / a pill blob behind the titlebar.
+            if (reveal_h_ > 0) {
+              if (reveal_h_ >= (before.bottom - before.top) - 1) {
+                reveal_h_ = height;
+              }
+              ApplyRevealRegion();
+            }
           }
           result->Success();
         } else if (method == "setRevealHeight" ||
@@ -715,24 +748,21 @@ void FlutterWindow::SetupMethodChannel() {
             const long h = static_cast<long>(std::lround(GetDouble(
                 *arguments,
                 method == "setGeometryReveal" ? "reveal" : "h", 0)));
-            if (h <= 0) {
-              ::SetWindowRgn(hwnd, nullptr, TRUE);
-            } else {
-              RECT rect{};
-              ::GetWindowRect(hwnd, &rect);
-              const long w = rect.right - rect.left;
-              const int r = std::max(0, static_cast<int>(std::lround(
-                  GetDouble(*arguments, "radius", 18))));
-              HRGN region =
-                  ::CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
-              if (region != nullptr) {
-                // No forced redraw per frame: the surface is
-                // already painted, DWM just re-clips it. TRUE
-                // repainted the whole window each tick and the
-                // reveal stepped instead of gliding.
-                if (!::SetWindowRgn(hwnd, region, FALSE)) {
-                  ::DeleteObject(region);
-                }
+            reveal_h_ = h;
+            reveal_radius_ = std::max(0, static_cast<int>(std::lround(
+                GetDouble(*arguments, "radius", reveal_radius_))));
+            // No forced redraw per animation frame: the surface
+            // is already painted, DWM just re-clips it.
+            ApplyRevealRegion();
+            if (method == "setGeometryReveal") {
+              // Final frame of expand/collapse: force one clean
+              // repaint so no stale menu/surface remnant (the
+              // empty pill behind the titlebar) survives close.
+              ::RedrawWindow(hwnd, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+                                 RDW_ALLCHILDREN);
+              if (flutter_controller_) {
+                flutter_controller_->ForceRedraw();
               }
             }
           }

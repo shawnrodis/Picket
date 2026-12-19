@@ -44,6 +44,8 @@ class FlutterWindow : public Win32Window {
 
   void SetupMethodChannel();
   void ApplyPicketBackdrop();
+  // Re-apply the rounded reveal region at the current window size.
+  void ApplyRevealRegion();
 
   // Native -> Dart channel events.
   void SendGeometry();
@@ -87,6 +89,13 @@ class FlutterWindow : public Win32Window {
   HWND snap_ghost_ = nullptr;
   RECT snap_ghost_rect_{0, 0, 0, 0};
   int snap_ghost_alpha_ = 0;
+  // Current clip-reveal height/radius (physical px). Kept after
+  // the animation ends, matching the final window size: clearing
+  // the region on collapse left the square acrylic backdrop
+  // corners peeking out behind the rounded titlebar as an empty
+  // pill/blob. 0 = no region (settings/recycle windows).
+  long reveal_h_ = 0;
+  int reveal_radius_ = 18;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
