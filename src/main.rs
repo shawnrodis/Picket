@@ -201,6 +201,13 @@ struct Host {
     last_screen_check: Instant,
     last_state_build: Instant,
     last_seq_sig: (u64, u64, u64),
+    /// State JSON is rebuilt only when something it contains
+    /// changed (plus a 2s safety refresh), not every 150ms:
+    /// building it stats every desktop item per picket, which
+    /// was the host's idle CPU on a 24/7 server.
+    state_dirty: bool,
+    was_peeking: bool,
+    backups_cache: Option<(Instant, bool, Vec<String>)>,
     portal_cache: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
 }
 
@@ -414,6 +421,9 @@ fn main() {
             - Duration::from_secs(1),
         last_seq_sig: (0, 0, 0),
         portal_cache: HashMap::new(),
+        state_dirty: true,
+        was_peeking: false,
+        backups_cache: None,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -462,6 +472,7 @@ impl Host {
     fn open_settings(&mut self) {
         if !self.show_settings {
             self.show_settings = true;
+            self.state_dirty = true;
             self.start_update_check();
         }
     }
@@ -516,7 +527,11 @@ impl Host {
     }
 
     fn tick(&mut self) {
+        let grant_nonce = self.seq.expand_grant_nonce;
         self.seq.tick_timeout();
+        if self.seq.expand_grant_nonce != grant_nonce {
+            self.state_dirty = true;
+        }
         // Auto backup: daily, even if the app stays open across
         // midnight (checked hourly; daily_backup no-ops same-day
         // and when the toggle is off).
@@ -526,6 +541,7 @@ impl Host {
         }
         while let Ok((kind, outcome, opened)) = self.menu_rx.try_recv() {
             self.menu_open = false;
+            self.state_dirty = true;
             let cmd = outcome.cmd;
             self.diag_log(format!(
                 "menu close kind={} cmd={cmd:?} dismissed={} foreground={} deactivated={} open_ms={}",
@@ -545,6 +561,7 @@ impl Host {
             }
         }
         while let Ok((key, stream)) = self.conn_rx.try_recv() {
+            self.state_dirty = true;
             if let Some(c) = self.children.get_mut(&key) {
                 c.writer = Some(stream);
                 c.last_state.clear();
@@ -552,15 +569,20 @@ impl Host {
         }
         let mut events = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() { events.push(ev); }
+        if !events.is_empty() { self.state_dirty = true; }
         for (key, line) in events {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 self.handle_event(&key, &v);
             }
         }
         while let Ok(data) = self.homestead_rx.try_recv() {
-            self.homestead = data;
+            if data != self.homestead {
+                self.homestead = data;
+                self.state_dirty = true;
+            }
         }
         while let Ok(ev) = self.dblclick_rx.try_recv() {
+            self.state_dirty = true;
             match ev {
                 win::DesktopEvent::Click => {
                     // Empty-desktop click closes ALL pickets, however
@@ -640,6 +662,7 @@ impl Host {
         if let Some(rx) = &self.tray_rx {
             let mut ids = Vec::new();
             while let Ok(id) = rx.try_recv() { ids.push(id); }
+            if !ids.is_empty() { self.state_dirty = true; }
             for id in ids {
                 match id.as_str() {
                     "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
@@ -652,6 +675,7 @@ impl Host {
         }
         if let Some(rx) = &self.update_rx {
             if let Ok(u) = rx.try_recv() {
+                self.state_dirty = true;
                 let pending = self.pending_install.take();
                 self.pending_since = None;
                 match (&u, pending) {
@@ -703,6 +727,7 @@ impl Host {
                 // chaining onto a stale in-flight check used to
                 // orphan the pending install instantly and the
                 // banner button looked dead.
+                self.state_dirty = true;
                 self.diag_log("update check timed out".into());
                 self.status = "Update check timed out — try again.".into();
                 self.update_rx = None;
@@ -716,7 +741,11 @@ impl Host {
         }
         if self.last_scan.elapsed() > Duration::from_secs(2) {
             self.last_scan = Instant::now();
-            self.desktop_items = model::desktop_items();
+            let items = model::desktop_items();
+            if items != self.desktop_items {
+                self.desktop_items = items;
+                self.state_dirty = true;
+            }
         }
         // Resolution changes (Parsec client vs local). Keyed on
         // the PRIMARY monitor size, not the virtual desktop:
@@ -820,6 +849,7 @@ impl Host {
         }
         if let Some((due, stage)) = self.capture_stage {
             if Instant::now() >= due {
+                self.state_dirty = true;
                 let save = |name: &str| {
                     if let Some(png) = win::capture_primary_png() {
                         let path = win::downloads_dir().join(name);
@@ -843,6 +873,11 @@ impl Host {
                     }
                 }
             }
+        }
+        let peeking = self.peeking();
+        if peeking != self.was_peeking {
+            self.was_peeking = peeking;
+            self.state_dirty = true;
         }
         self.sync_windows();
         if self.dirty {
@@ -937,16 +972,29 @@ impl Host {
         }
         let current: Vec<String> = self.children.keys().cloned().collect();
         for key in current {
-            if !desired.contains(&key) { self.kill_child(&key); }
+            if !desired.contains(&key) {
+                self.kill_child(&key);
+                self.state_dirty = true;
+            }
         }
-        for key in &desired { self.spawn(key); }
+        for key in &desired {
+            if !self.children.contains_key(key) {
+                self.state_dirty = true;
+            }
+            self.spawn(key);
+        }
         let seq_sig = (self.seq.expand_grant_id,
                        self.seq.collapse_now_id, self.collapse_nonce);
-        let urgent = self.dirty || seq_sig != self.last_seq_sig;
+        // Event-driven rebuilds; the 2s safety refresh catches
+        // anything unflagged (portal folder contents, backup
+        // list) without burning idle CPU 7x a second.
+        let urgent = self.dirty || self.state_dirty
+            || seq_sig != self.last_seq_sig;
         if !urgent && self.last_state_build.elapsed()
-            < Duration::from_millis(150) {
+            < Duration::from_secs(2) {
             return;
         }
+        self.state_dirty = false;
         self.last_seq_sig = seq_sig;
         self.last_state_build = Instant::now();
         for key in desired {
@@ -1140,17 +1188,32 @@ impl Host {
         }).to_string())
     }
 
-    fn settings_state(&self) -> String {
+    fn settings_state(&mut self) -> String {
+        // Backup folders were scanned on every state build.
+        let fresh = self.backups_cache.as_ref()
+            .filter(|(t, ..)| t.elapsed() < Duration::from_secs(5))
+            .map(|(_, has, names)| (*has, names.clone()));
+        let (has_backup, backups) = match fresh {
+            Some(v) => v,
+            None => {
+                let has = import::has_backup();
+                let names: Vec<String> = list_backups().iter()
+                    .filter_map(|b| b.file_name()
+                        .map(|n| n.to_string_lossy().to_string()))
+                    .collect();
+                self.backups_cache =
+                    Some((Instant::now(), has, names.clone()));
+                (has, names)
+            }
+        };
         json!({
             "type": "state",
             "config": serde_json::to_value(&self.cfg).unwrap_or(Value::Null),
             "status": self.status,
             "version": updater::VERSION,
             "firstLaunch": self.first_launch,
-            "hasBackup": import::has_backup(),
-            "backups": list_backups().iter()
-                .filter_map(|b| b.file_name().map(|n| n.to_string_lossy().to_string()))
-                .collect::<Vec<_>>(),
+            "hasBackup": has_backup,
+            "backups": backups,
             "update": self.update.as_ref().map(|u| json!({
                 "tag": u.tag, "isNewer": u.is_newer, "offer": u.offer,
                 "busy": self.pending_install.is_some()

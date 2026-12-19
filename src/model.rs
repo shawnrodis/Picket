@@ -347,11 +347,14 @@ impl Fence {
             if seen.contains(&key) { false } else { seen.push(key); true }
         });
         match self.sort {
-            SortMode::Name => out.sort_by_key(|p|
+            // Cached keys: sort_by_key re-runs the key fn per
+            // comparison (allocations, and a stat per compare
+            // for Date).
+            SortMode::Name => out.sort_by_cached_key(|p|
                 p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()),
-            SortMode::Type => out.sort_by_key(|p| (ext(p),
+            SortMode::Type => out.sort_by_cached_key(|p| (ext(p),
                 p.file_name().unwrap_or_default().to_string_lossy().to_lowercase())),
-            SortMode::Date => out.sort_by_key(|p|
+            SortMode::Date => out.sort_by_cached_key(|p|
                 std::fs::metadata(p).and_then(|m| m.modified()).ok()),
         }
         out
@@ -384,16 +387,25 @@ fn resolve_desktop(p: &Path) -> Option<PathBuf> {
 }
 
 pub fn list_dir(path: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(path)
-        .map(|rd| rd.flatten().map(|e| e.path())
-            .filter(|p| !p.file_name().map(|n| {
+    // DirEntry::file_type comes from the directory listing
+    // itself; p.is_dir() stats every entry, and this runs on
+    // the 2s desktop rescan.
+    let mut v: Vec<(bool, PathBuf)> = std::fs::read_dir(path)
+        .map(|rd| rd.flatten()
+            .filter(|e| {
+                let n = e.file_name();
                 let n = n.to_string_lossy();
-                n.starts_with('.') || n.eq_ignore_ascii_case("desktop.ini")
-            }).unwrap_or(false))
+                !(n.starts_with('.')
+                    || n.eq_ignore_ascii_case("desktop.ini"))
+            })
+            .map(|e| (e.file_type().map(|t| t.is_dir())
+                .unwrap_or(false), e.path()))
             .collect())
         .unwrap_or_default();
-    v.sort_by_key(|p| (!p.is_dir(), p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()));
-    v
+    v.sort_by_cached_key(|(is_dir, p)| (!is_dir,
+        p.file_name().unwrap_or_default()
+            .to_string_lossy().to_lowercase()));
+    v.into_iter().map(|(_, p)| p).collect()
 }
 
 // ---------- Rules ----------
