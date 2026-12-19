@@ -32,7 +32,11 @@ jobs:
           flutter test
           if ($LASTEXITCODE -ne 0) { throw 'flutter test failed' }
           flutter build windows --release
-          if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem -Recurse build/windows/x64 -Depth 2 | Select-Object FullName
+            cmake -DBUILD_TYPE=Release -P build/windows/x64/cmake_install.cmake
+            throw 'flutter build failed'
+          }
       - name: Stage installer payload
         run: |
           New-Item -ItemType Directory -Force installer/staging/window | Out-Null
