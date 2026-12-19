@@ -11,6 +11,15 @@
 #include "flutter_window.h"
 #include "utils.h"
 
+// Force the high-performance (discrete) GPU on hybrid systems:
+// NVIDIA Optimus and AMD PowerXpress check these exports. Without
+// them a picket process can land on the integrated GPU — or worse,
+// a software rasterizer — and scrolling pays for it.
+extern "C" {
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 namespace {
 
 std::string ToLower(std::string value) {
@@ -66,6 +75,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   flutter::DartProject project(L"data");
+  // Impeller hardware raster, pinned on: it has no software
+  // fallback path, so frames are GPU-rasterized or not at all.
+  // (Default since Flutter 3.47; explicit so an SDK default flip
+  // can never silently put pickets back on Skia/software.)
+  project.set_impeller_switch(flutter::ImpellerSwitch::Enabled);
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
