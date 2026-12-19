@@ -43,6 +43,9 @@ pub struct Config {
     pub hide_shortcut_arrows: bool,
     pub blur_background: bool,
     pub corner_radius: f32,
+    /// Global title-bar height, logical px (all pickets).
+    #[serde(default = "default_titlebar_height")]
+    pub titlebar_height: f32,
     pub light_theme: bool,
     pub win_d_hide: bool,
     #[serde(default = "default_true")]
@@ -80,7 +83,18 @@ pub struct Config {
     pub layout_memory_v2: bool,
     pub migrated: bool,
 }
+impl Config {
+    /// Global title-bar height, clamped to the slider range.
+    pub fn titlebar_h(&self) -> f32 {
+        if self.titlebar_height.is_finite() && self.titlebar_height > 0.0 {
+            self.titlebar_height.clamp(28.0, 72.0)
+        } else {
+            34.0
+        }
+    }
+}
 fn default_true() -> bool { true }
+fn default_titlebar_height() -> f32 { 34.0 }
 fn default_ui_scale() -> f32 { 1.0 }
 fn default_cam_fps_mode() -> String { "low".to_string() }
 impl Default for Config {
@@ -125,6 +139,7 @@ impl Default for Config {
             hide_shortcut_arrows: false,
             blur_background: false,
             corner_radius: 8.0,
+            titlebar_height: 34.0,
             light_theme: false,
             win_d_hide: false,
             start_with_windows: true,

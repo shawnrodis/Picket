@@ -22,7 +22,8 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const TITLEBAR_H: f32 = 34.0; // logical px; physical = * dpi scale
+// Title-bar height is a global setting (Config::titlebar_h,
+// default 34 logical px; physical = * uiScale * dpi scale).
 
 /// Height a picket actually occupies on screen right now.
 /// Rolled pickets are just their titlebar; reserving the full
@@ -31,12 +32,12 @@ const TITLEBAR_H: f32 = 34.0; // logical px; physical = * dpi scale
 /// top-corner snap at y=0) while the runner's live snap, which
 /// sees real window rects, had seated it at the top. Both sides
 /// now agree on the visible footprint.
-fn visible_h(f: &Fence, ui_scale: f32) -> f32 {
+fn visible_h(f: &Fence, ui_scale: f32, titlebar_h: f32) -> f32 {
     if f.rolled_up && !f.keep_open {
         // Dart titlebar physical height is 34 * uiScale * dpr;
         // omitting ui_scale here made the overlap enforcer seat
         // rolled pickets closer than their real height.
-        TITLEBAR_H * ui_scale.max(0.1)
+        titlebar_h * ui_scale.max(0.1)
             * win::dpi_scale_at(f.x + f.w / 2.0, f.y + 1.0)
     } else {
         f.h
@@ -318,7 +319,7 @@ fn main() {
         let areas = win::work_areas();
         let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
         for f in &mut cfg.fences {
-            let vh = visible_h(f, cfg.ui_scale);
+            let vh = visible_h(f, cfg.ui_scale, cfg.titlebar_h());
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &placed);
@@ -791,8 +792,8 @@ impl Host {
                     self.diag_log(format!(
                         "scale ui_scale {ui_before:.3} -> {:.3} titlebar_phys={:.1} titlebar_frac_h={:.4}",
                         self.cfg.ui_scale,
-                        TITLEBAR_H * self.cfg.ui_scale * dpi,
-                        TITLEBAR_H * self.cfg.ui_scale * dpi / sh as f32));
+                        self.cfg.titlebar_h() * self.cfg.ui_scale * dpi,
+                        self.cfg.titlebar_h() * self.cfg.ui_scale * dpi / sh as f32));
                 }
                 self.last_screen = key.clone();
                 self.dirty = true;
@@ -1100,6 +1101,7 @@ impl Host {
                 "show_titles": self.cfg.show_titles,
                 "hide_scrollbars": self.cfg.hide_scrollbars,
                 "corner_radius": self.cfg.corner_radius,
+                "titlebar_height": self.cfg.titlebar_h(),
                 "fade_until_mouseover": self.cfg.fade_until_mouseover,
                 "rollup_enabled": self.cfg.rollup_enabled,
                 "tabs_enabled": self.cfg.tabs_enabled,
@@ -1365,7 +1367,7 @@ impl Host {
                 let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
                 let cursor = (f(v, "cursorX"), f(v, "cursorY"));
                 let target = self.cfg.fences.iter().find(|f| {
-                    let h = visible_h(f, self.cfg.ui_scale);
+                    let h = visible_h(f, self.cfg.ui_scale, self.cfg.titlebar_h());
                     cursor.0 >= f.x && cursor.0 <= f.x + f.w
                         && cursor.1 >= f.y && cursor.1 <= f.y + h
                 }).map(|f| f.id);
@@ -1412,6 +1414,7 @@ impl Host {
     /// bulk: resolution change, tab detach/merge, import.
     fn enforce_no_overlap(&mut self) {
         let ui_scale = self.cfg.ui_scale;
+        let titlebar_h = self.cfg.titlebar_h();
         let areas = win::work_areas();
         let mut placed: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
         for f in &mut self.cfg.fences {
@@ -1419,7 +1422,7 @@ impl Host {
                 .filter(|(page, ..)| *page == f.page)
                 .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
                 .collect();
-            let vh = visible_h(f, ui_scale);
+            let vh = visible_h(f, ui_scale, titlebar_h);
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &others);
@@ -1447,15 +1450,15 @@ impl Host {
         // titlebar seats as a titlebar, not as its full expanded
         // height (see visible_h).
         let vh = if fence.rolled_up {
-            TITLEBAR_H * self.cfg.ui_scale.max(0.1)
+            self.cfg.titlebar_h() * self.cfg.ui_scale.max(0.1)
                 * win::dpi_scale_at(x + w / 2.0, y + 1.0)
         } else { h };
         // Dropped onto another picket's titlebar: combine as tabs.
-        let (cx, cy) = (x + w / 2.0, y + TITLEBAR_H / 2.0);
+        let (cx, cy) = (x + w / 2.0, y + self.cfg.titlebar_h() / 2.0);
         let combine_dst = self.cfg.fences.iter()
             .find(|o| o.id != id && o.page == fence.page
                 && cx >= o.x && cx <= o.x + o.w
-                && cy >= o.y && cy <= o.y + TITLEBAR_H)
+                && cy >= o.y && cy <= o.y + self.cfg.titlebar_h())
             .map(|o| o.id);
         if let Some(dst) = combine_dst {
             if self.cfg.tabs_confirm {
@@ -1480,7 +1483,7 @@ impl Host {
         let ui_scale = self.cfg.ui_scale;
         let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter()
             .filter(|o| o.id != id && o.page == fence.page)
-            .map(|o| (o.x, o.y, o.w, visible_h(o, ui_scale)))
+            .map(|o| (o.x, o.y, o.w, visible_h(o, ui_scale, self.cfg.titlebar_h())))
             .collect();
         let (rx, ry) = geom::recover_position(x, y, w, vh, &areas);
         let (nx, ny, nw, nh) =
@@ -1494,7 +1497,7 @@ impl Host {
             "geometry {} drop=({x:.0},{y:.0},{w:.0}x{h:.0}) seated=({nx:.0},{ny:.0},{nw:.0}x{nh:.0}) ui_scale={:.3} dpi={:.2} titlebar_phys={:.1} screen={} areas={areas:?} others={others:?}",
             fence.title, self.cfg.ui_scale,
             win::dpi_scale_at(nx + nw / 2.0, ny + 1.0),
-            TITLEBAR_H * self.cfg.ui_scale
+            self.cfg.titlebar_h() * self.cfg.ui_scale
                 * win::dpi_scale_at(nx + nw / 2.0, ny + 1.0),
             self.last_screen));
     }
@@ -1576,6 +1579,7 @@ impl Host {
             "opacity" => self.cfg.opacity = n.clamp(0.2, 1.0),
             "icon_size" => self.cfg.icon_size = n.clamp(24.0, 64.0),
             "corner_radius" => self.cfg.corner_radius = n.clamp(0.0, 24.0),
+            "titlebar_height" => self.cfg.titlebar_height = n.clamp(28.0, 72.0),
             "snap_spacing_px" => self.cfg.snap_spacing_px = n.clamp(0.0, 40.0),
             "show_titles" => self.cfg.show_titles = b,
             "hide_scrollbars" => self.cfg.hide_scrollbars = b,

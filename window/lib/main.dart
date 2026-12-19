@@ -20,7 +20,7 @@ typedef Json = Map<String, dynamic>;
 
 const Color kAccent = Color.fromRGBO(124, 92, 255, 1);
 const MethodChannel kWindowChannel = MethodChannel('picket/window');
-const double kTitlebarHeight = 34; // logical px (widget height)
+const double kTitlebarHeight = 34; // default logical px; global setting overrides
 
 // ---------------------------------------------------------------------------
 // JSON helpers (host state is untyped; never trust a field's presence/type)
@@ -1173,7 +1173,12 @@ class _PicketPageState extends State<PicketPage>
   double get _uiScale =>
       asDouble(_state['uiScale'], 1).clamp(0.4, 3.5).toDouble();
   String _lastGeomSig = '';
-  double get _titlebarPhysical => kTitlebarHeight * _uiScale * _dpr;
+  // Global title-bar height (Personalization slider, all pickets).
+  double get _titlebarHeight =>
+      asDouble(_style['titlebar_height'], kTitlebarHeight)
+          .clamp(28, 72)
+          .toDouble();
+  double get _titlebarPhysical => _titlebarHeight * _uiScale * _dpr;
   double get _targetHeight => _expanded ? _fullHeight : _titlebarPhysical;
   double get _cornerRadiusPhysical =>
       asDouble(_style['corner_radius'], 10).clamp(0, 32).toDouble() *
@@ -1460,7 +1465,8 @@ class _PicketPageState extends State<PicketPage>
     _heightTween = Tween<double>(
       // Start from the current reveal height so reversing
       // mid-animation never jumps.
-      begin: _revealH ?? (expand ? _titlebarPhysical : _fullHeight),
+      begin: _revealH ??
+          (expand ? _titlebarPhysical : (_knownH ?? _fullHeight)),
       end: expand ? _fullHeight : _titlebarPhysical,
     ).animate(
       CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
@@ -2413,7 +2419,7 @@ class _PicketPageState extends State<PicketPage>
         _titleDownAt = null;
       },
       child: Container(
-        height: kTitlebarHeight,
+        height: _titlebarHeight,
         padding: const EdgeInsets.symmetric(horizontal: 6),
         decoration: BoxDecoration(
           color: rgbColor(titlebarTint, math.min(1.0, opacity * 0.55 + 0.12)),
@@ -3927,6 +3933,8 @@ class _SettingsPageState extends State<SettingsPage> {
             (double v) => '${v.round()}px'),
       ]),
       _card('Titlebars', <Widget>[
+        _slider('titlebar_height', 'Title bar height', 28, 72, 34,
+            (double v) => '${v.round()}px'),
         _cfgCheck('show_titles', 'Always visible', true),
         _colorRow('Titlebar color', 'titlebar_tint', const <int>[5, 5, 8]),
       ]),
