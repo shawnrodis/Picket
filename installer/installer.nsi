@@ -43,7 +43,7 @@ Section "Picket" SecApp
   CreateShortcut "$SMPROGRAMS\Picket\Picket.lnk" "$INSTDIR\Picket.exe"
   CreateShortcut "$SMPROGRAMS\Picket\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
   Exec 'ie4uinit.exe -show'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket" "$\"$INSTDIR\Picket.exe$\""
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket" "$\"$INSTDIR\Picket.exe$\" --tray"
 SectionEnd
 
 Section "Uninstall"

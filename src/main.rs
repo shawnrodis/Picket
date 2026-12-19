@@ -100,12 +100,16 @@ fn window_exe() -> PathBuf {
 fn main() {
     win::init_dpi();
     // Jump-list / taskbar commands: --settings, --toggle, --quit.
+    // Boot launch (Start with Windows passes --tray): pickets +
+    // tray only, no settings window. A manual launch (no args,
+    // or --settings from the jump list) opens settings.
+    let tray_boot = std::env::args().any(|a| a == "--tray");
     let command = std::env::args().skip(1).find_map(|a| match a.as_str() {
         "--settings" => Some("showSettings"),
         "--toggle" => Some("toggle"),
         "--quit" => Some("quit"),
         _ => None,
-    }).unwrap_or("showSettings");
+    }).unwrap_or(if tray_boot { "tray" } else { "showSettings" });
     // Single instance only: a second launch forwards its command
     // to the running host and exits — never duplicate pickets/host.
     if !win::acquire_single_instance() {
@@ -229,7 +233,7 @@ fn main() {
         update: None,
         status: String::new(),
         peek_until: None,
-        show_settings: true,
+        show_settings: !tray_boot,
         quitting: false,
         tray,
         tray_rx,
@@ -497,11 +501,20 @@ impl Host {
             ("picket", key.trim_start_matches("picket:").to_string())
         };
         let exe = window_exe();
-        match std::process::Command::new(&exe)
-            .args([format!("--mode={mode}"),
-                   format!("--port={}", self.port),
-                   format!("--id={id}")])
-            .spawn()
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([format!("--mode={mode}"),
+                  format!("--port={}", self.port),
+                  format!("--id={id}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // Never flash a console window for a window process.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match cmd.spawn()
         {
             Ok(proc) => {
                 self.children.insert(key.to_string(), ChildWin {
@@ -766,6 +779,8 @@ impl Host {
             match ty {
                 "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
                 "quit" => self.quitting = true,
+                // Boot relaunch while already running: stay in tray.
+                "tray" => {}
                 _ => self.show_settings = true,
             }
             return;

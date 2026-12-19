@@ -589,7 +589,7 @@ pub fn set_start_with_windows(enabled: bool) {
             let name: Vec<u16> = "Picket".encode_utf16().chain([0]).collect();
             if enabled {
                 if let Ok(exe) = std::env::current_exe() {
-                    let val: Vec<u16> = format!("\"{}\"", exe.display())
+                    let val: Vec<u16> = format!("\"{}\" --tray", exe.display())
                         .encode_utf16().chain([0]).collect();
                     let bytes = std::slice::from_raw_parts(
                         val.as_ptr() as *const u8, val.len() * 2);

@@ -125,15 +125,24 @@ pub fn download_and_install(info: &UpdateInfo) -> Result<(), String> {
                  del \"%INSTALLER%\" >nul 2>&1\r\n\
                  goto relaunch\r\n:failed\r\n\
                  del \"%PENDING%\" >nul 2>&1\r\n:relaunch\r\n\
-                 start \"\" \"%EXE%\"\r\n\
+                 start \"\" \"%EXE%\" --tray\r\n\
                  del \"%~f0\"\r\n",
                 std::process::id(), paths[0], paths[1], paths[2], paths[3], paths[4]);
             let bat_path = std::env::temp_dir().join("picket-update.bat");
             std::fs::write(&bat_path, bat).map_err(|e| e.to_string())?;
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "", "/min"])
-                .arg(&bat_path)
-                .spawn().map_err(|e| e.to_string())?;
+            // Hidden console: CREATE_NO_WINDOW, no `start /min`
+            // wrapper (that flashed a minimized prompt).
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.arg("/C").arg(&bat_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            cmd.spawn().map_err(|e| e.to_string())?;
             return Ok(());
         }
     }
