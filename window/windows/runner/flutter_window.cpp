@@ -518,6 +518,12 @@ void FlutterWindow::ApplyPicketBackdrop() {
   const MARGINS margins{-1, -1, -1, -1};
   ::DwmExtendFrameIntoClientArea(hwnd, &margins);
 
+  // Windows 11 rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE=33,
+  // DWMWCP_ROUND=2). No-op on Windows 10.
+  const DWORD corner_preference = 2;
+  ::DwmSetWindowAttribute(hwnd, 33, &corner_preference,
+                          sizeof(corner_preference));
+
   auto set_composition_attribute =
       reinterpret_cast<SetWindowCompositionAttributeFn>(::GetProcAddress(
           ::GetModuleHandleW(L"user32.dll"),
