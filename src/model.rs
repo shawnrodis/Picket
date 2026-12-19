@@ -47,8 +47,15 @@ pub struct Config {
     pub win_d_hide: bool,
     #[serde(default = "default_true")]
     pub start_with_windows: bool,
-    #[serde(default = "default_true")]
+    // Off by default; turn it on in Settings > About when
+    // troubleshooting.
+    #[serde(default)]
     pub diagnostics_enabled: bool,
+    // One-time migration marker: installs from the brief
+    // default-on build may have diagnostics_enabled: true saved
+    // without the user ever choosing it, so flip it off once.
+    #[serde(default)]
+    pub diagnostics_default_off_applied: bool,
     pub layouts: std::collections::HashMap<String, Vec<Fence>>,
     pub migrated: bool,
 }
@@ -98,7 +105,8 @@ impl Default for Config {
             light_theme: false,
             win_d_hide: false,
             start_with_windows: true,
-            diagnostics_enabled: true,
+            diagnostics_enabled: false,
+            diagnostics_default_off_applied: false,
             layouts: std::collections::HashMap::new(),
             migrated: false,
         }
@@ -168,11 +176,18 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        cfg.apply_diagnostics_default_off();
         for f in cfg.fences.iter_mut()
             .chain(cfg.layouts.values_mut().flatten()) {
             f.h = expanded_height(f.h);
         }
         cfg
+    }
+    fn apply_diagnostics_default_off(&mut self) {
+        if !self.diagnostics_default_off_applied {
+            self.diagnostics_enabled = false;
+            self.diagnostics_default_off_applied = true;
+        }
     }
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(config_dir());
@@ -423,6 +438,24 @@ mod tests {
         assert_eq!(expanded_height(120.0), 420.0);
         assert_eq!(expanded_height(34.0), 420.0);
         assert_eq!(expanded_height(200.0), 240.0);
+    }
+    #[test]
+    fn diagnostics_off_by_default() {
+        assert!(!Config::default().diagnostics_enabled);
+        // Legacy saved config with the old default-on value.
+        let mut legacy: Config =
+            serde_json::from_str(r#"{"diagnostics_enabled":true}"#).unwrap();
+        legacy.apply_diagnostics_default_off();
+        assert!(!legacy.diagnostics_enabled);
+        // Explicitly enabled after the migration: stays on.
+        let mut explicit: Config = serde_json::from_str(
+            r#"{"diagnostics_enabled":true,
+                "diagnostics_default_off_applied":true}"#).unwrap();
+        explicit.apply_diagnostics_default_off();
+        assert!(explicit.diagnostics_enabled);
+        // Missing key deserializes to off.
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.diagnostics_enabled);
     }
     #[test]
     fn routing() {
