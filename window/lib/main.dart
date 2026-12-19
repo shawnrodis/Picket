@@ -1548,10 +1548,19 @@ class _PicketPageState extends State<PicketPage>
     _animateReveal(_expanded);
   }
 
+  // Hover only changes pixels when fading is on, or the
+  // scrollbar is hover-revealed while expanded. Otherwise
+  // track it without rebuilding (full relayout) the picket.
+  bool get _hoverVisual => asBool(_style['fade_until_mouseover'], false) ||
+      (_displayExpanded && asBool(_style['hide_scrollbars'], true));
+
   void _onHoverEnter() {
     _diag.event('hover-enter');
     _collapseTimer?.cancel();
-    if (!_hover) setState(() => _hover = true);
+    if (!_hover) {
+      _hover = true;
+      if (_hoverVisual) setState(() {});
+    }
     if (_rolled && _rollupEnabled && !_hoverExpanded) {
       // Hover intent: a drive-by across title bars must not
       // open (or, when switching, collapse the current picket).
@@ -1587,7 +1596,10 @@ class _PicketPageState extends State<PicketPage>
   void _onHoverExit() {
     _diag.event('hover-exit');
     _hoverIntentTimer?.cancel();
-    if (_hover) setState(() => _hover = false);
+    if (_hover) {
+      _hover = false;
+      if (_hoverVisual) setState(() {});
+    }
     if (_waitingExpand) {
       _waitingExpand = false;
       _send(<String, dynamic>{'type': 'hoverExit'});
@@ -2923,7 +2935,9 @@ class _PicketPageState extends State<PicketPage>
                               height: math.max(
                                   cons.maxHeight / _uiScale,
                                   _fullHeight / _dpr / _uiScale),
-                              child: content,
+                              // Grid raster isolated from
+                              // titlebar/scrollbar repaints.
+                              child: RepaintBoundary(child: content),
                             ),
                           ),
                         ),

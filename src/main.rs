@@ -195,6 +195,10 @@ struct Host {
     menu_tx: std::sync::mpsc::Sender<(MenuKind, win::MenuOutcome, Instant)>,
     menu_rx: std::sync::mpsc::Receiver<(MenuKind, win::MenuOutcome, Instant)>,
     menu_open: bool,
+    last_screen_check: Instant,
+    last_state_build: Instant,
+    last_seq_sig: (u64, u64, u64),
+    portal_cache: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
 }
 
 fn window_exe() -> PathBuf {
@@ -243,6 +247,27 @@ fn main() {
         return;
     }
     win::register_jump_list();
+    // Icon disk cache grows forever otherwise: prune entries
+    // untouched for 60 days, cap at 600 files, off-thread.
+    std::thread::spawn(|| {
+        let dir = model::config_dir().join("icons-v2");
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| e.metadata().ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| (t, e.path())))
+            .collect();
+        files.sort();
+        let cutoff = std::time::SystemTime::now()
+            - Duration::from_secs(60 * 24 * 3600);
+        let excess = files.len().saturating_sub(600);
+        for (i, (t, path)) in files.iter().enumerate() {
+            if *t < cutoff || i < excess {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    });
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().unwrap().port();
     let _ = std::fs::create_dir_all(model::config_dir());
@@ -377,6 +402,12 @@ fn main() {
         menu_tx,
         menu_rx,
         menu_open: false,
+        last_screen_check: Instant::now()
+            - Duration::from_secs(1),
+        last_state_build: Instant::now()
+            - Duration::from_secs(1),
+        last_seq_sig: (0, 0, 0),
+        portal_cache: HashMap::new(),
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -678,7 +709,13 @@ impl Host {
             self.cfg.layout_memory_v2 = true;
             self.dirty = true;
         }
-        let (pw, ph) = win::primary_monitor_size();
+        // Resolution/DPI check at 2/s, not every 50ms tick:
+        // idle cost, and a Parsec switch still lands in 500ms.
+        let (pw, ph) = if self.last_screen_check.elapsed()
+            > Duration::from_millis(500) {
+            self.last_screen_check = Instant::now();
+            win::primary_monitor_size()
+        } else { (0.0, 0.0) };
         let (sw, sh) = (pw as i32, ph as i32);
         if sw > 0 {
             let dpi = win::dpi_scale_at(pw / 2.0, ph / 2.0);
@@ -879,6 +916,15 @@ impl Host {
             if !desired.contains(&key) { self.kill_child(&key); }
         }
         for key in &desired { self.spawn(key); }
+        let seq_sig = (self.seq.expand_grant_id,
+                       self.seq.collapse_now_id, self.collapse_nonce);
+        let urgent = self.dirty || seq_sig != self.last_seq_sig;
+        if !urgent && self.last_state_build.elapsed()
+            < Duration::from_millis(150) {
+            return;
+        }
+        self.last_seq_sig = seq_sig;
+        self.last_state_build = Instant::now();
         for key in desired {
             let state = if key == "settings" {
                 self.settings_state()
@@ -971,7 +1017,23 @@ impl Host {
             _ => (None, PathBuf::new()),
         };
         let mut items = match fence.kind() {
-            FenceKind::Portal { .. } => model::list_dir(&portal_dir),
+            FenceKind::Portal { .. } => {
+                // Directory listing was re-read every state
+                // build (20/s idle); cache for 1s.
+                let fresh = self.portal_cache.get(&portal_dir)
+                    .filter(|(t, _)| t.elapsed()
+                        < Duration::from_secs(1))
+                    .map(|(_, v)| v.clone());
+                match fresh {
+                    Some(v) => v,
+                    None => {
+                        let v = model::list_dir(&portal_dir);
+                        self.portal_cache.insert(portal_dir.clone(),
+                            (Instant::now(), v.clone()));
+                        v
+                    }
+                }
+            }
             _ => fence.items(&self.desktop_items, &self.cfg.rules),
         };
         let filter = self.portal_filter.get(&id).cloned().unwrap_or_default();
