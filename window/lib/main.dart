@@ -1171,7 +1171,8 @@ class _PicketPageState extends State<PicketPage>
   // resolution): geometry and UI scale together across
   // resolution changes at the same DPI (Parsec vs local).
   double get _uiScale =>
-      asDouble(_state['uiScale'], 1).clamp(0.5, 3.0).toDouble();
+      asDouble(_state['uiScale'], 1).clamp(0.4, 3.5).toDouble();
+  String _lastGeomSig = '';
   double get _titlebarPhysical => kTitlebarHeight * _uiScale * _dpr;
   double get _targetHeight => _expanded ? _fullHeight : _titlebarPhysical;
   double get _cornerRadiusPhysical =>
@@ -1201,6 +1202,14 @@ class _PicketPageState extends State<PicketPage>
     if (!identical(oldWidget.state, widget.state)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
+          final sig = 'uiScale=$_uiScale dpr=$_dpr '
+              'rect=${_fence['x']},${_fence['y']} '
+              '${_fence['w']}x${_fence['h']} '
+              'titlebarPhys=$_titlebarPhysical';
+          if (sig != _lastGeomSig) {
+            _diag.event('geom-state', sig);
+            _lastGeomSig = sig;
+          }
           _syncFromState();
           _precacheIcons();
           _maybePromptCombine();
@@ -3123,9 +3132,16 @@ class _RecyclePageState extends State<RecyclePage> {
     });
   }
 
+  void _binLog(String event, [String detail = '']) {
+    diagLog('${DateTime.now().toIso8601String()} '
+        'picket="Recycle Bin" event=$event'
+        '${detail.isEmpty ? '' : ' $detail'}');
+  }
+
   void _menu() {
     // Host shows a native menu; a Flutter popup in this tiny
     // window clips text and can never be dismissed from outside.
+    _binLog('bin-menu-request');
     widget.host.send(<String, dynamic>{'type': 'recycleMenu'});
   }
 
@@ -3144,6 +3160,7 @@ class _RecyclePageState extends State<RecyclePage> {
           }
           _downPos = e.localPosition;
           _dragStarted = false;
+          _binLog('bin-pointer-down', 'buttons=${e.buttons}');
           setState(() => _selected = true);
         },
         onPointerMove: (PointerMoveEvent e) {
@@ -3165,6 +3182,7 @@ class _RecyclePageState extends State<RecyclePage> {
               now.difference(_lastTapAt!) <
                   const Duration(milliseconds: 500)) {
             _lastTapAt = null;
+            _binLog('bin-double-tap-open');
             widget.host.send(<String, dynamic>{'type': 'openRecycle'});
           } else {
             _lastTapAt = now;

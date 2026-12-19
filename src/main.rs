@@ -135,6 +135,17 @@ enum MenuKind {
     Recycle,
 }
 
+fn diag_write(enabled: bool, line: String) {
+    if !enabled { return; }
+    use std::io::Write;
+    let path = model::config_dir().join("diagnostics.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f");
+        let _ = writeln!(f, "{ts} host {line}");
+    }
+}
+
 struct Host {
     cfg: Config,
     desktop_items: Vec<PathBuf>,
@@ -181,8 +192,8 @@ struct Host {
     homestead_rx: std::sync::mpsc::Receiver<Option<Value>>,
     homestead_tx: std::sync::mpsc::Sender<Option<Value>>,
     homestead_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    menu_tx: std::sync::mpsc::Sender<(MenuKind, Option<i32>)>,
-    menu_rx: std::sync::mpsc::Receiver<(MenuKind, Option<i32>)>,
+    menu_tx: std::sync::mpsc::Sender<(MenuKind, win::MenuOutcome, Instant)>,
+    menu_rx: std::sync::mpsc::Receiver<(MenuKind, win::MenuOutcome, Instant)>,
     menu_open: bool,
 }
 
@@ -422,11 +433,22 @@ impl Host {
     /// menu_rx. One menu at a time.
     fn show_menu(&mut self, kind: MenuKind,
                  items: Vec<(i32, String)>, x: f32, y: f32) {
-        if self.menu_open { return; }
+        if self.menu_open {
+            self.diag_log(format!(
+                "menu request ignored (already open) at=({x:.0},{y:.0})"));
+            return;
+        }
         self.menu_open = true;
+        self.diag_log(format!(
+            "menu open kind={} at=({x:.0},{y:.0}) items={:?} ui_scale={:.3} screen={}",
+            match kind { MenuKind::Desktop(..) => "desktop",
+                         MenuKind::Recycle => "recycle" },
+            items.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            self.cfg.ui_scale, self.last_screen));
         let tx = self.menu_tx.clone();
-        win::popup_menu_async(items, x, y, move |cmd| {
-            let _ = tx.send((kind, cmd));
+        let opened = Instant::now();
+        win::popup_menu_async(items, x, y, move |outcome| {
+            let _ = tx.send((kind, outcome, opened));
         });
     }
 
@@ -458,8 +480,15 @@ impl Host {
 
     fn tick(&mut self) {
         self.seq.tick_timeout();
-        while let Ok((kind, cmd)) = self.menu_rx.try_recv() {
+        while let Ok((kind, outcome, opened)) = self.menu_rx.try_recv() {
             self.menu_open = false;
+            let cmd = outcome.cmd;
+            self.diag_log(format!(
+                "menu close kind={} cmd={cmd:?} dismissed={} foreground={} deactivated={} open_ms={}",
+                match kind { MenuKind::Desktop(..) => "desktop",
+                             MenuKind::Recycle => "recycle" },
+                cmd.is_none(), outcome.foreground,
+                outcome.deactivated, opened.elapsed().as_millis()));
             match kind {
                 MenuKind::Desktop(x, y) => {
                     self.desktop_menu_action(cmd, x, y)
@@ -505,12 +534,16 @@ impl Host {
                     }
                 }
                 win::DesktopEvent::DoubleClick => {
+                    self.diag_log("desktop double-click".into());
                     if self.cfg.quick_hide_enabled {
                         self.cfg.hidden = !self.cfg.hidden;
                         self.dirty = true;
                     }
                 }
                 win::DesktopEvent::ContextMenu(x, y) => {
+                    self.diag_log(format!(
+                        "desktop right-click at=({x:.0},{y:.0}) screen={} ui_scale={:.3}",
+                        self.last_screen, self.cfg.ui_scale));
                     let items = win::desktop_menu_items(!self.cfg.hidden);
                     self.show_menu(MenuKind::Desktop(x, y), items, x, y);
                 }
@@ -651,6 +684,13 @@ impl Host {
             let dpi = win::dpi_scale_at(pw / 2.0, ph / 2.0);
             let key = format!("{sw}x{sh}@{:.2}", dpi);
             if self.last_screen.is_empty() {
+                self.diag_log(format!(
+                    "screen init key={key} layout_screen={} ui_scale={:.3} fences={}",
+                    self.cfg.layout_screen, self.cfg.ui_scale,
+                    self.cfg.fences.iter().map(|f| format!(
+                        "{}=({:.0},{:.0},{:.0}x{:.0})",
+                        f.title, f.x, f.y, f.w, f.h))
+                        .collect::<Vec<_>>().join(" ")));
                 // Restart (e.g. update relaunch) after the
                 // resolution already changed: the persisted
                 // authored screen is the transition source.
@@ -674,9 +714,19 @@ impl Host {
                     // overlap enforcement after: fraction mapping
                     // preserves non-overlap, enforcement would
                     // break the fractions.
+                    let ui_before = self.cfg.ui_scale;
+                    self.diag_log(format!(
+                        "resolution change {} -> {key} sx={:.4} sy={:.4} dpi={odpi:.2}->{dpi:.2} ui_scale={ui_before:.3}",
+                        self.last_screen, sw as f32 / ow, sh as f32 / oh));
+                    let diag_on = self.cfg.diagnostics_enabled;
                     for f in &mut self.cfg.fences {
                         let (x, y, w2, h2) = scale_rect(f.x, f.y, f.w, f.h,
                             ow, oh, sw as f32, sh as f32);
+                        diag_write(diag_on, format!(
+                            "scale picket=\"{}\" ({:.0},{:.0},{:.0}x{:.0}) -> ({x:.0},{y:.0},{w2:.0}x{h2:.0}) frac_x={:.4} frac_w={:.4} frac_y={:.4} frac_h={:.4} rolled={}",
+                            f.title, f.x, f.y, f.w, f.h,
+                            x / sw as f32, w2 / sw as f32,
+                            y / sh as f32, h2 / sh as f32, f.rolled_up));
                         f.x = x; f.y = y; f.w = w2; f.h = h2;
                     }
                     // Title-bar/UI height keeps its fraction of
@@ -688,6 +738,11 @@ impl Host {
                     self.cfg.ui_scale = (self.cfg.ui_scale
                         * (sh as f32 / oh)
                         / (dpi / odpi.max(0.25))).clamp(0.4, 3.5);
+                    self.diag_log(format!(
+                        "scale ui_scale {ui_before:.3} -> {:.3} titlebar_phys={:.1} titlebar_frac_h={:.4}",
+                        self.cfg.ui_scale,
+                        TITLEBAR_H * self.cfg.ui_scale * dpi,
+                        TITLEBAR_H * self.cfg.ui_scale * dpi / sh as f32));
                 }
                 self.last_screen = key.clone();
                 self.dirty = true;
@@ -1025,6 +1080,9 @@ impl Host {
         if key == "recycle" {
             match ty {
                 "recycleMenu" => {
+                    self.diag_log(format!(
+                        "bin right-click cursor={:?} screen={}",
+                        win::cursor_pos(), self.last_screen));
                     // Native menu: a Flutter popup inside the
                     // 84x104 bin window clips its text and its
                     // dismiss barrier is unreachable.
@@ -1034,8 +1092,14 @@ impl Host {
                         (2, "Empty Recycle Bin".to_string()),
                     ], cx, cy);
                 }
-                "openRecycle" => win::open_recycle_bin(),
-                "emptyRecycle" => win::empty_recycle_bin(),
+                "openRecycle" => {
+                    self.diag_log("bin open".into());
+                    win::open_recycle_bin();
+                }
+                "emptyRecycle" => {
+                    self.diag_log("bin empty".into());
+                    win::empty_recycle_bin();
+                }
                 "configure" => self.open_settings(),
                 _ => {}
             }
@@ -1261,15 +1325,7 @@ impl Host {
     }
 
     fn diag_log(&self, line: String) {
-        if !self.cfg.diagnostics_enabled {
-            return;
-        }
-        use std::io::Write;
-        let path = model::config_dir().join("diagnostics.log");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
-        }
+        diag_write(self.cfg.diagnostics_enabled, line);
     }
 
     /// Re-seat every picket so none overlap (per page), fully on
@@ -1288,6 +1344,12 @@ impl Host {
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &others);
+            if (nx - f.x).abs() > 0.5 || (ny - f.y).abs() > 0.5
+                || (nw - f.w).abs() > 0.5 {
+                diag_write(self.cfg.diagnostics_enabled, format!(
+                    "overlap-seat picket=\"{}\" ({:.0},{:.0},{:.0}x{:.0}) -> ({nx:.0},{ny:.0},{nw:.0}x{nh:.0}) ui_scale={ui_scale:.3}",
+                    f.title, f.x, f.y, f.w, vh));
+            }
             f.x = nx; f.y = ny; f.w = nw;
             // nh is the visible height; a rolled picket keeps its
             // stored expanded height for when it opens.
@@ -1350,8 +1412,12 @@ impl Host {
         let stored_h = if fence.rolled_up { h } else { nh };
         self.with_fence(id, |f| { f.x = nx; f.y = ny; f.w = nw; f.h = stored_h; });
         self.diag_log(format!(
-            "geometry {} drop=({x:.0},{y:.0},{w:.0}x{h:.0}) seated=({nx:.0},{ny:.0},{nw:.0}x{nh:.0}) areas={areas:?} others={others:?}",
-            fence.title));
+            "geometry {} drop=({x:.0},{y:.0},{w:.0}x{h:.0}) seated=({nx:.0},{ny:.0},{nw:.0}x{nh:.0}) ui_scale={:.3} dpi={:.2} titlebar_phys={:.1} screen={} areas={areas:?} others={others:?}",
+            fence.title, self.cfg.ui_scale,
+            win::dpi_scale_at(nx + nw / 2.0, ny + 1.0),
+            TITLEBAR_H * self.cfg.ui_scale
+                * win::dpi_scale_at(nx + nw / 2.0, ny + 1.0),
+            self.last_screen));
     }
 
     fn drop_item(&mut self, src_id: u64, target: Option<u64>, path: PathBuf) {

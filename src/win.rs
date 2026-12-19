@@ -868,7 +868,7 @@ pub fn focus_settings_window() {
 /// WM_ACTIVATEAPP cancels the menu outright.
 pub fn popup_menu_async(
     items: Vec<(i32, String)>, x: f32, y: f32,
-    done: impl FnOnce(Option<i32>) + Send + 'static,
+    done: impl FnOnce(MenuOutcome) + Send + 'static,
 ) {
     std::thread::spawn(move || {
         let refs: Vec<(i32, &str)> = items.iter()
@@ -877,7 +877,20 @@ pub fn popup_menu_async(
     });
 }
 
-pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
+/// What happened to a menu, for the diagnostics log.
+pub struct MenuOutcome {
+    pub cmd: Option<i32>,
+    /// Owner actually became the foreground window (required
+    /// for outside-click/Esc dismissal).
+    pub foreground: bool,
+    /// Another app activating cancelled the menu.
+    pub deactivated: bool,
+}
+
+static MENU_DEACTIVATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> MenuOutcome {
     #[cfg(windows)]
     unsafe {
         use windows::core::PCWSTR;
@@ -895,13 +908,19 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
             if msg == WM_ACTIVATEAPP && w.0 == 0 {
                 // Another app took activation: cancel the menu
                 // instead of leaving it stranded on screen.
+                MENU_DEACTIVATED.store(true,
+                    std::sync::atomic::Ordering::Relaxed);
                 let _ = EndMenu();
             }
             DefWindowProcW(hwnd, msg, w, l)
         }
         let class_name: Vec<u16> =
             "PicketMenuOwner".encode_utf16().chain([0]).collect();
-        let hinst = GetModuleHandleW(None).ok()?;
+        let hinst = match GetModuleHandleW(None) {
+            Ok(h) => h,
+            Err(_) => return MenuOutcome {
+                cmd: None, foreground: false, deactivated: false },
+        };
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
@@ -913,8 +932,17 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
             WS_EX_TOOLWINDOW, PCWSTR(class_name.as_ptr()),
             PCWSTR::null(), WS_POPUP,
             x as i32, y as i32, 1, 1, None, None, Some(hinst.into()),
-            None).ok()?;
-        let menu = CreatePopupMenu().ok()?;
+            None);
+        let owner = match owner {
+            Ok(o) => o,
+            Err(_) => return MenuOutcome {
+                cmd: None, foreground: false, deactivated: false },
+        };
+        let menu = match CreatePopupMenu() {
+            Ok(m) => m,
+            Err(_) => return MenuOutcome {
+                cmd: None, foreground: false, deactivated: false },
+        };
         for (id, label) in items {
             if *id == 0 {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -948,6 +976,9 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
             let _ = SetForegroundWindow(owner);
             let _ = SetFocus(Some(owner));
         }
+        let foreground = GetForegroundWindow() == owner;
+        MENU_DEACTIVATED.store(false,
+            std::sync::atomic::Ordering::Relaxed);
         let cmd = TrackPopupMenu(menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             x as i32, y as i32, None, owner, None);
@@ -955,10 +986,16 @@ pub fn popup_menu(items: &[(i32, &str)], x: f32, y: f32) -> Option<i32> {
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         let _ = DestroyWindow(owner);
-        if cmd.0 > 0 { Some(cmd.0) } else { None }
+        MenuOutcome {
+            cmd: if cmd.0 > 0 { Some(cmd.0) } else { None },
+            foreground,
+            deactivated: MENU_DEACTIVATED.load(
+                std::sync::atomic::Ordering::Relaxed),
+        }
     }
     #[cfg(not(windows))]
-    { let _ = (items, x, y); None }
+    { let _ = (items, x, y);
+      MenuOutcome { cmd: None, foreground: false, deactivated: false } }
 }
 
 /// Desktop right-click menu items: 1 new picket, 2 add Homestead
