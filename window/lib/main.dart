@@ -1166,7 +1166,12 @@ class _PicketPageState extends State<PicketPage>
   // title text.
   double get _dpr =>
       ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
-  double get _titlebarPhysical => kTitlebarHeight * _dpr;
+  // Resolution UI scale from the host (1.0 at the authored
+  // resolution): geometry and UI scale together across
+  // resolution changes at the same DPI (Parsec vs local).
+  double get _uiScale =>
+      asDouble(_state['uiScale'], 1).clamp(0.5, 3.0).toDouble();
+  double get _titlebarPhysical => kTitlebarHeight * _uiScale * _dpr;
   double get _targetHeight => _expanded ? _fullHeight : _titlebarPhysical;
   double get _cornerRadiusPhysical =>
       asDouble(_style['corner_radius'], 10).clamp(0, 32).toDouble() * _dpr;
@@ -2847,36 +2852,47 @@ class _PicketPageState extends State<PicketPage>
               Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  Container(
-                    decoration: BoxDecoration(
-                      // Frosted black: near-black tint over the native
-                      // acrylic backdrop. Alpha is scaled down so the
-                      // configured opacity (default 55%) plus the
-                      // acrylic tint still lets wallpaper ghost
-                      // through instead of stacking to solid black.
-                      color: rgbColor(tint, opacity * 0.55),
-                      borderRadius: BorderRadius.circular(radius),
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.09),
-                      ),
-                    ),
-                    // No ClipRRect: it forces a full-window
-                    // saveLayer every frame. DWM already rounds
-                    // the window corners natively.
-                    // Content always lays out at full height,
-                    // even while the window is titlebar-sized:
-                    // the surface clips it, and expanding then
-                    // needs no relayout stage mid-animation.
-                    child: LayoutBuilder(
-                      builder: (context, cons) => OverflowBox(
-                        alignment: Alignment.topCenter,
-                        minHeight: 0,
-                        maxHeight: math.max(
-                            cons.maxHeight, _fullHeight / _dpr),
-                        child: SizedBox(
-                          height: math.max(
-                              cons.maxHeight, _fullHeight / _dpr),
-                          child: content,
+                  // Whole UI scales with resolution: layout at
+                  // window/uiScale, painted scaled to fill, so
+                  // title bar, text, icons and widgets keep
+                  // their screen fraction at any resolution.
+                  LayoutBuilder(
+                    builder: (context, cons) => Transform.scale(
+                      scale: _uiScale,
+                      alignment: Alignment.topLeft,
+                      child: SizedBox(
+                        width: cons.maxWidth / _uiScale,
+                        height: cons.maxHeight / _uiScale,
+                        child: Container(
+                          decoration: BoxDecoration(
+                            // Frosted black: near-black tint over
+                            // the native acrylic backdrop.
+                            color: rgbColor(tint, opacity * 0.55),
+                            borderRadius:
+                                BorderRadius.circular(radius),
+                            border: Border.all(
+                              color: Colors.white
+                                  .withValues(alpha: 0.09),
+                            ),
+                          ),
+                          // No ClipRRect: full-window saveLayer.
+                          // Content lays out at full height even
+                          // while titlebar-sized (surface clips
+                          // it), so expanding needs no relayout
+                          // stage mid-animation.
+                          child: OverflowBox(
+                            alignment: Alignment.topCenter,
+                            minHeight: 0,
+                            maxHeight: math.max(
+                                cons.maxHeight / _uiScale,
+                                _fullHeight / _dpr / _uiScale),
+                            child: SizedBox(
+                              height: math.max(
+                                  cons.maxHeight / _uiScale,
+                                  _fullHeight / _dpr / _uiScale),
+                              child: content,
+                            ),
+                          ),
                         ),
                       ),
                     ),

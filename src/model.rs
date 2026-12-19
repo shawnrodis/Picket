@@ -58,9 +58,19 @@ pub struct Config {
     #[serde(default = "default_cam_fps_mode")]
     pub homestead_camera_fps_mode: String,
     pub layouts: std::collections::HashMap<String, Vec<Fence>>,
+    /// UI scale for the current resolution (1.0 at the
+    /// resolution the layout was authored at). Resolution
+    /// changes scale geometry and UI together so title bars
+    /// and widgets keep their screen fraction (Parsec client
+    /// resolution vs the local display, same 96 dpi).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default)]
+    pub layout_scales: std::collections::HashMap<String, f32>,
     pub migrated: bool,
 }
 fn default_true() -> bool { true }
+fn default_ui_scale() -> f32 { 1.0 }
 fn default_cam_fps_mode() -> String { "low".to_string() }
 impl Default for Config {
     fn default() -> Self {
@@ -111,6 +121,8 @@ impl Default for Config {
             homestead_widgets: false,
             homestead_camera_fps_mode: default_cam_fps_mode(),
             layouts: std::collections::HashMap::new(),
+            ui_scale: 1.0,
+            layout_scales: std::collections::HashMap::new(),
             migrated: false,
         }
     }

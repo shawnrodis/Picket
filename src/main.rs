@@ -531,38 +531,52 @@ impl Host {
             self.last_scan = Instant::now();
             self.desktop_items = model::desktop_items();
         }
-        // Per-resolution layout memory.
-        let (sw, sh) = win::screen_size();
+        // Per-resolution layout memory. Keyed on the PRIMARY
+        // work area, not the virtual desktop: with a second
+        // (portrait) monitor the virtual size is a bounding box
+        // that changes wildly under Parsec, and scaling pickets
+        // by its ratio distorted them. DPI is 96 in both the
+        // local and Parsec cases — this is a resolution change,
+        // so geometry AND ui scale move by one uniform factor
+        // and title bars/widgets keep their screen fraction.
+        let (_, _, pw, ph) = win::primary_work_area();
+        let (sw, sh) = (pw as i32, ph as i32);
         if sw > 0 {
-            // Key includes DPI: Parsec can change display scale
-            // at the same resolution, which changes every
-            // picket's logical size unless geometry rescales.
-            let dpi = win::dpi_scale_at(sw as f32 / 2.0, sh as f32 / 2.0);
+            let dpi = win::dpi_scale_at(pw / 2.0, ph / 2.0);
             let key = format!("{sw}x{sh}@{:.2}", dpi);
             if self.last_screen.is_empty() {
                 self.last_screen = key;
             } else if key != self.last_screen {
                 self.cfg.layouts.insert(self.last_screen.clone(),
                     self.cfg.fences.clone());
+                self.cfg.layout_scales.insert(
+                    self.last_screen.clone(), self.cfg.ui_scale);
                 if let Some(saved) = self.cfg.layouts.get(&key).cloned() {
                     self.cfg.fences = saved;
+                    if let Some(scale) = self.cfg.layout_scales.get(&key) {
+                        self.cfg.ui_scale = *scale;
+                    }
                 } else if let Some((ow, oh, odpi)) = parse_screen_key(
                     &self.last_screen) {
-                    // Keep logical size constant across DPI:
-                    // physical size scales by the DPI ratio;
-                    // position scales with resolution.
+                    // One uniform factor (never per-axis: that
+                    // stretched pickets when aspect changed),
+                    // times the DPI ratio for physical size.
+                    let uniform = (sw as f32 / ow).min(sh as f32 / oh);
                     let dr = dpi / odpi.max(0.25);
+                    let size_factor = uniform * dr;
                     for f in &mut self.cfg.fences {
                         let (x, y, _, _) = scale_rect(f.x, f.y, f.w, f.h,
                             ow, oh, sw as f32, sh as f32);
                         f.x = x; f.y = y;
-                        f.w = (f.w * dr).max(220.0).min(sw as f32);
-                        f.h = (f.h * dr).max(34.0).min(sh as f32);
+                        f.w = (f.w * size_factor).max(220.0)
+                            .min(sw as f32);
+                        f.h = (f.h * size_factor).max(34.0)
+                            .min(sh as f32);
                     }
+                    self.cfg.ui_scale =
+                        (self.cfg.ui_scale * uniform).clamp(0.5, 3.0);
                 }
                 self.last_screen = key;
-                // Scaled/restored layouts can land pickets on top
-                // of each other (Parsec resolution); re-seat all.
                 self.enforce_no_overlap();
                 self.dirty = true;
             }
@@ -852,6 +866,7 @@ impl Host {
             },
             "collapseNonce": self.collapse_nonce,
             "otherHoverOpen": self.seq.other_busy(fence.id),
+            "uiScale": self.cfg.ui_scale,
             "collapseNowNonce": if self.seq.collapse_now_id == fence.id {
                 self.seq.collapse_now_nonce } else { 0 },
             "expandGrantNonce": if self.seq.expand_grant_id == fence.id {
