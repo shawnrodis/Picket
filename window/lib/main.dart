@@ -2330,6 +2330,114 @@ class _PicketPageState extends State<PicketPage>
     return d.substring(0, idx);
   }
 
+  /// Homestead widget picket: weather, thermostat, car, cameras
+  /// and other devices (no lighting/plugs/scenes), fed by the
+  /// local Homestead app through the host. Offline when absent.
+  Widget _homesteadView() {
+    final data = _state['homestead'];
+    Widget line(String text, {bool bold = false, double size = 14}) =>
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          child: Text(text,
+              style: TextStyle(
+                  color: Colors.white,
+                  fontSize: size,
+                  fontWeight: bold ? FontWeight.w700 : FontWeight.w400)),
+        );
+    Widget section(String title, List<Widget> rows) => Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                line(title.toUpperCase(), bold: true, size: 12),
+                ...rows,
+              ]),
+        );
+    String num(Object? v, [int digits = 0]) => v is num
+        ? v.toStringAsFixed(digits)
+        : '—';
+    if (data is! Map) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: line(
+              'Homestead is not running on this PC.\n'
+              'Start it and this widget fills in.',
+              size: 14),
+        ),
+      );
+    }
+    final d = asJson(data);
+    final rows = <Widget>[];
+    final weather = d['weather'];
+    if (weather is Map) {
+      final w = asJson(weather);
+      rows.add(section('Weather', <Widget>[
+        line('${num(w['temp_f'])}°F  feels ${num(w['feels_f'])}°F',
+            bold: true, size: 20),
+        line('${asString(w['place'])} · H ${num(w['high_f'])}° '
+            'L ${num(w['low_f'])}° · humidity ${num(w['humidity'])}% · '
+            'wind ${num(w['wind_mph'])} mph'),
+      ]));
+    }
+    final thermo = d['thermostat'];
+    if (thermo is Map) {
+      final t = asJson(thermo);
+      final target = t['heat_setpoint_f'] ?? t['cool_setpoint_f'] ??
+          t['target_f'];
+      rows.add(section('Thermostat', <Widget>[
+        line('${num(t['temp_f'], 1)}°F inside'
+            '${target != null ? ' · set ${num(target)}°F' : ''}',
+            bold: true, size: 18),
+        line('${asString(t['name'], 'Thermostat')}'
+            '${t['humidity'] != null ? ' · humidity ${num(t['humidity'])}%' : ''}'
+            '${t['operation'] != null ? ' · ${t['operation']}' : ''}'),
+      ]));
+    }
+    final car = d['car'];
+    if (car is Map) {
+      final c = asJson(car);
+      final flags = <String>[
+        if (c['engine_on'] == true) 'engine on',
+        if (c['armed'] == true) 'locked',
+        if (c['door_open'] == true) 'door open',
+        if (c['trunk_open'] == true) 'trunk open',
+        if (c['hood_open'] == true) 'hood open',
+        if (c['low_battery'] == true) 'LOW BATTERY',
+      ];
+      rows.add(section('Car', <Widget>[
+        line('${asString(c['name'], 'Car')} · '
+            '${num(c['battery_voltage'], 1)}V', bold: true, size: 18),
+        if (flags.isNotEmpty) line(flags.join(' · ')),
+        if (c['cabin_temp_f'] != null)
+          line('Cabin ${num(c['cabin_temp_f'])}°F'),
+      ]));
+    }
+    final cameras = asList(d['cameras']);
+    if (cameras.isNotEmpty) {
+      rows.add(section('Cameras', <Widget>[
+        for (final cam in cameras)
+          line('📷 ${asString(asJson(cam)['name'])}'),
+      ]));
+    }
+    final devices = asList(d['devices']);
+    if (devices.isNotEmpty) {
+      rows.add(section('Devices', <Widget>[
+        for (final dev in devices)
+          line('${asJson(dev)['online'] == true ? '●' : '○'} '
+              '${asString(asJson(dev)['name'])}'
+              '${asJson(dev)['state'] == true ? ' · on' : ''}'),
+      ]));
+    }
+    if (rows.isEmpty) {
+      rows.add(line('Homestead is running, but no widget data yet.'));
+    }
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+      children: rows,
+    );
+  }
+
   Widget _portalBar(Json portal) {
     final root = asString(portal['root']);
     final dir = asString(portal['dir'], root);
@@ -2522,7 +2630,10 @@ class _PicketPageState extends State<PicketPage>
         _titlebar(titlebarTint, opacity),
         if (_displayExpanded && tabs.length > 1) _tabsRow(),
         if (_displayExpanded && portal != null) _portalBar(portal),
-        if (_displayExpanded) Expanded(child: _itemsView()),
+        if (_displayExpanded)
+          Expanded(child: asBool(_fence['widget'], false)
+              ? _homesteadView()
+              : _itemsView()),
       ],
     );
 
@@ -3261,6 +3372,20 @@ class _SettingsPageState extends State<SettingsPage> {
             ],
           ),
         ]),
+      _card('Homestead widgets', <Widget>[
+        Text(
+          'Show weather, thermostat, car, cameras and devices '
+          'from the Homestead app running on this PC. Lighting, '
+          'smart plugs and scenes stay in Homestead.',
+          style: TextStyle(fontSize: 14, color: _text),
+        ),
+        const SizedBox(height: 8),
+        _cfgCheck('homestead_widgets', 'Enable Homestead widgets', false),
+        const SizedBox(height: 8),
+        _button('Add Homestead widget picket',
+            () => _action('addHomesteadWidget'),
+            icon: Icons.widgets_outlined),
+      ]),
       _card('Basic options', <Widget>[
         _check(
           'Enable Picket',

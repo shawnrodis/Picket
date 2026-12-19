@@ -82,6 +82,9 @@ struct Host {
     force_expand: bool,
     capture_stage: Option<(Instant, u8)>,
     settings_tab_restore: usize,
+    homestead: Option<Value>,
+    homestead_rx: std::sync::mpsc::Receiver<Option<Value>>,
+    homestead_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn window_exe() -> PathBuf {
@@ -174,18 +177,44 @@ fn main() {
         let areas = win::work_areas();
         let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
         for f in &mut cfg.fences {
-            let vh = f.h; // reserved footprint, expand-safe
+            let vh = visible_h(f);
             let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
                 geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &placed);
-            f.x = nx; f.y = ny; f.w = nw; f.h = nh;
-            placed.push((f.x, f.y, f.w, f.h));
+            f.x = nx; f.y = ny; f.w = nw;
+            if !f.rolled_up { f.h = nh; }
+            placed.push((f.x, f.y, f.w, nh));
         }
     }
     win::set_start_with_windows(cfg.start_with_windows);
     cfg.daily_backup();
     if cfg.hide_desktop_icons {
         win::set_desktop_icons_visible(false);
+    }
+    // Homestead widget data: poll the local Homestead app's
+    // loopback bridge. Off unless enabled; absent Homestead just
+    // means no data, never an error.
+    let homestead_on = std::sync::Arc::new(
+        std::sync::atomic::AtomicBool::new(cfg.homestead_widgets));
+    let (homestead_tx, homestead_rx) =
+        std::sync::mpsc::channel::<Option<Value>>();
+    {
+        let on = homestead_on.clone();
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(2)).build().ok();
+            loop {
+                if on.load(std::sync::atomic::Ordering::Relaxed) {
+                    let data = client.as_ref().and_then(|c| {
+                        c.get("http://127.0.0.1:18780/widgets")
+                            .send().ok()?
+                            .json::<Value>().ok()
+                    });
+                    let _ = homestead_tx.send(data);
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
     }
     let (tray, tray_rx) = make_tray();
     let mut host = Host {
@@ -222,6 +251,9 @@ fn main() {
         force_expand: false,
         capture_stage: None,
         settings_tab_restore: 0,
+        homestead: None,
+        homestead_rx,
+        homestead_on,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -256,6 +288,9 @@ impl Host {
                 self.handle_event(&key, &v);
             }
         }
+        while let Ok(data) = self.homestead_rx.try_recv() {
+            self.homestead = data;
+        }
         while let Ok(ev) = self.dblclick_rx.try_recv() {
             match ev {
                 win::DesktopEvent::Click => {
@@ -277,6 +312,31 @@ impl Host {
                     if self.cfg.quick_hide_enabled {
                         self.cfg.hidden = !self.cfg.hidden;
                         self.dirty = true;
+                    }
+                }
+                win::DesktopEvent::ContextMenu(x, y) => {
+                    match win::desktop_menu(x, y, !self.cfg.hidden) {
+                        Some(1) => {
+                            let mut f = Fence::group(
+                                "New picket", x, y, 520.0, 420.0);
+                            f.page = self.cfg.page;
+                            f.rolled_up = false;
+                            self.cfg.fences.push(f);
+                            self.enforce_no_overlap();
+                            self.dirty = true;
+                        }
+                        Some(2) => self.add_homestead_widget(x, y),
+                        Some(3) => {
+                            self.peek_until = Some(
+                                Instant::now() + Duration::from_secs(3));
+                        }
+                        Some(4) => {
+                            self.cfg.hidden = !self.cfg.hidden;
+                            self.dirty = true;
+                        }
+                        Some(5) => self.show_settings = true,
+                        Some(6) => self.quitting = true,
+                        _ => {}
                     }
                 }
                 win::DesktopEvent::CreateRect(x, y, w, h) => {
@@ -623,6 +683,7 @@ impl Host {
                 "x": fence.x, "y": fence.y, "w": fence.w, "h": fence.h,
                 "rolled_up": fence.rolled_up,
                 "force_expanded": self.force_expand,
+                "widget": fence.widget,
                 "active_tab": fence.active_tab,
                 "sort": sort, "list_view": fence.list_view,
                 "icon_size": fence.icon_size,
@@ -652,6 +713,7 @@ impl Host {
                 "lock_all": self.cfg.lock_all,
                 "snap_enabled": self.cfg.snap_enabled,
                 "diagnostics_enabled": self.cfg.diagnostics_enabled,
+                "homestead_widgets": self.cfg.homestead_widgets,
             },
             "collapseNonce": self.collapse_nonce,
             "pendingCombine": self.pending_combine
@@ -660,6 +722,7 @@ impl Host {
                     .find(|f| f.id == dst).map(|f| f.title.clone())),
             "visible": !self.cfg.hidden,
             "peek": self.peeking(),
+            "homestead": self.homestead,
         }).to_string())
     }
 
@@ -1065,6 +1128,12 @@ impl Host {
             "fade_until_mouseover" => self.cfg.fade_until_mouseover = b,
             "blur_background" => self.cfg.blur_background = b,
             "diagnostics_enabled" => self.cfg.diagnostics_enabled = b,
+            "homestead_widgets" => {
+                self.cfg.homestead_widgets = b;
+                self.homestead_on.store(
+                    b, std::sync::atomic::Ordering::Relaxed);
+                if !b { self.homestead = None; }
+            }
             "light_theme" => self.cfg.light_theme = b,
             "hide_shortcut_arrows" => {
                 self.cfg.hide_shortcut_arrows = b;
@@ -1208,6 +1277,7 @@ impl Host {
                 }
             }
             "audit" => self.audit_icons(),
+            "addHomesteadWidget" => self.add_homestead_widget(80.0, 80.0),
             "applyRules" => {
                 for f in &mut self.cfg.fences { f.excluded.clear(); }
                 self.desktop_items = model::desktop_items();
@@ -1297,7 +1367,8 @@ impl Host {
             let mut map: std::collections::HashMap<String, Vec<usize>> =
                 std::collections::HashMap::new();
             for (i, f) in cfg.fences.iter().enumerate() {
-                if matches!(f.kind(), FenceKind::Portal { .. }) {
+                if f.widget
+                    || matches!(f.kind(), FenceKind::Portal { .. }) {
                     continue;
                 }
                 for p in f.items(desktop, &cfg.rules) {
@@ -1384,6 +1455,19 @@ impl Host {
             self.desktop_items.len(), missing.len(), duplicated.len(),
             misrouted, still_missing, still_dup);
         self.diag_log(format!("audit {}", self.status));
+    }
+
+    fn add_homestead_widget(&mut self, x: f32, y: f32) {
+        self.cfg.homestead_widgets = true;
+        self.homestead_on.store(
+            true, std::sync::atomic::Ordering::Relaxed);
+        let mut f = Fence::group("Homestead", x, y, 440.0, 560.0);
+        f.page = self.cfg.page;
+        f.rolled_up = false;
+        f.widget = true;
+        self.cfg.fences.push(f);
+        self.enforce_no_overlap();
+        self.dirty = true;
     }
 
     fn after_import(&mut self, notes: Vec<String>) {

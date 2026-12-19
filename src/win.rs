@@ -84,6 +84,8 @@ pub enum DesktopEvent {
     DoubleClick,
     /// Single left-click on empty desktop space.
     Click,
+    /// Right-click on empty desktop space (physical px).
+    ContextMenu(f32, f32),
     /// Left+right mouse drag on the desktop: draw a fence.
     CreateRect(f32, f32, f32, f32),
 }
@@ -436,6 +438,17 @@ mod imp {
                 }
             }
             BTNS = (l, r);
+            if msg == WM_RBUTTONUP && !l && DRAW_START.is_none()
+                && is_desktop(WindowFromPoint(m.pt)) {
+                // Our desktop menu replaces Explorer's on empty
+                // desktop: swallow the button-up so Explorer's
+                // menu never opens underneath ours.
+                if let Some(tx) = &TX {
+                    let _ = tx.send(super::DesktopEvent::ContextMenu(
+                        m.pt.x as f32, m.pt.y as f32));
+                }
+                return LRESULT(1);
+            }
             if msg == WM_LBUTTONDOWN && !r {
                 // What is under the cursor? Desktop = Progman / WorkerW /
                 // SHELLDLL_DefView / SysListView32 under those.
@@ -805,4 +818,41 @@ pub fn focus_settings_window() {
             }
         }
     }
+}
+
+/// Native desktop right-click menu. Returns the chosen id:
+/// 1 new picket, 2 add Homestead widget, 3 peek,
+/// 4 enable/disable, 5 configure, 6 quit. None if dismissed.
+pub fn desktop_menu(x: f32, y: f32, enabled: bool) -> Option<i32> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let menu = CreatePopupMenu().ok()?;
+        let add = |id: u32, label: &str| {
+            let wide: Vec<u16> = label.encode_utf16().chain([0]).collect();
+            let _ = AppendMenuW(menu, MF_STRING, id as usize,
+                                PCWSTR(wide.as_ptr()));
+        };
+        add(1, "New picket");
+        add(2, "Add Homestead widget");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(3, "Peek");
+        add(4, if enabled { "Disable Picket" } else { "Enable Picket" });
+        add(5, "Configure Picket...");
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(6, "Quit Picket");
+        let owner_name: Vec<u16> =
+            "Progman".encode_utf16().chain([0]).collect();
+        let owner = FindWindowW(PCWSTR(owner_name.as_ptr()), None)
+            .unwrap_or_default();
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            x as i32, y as i32, None, owner, None);
+        let _ = DestroyMenu(menu);
+        if cmd.0 > 0 { Some(cmd.0) } else { None }
+    }
+    #[cfg(not(windows))]
+    { let _ = (x, y, enabled); None }
 }
