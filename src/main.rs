@@ -661,7 +661,7 @@ impl Host {
                 };
             }
             if key != self.last_screen {
-                if let Some((ow, oh, _odpi)) = parse_screen_key(
+                if let Some((ow, oh, odpi)) = parse_screen_key(
                     &self.last_screen) {
                     // Proportions are fractions of the screen:
                     // bars authored edge-to-edge at the reference
@@ -680,9 +680,14 @@ impl Host {
                         f.x = x; f.y = y; f.w = w2; f.h = h2;
                     }
                     // Title-bar/UI height keeps its fraction of
-                    // the screen height.
+                    // the screen height. Dart renders it as
+                    // 34 * uiScale logical px, physical height
+                    // multiplies by the DPI scale — divide the
+                    // DPI ratio back out (2880x1740 @120dpi log:
+                    // seated height 48 vs the 34 reference).
                     self.cfg.ui_scale = (self.cfg.ui_scale
-                        * (sh as f32 / oh)).clamp(0.4, 3.5);
+                        * (sh as f32 / oh)
+                        / (dpi / odpi.max(0.25))).clamp(0.4, 3.5);
                 }
                 self.last_screen = key.clone();
                 self.dirty = true;
