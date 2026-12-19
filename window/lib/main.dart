@@ -1,4 +1,4 @@
-// Picket v1.0.0 — Flutter UI for picket windows and the settings window.
+// Picket v1.1.0 — Flutter UI for picket windows and the settings window.
 // The Rust host owns all state; this process is a thin view. It connects to
 // the host over loopback TCP (newline-delimited JSON) and talks to the
 // native Windows runner over the 'picket/window' method channel for window
@@ -7,6 +7,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
@@ -184,6 +185,9 @@ class PicketRoot extends StatelessWidget {
           debugShowCheckedModeBanner: false,
           title: isSettings ? 'Picket Settings' : 'Picket',
           theme: base.copyWith(
+            // Segoe UI + Flutter's AA text rendering; avoids jagged fallback font.
+            textTheme: base.textTheme.apply(fontFamily: 'Segoe UI'),
+            primaryTextTheme: base.primaryTextTheme.apply(fontFamily: 'Segoe UI'),
             colorScheme: base.colorScheme.copyWith(
               primary: kAccent,
               secondary: kAccent,
@@ -781,7 +785,8 @@ class _ItemsPainter extends CustomPainter {
             0, 0, image.width.toDouble(), image.height.toDouble()),
         dst,
         Paint()
-          ..filterQuality = FilterQuality.low
+          ..filterQuality = FilterQuality.medium
+          ..isAntiAlias = true
           ..color = Color.fromRGBO(255, 255, 255, alpha),
       );
       return;
@@ -1133,8 +1138,9 @@ class _PicketPageState extends State<PicketPage>
   bool get _rollupEnabled => asBool(_style['rollup_enabled'], true);
   bool get _locked =>
       asBool(_fence['locked'], false) || asBool(_style['lock_all'], false);
+  bool get _keepOpen => asBool(_fence['keep_open'], false);
   bool get _expanded =>
-      !_rolled || _hoverExpanded ||
+      _keepOpen || !_rolled || _hoverExpanded ||
       asBool(_fence['force_expanded'], false);
   bool get _displayExpanded =>
       _expanded || (_heightAnim?.isAnimating ?? false);
@@ -1179,7 +1185,7 @@ class _PicketPageState extends State<PicketPage>
           final nonce = asInt(_state['collapseNonce'], 0);
           if (nonce != _collapseNonce) {
             _collapseNonce = nonce;
-            if (_hoverExpanded) {
+            if (_hoverExpanded && !_keepOpen) {
               setState(() => _hoverExpanded = false);
             }
           }
@@ -1459,10 +1465,10 @@ class _PicketPageState extends State<PicketPage>
 
   void _scheduleCollapse() {
     _collapseTimer?.cancel();
-    if (!_hoverExpanded) return;
+    if (_keepOpen || !_hoverExpanded) return;
     // 350ms grace so brief excursions (menu, scrollbar) don't collapse.
     _collapseTimer = Timer(const Duration(milliseconds: 350), () {
-      if (!mounted || _hover || _menuOpen) return;
+      if (!mounted || _hover || _menuOpen || _keepOpen) return;
       setState(() => _hoverExpanded = false);
       _syncHeightOnly();
     });
@@ -1579,6 +1585,7 @@ class _PicketPageState extends State<PicketPage>
           _menuItem('rollup', _rolled ? 'Expand' : 'Roll up',
               icon: _rolled ? Icons.expand_more : Icons.expand_less),
           _menuItem('addTab', 'Add tab', icon: Icons.tab_outlined),
+          _menuItem('keepOpen', 'Keep open (pin)', checked: _keepOpen, icon: Icons.push_pin_outlined),
           _menuItem('lock', 'Lock position', checked: _locked),
           _menuItem('delete', 'Delete', icon: Icons.delete_outline),
           _menuItem('configure', 'Configure', icon: Icons.settings_outlined),
@@ -1627,6 +1634,8 @@ class _PicketPageState extends State<PicketPage>
           if (!ok) break;
         }
         _send(<String, dynamic>{'type': 'addTab'});
+      case 'keepOpen':
+        _send(<String, dynamic>{'type': 'toggleKeepOpen'});
       case 'lock':
         _send(<String, dynamic>{'type': 'toggleLock'});
       case 'delete':
@@ -2241,6 +2250,15 @@ class _PicketPageState extends State<PicketPage>
                 ),
               ),
             ),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _send(<String, dynamic>{'type': 'toggleKeepOpen'}),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                child: Icon(_keepOpen ? Icons.push_pin : Icons.push_pin_outlined,
+                    size: 16, color: _keepOpen ? kAccent : const Color.fromRGBO(190,190,205,1)),
+              ),
+            ),
             SizedBox(
               width: 30,
               child: _locked
@@ -2344,8 +2362,15 @@ class _PicketPageState extends State<PicketPage>
                   fontSize: size,
                   fontWeight: bold ? FontWeight.w700 : FontWeight.w400)),
         );
-    Widget section(String title, List<Widget> rows) => Padding(
-          padding: const EdgeInsets.only(bottom: 12),
+    // Homestead design language: #151A24 cards on #0B0E14, indigo accent.
+    Widget section(String title, List<Widget> rows) => Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF151A24).withValues(alpha: 0.92),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFF6366F1).withValues(alpha: 0.25)),
+          ),
           child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
@@ -2411,13 +2436,32 @@ class _PicketPageState extends State<PicketPage>
         if (flags.isNotEmpty) line(flags.join(' · ')),
         if (c['cabin_temp_f'] != null)
           line('Cabin ${fmtNum(c['cabin_temp_f'])}°F'),
+        _SegmentGauge(value: (c['battery_voltage'] as num?)?.toDouble() ?? 0,
+            min: 11.0, max: 15.0, dangerBelow: 11.6),
       ]));
     }
     final cameras = asList(d['cameras']);
     if (cameras.isNotEmpty) {
+      final fpsMode = asString(_style['homestead_camera_fps_mode'], 'low');
       rows.add(section('Cameras', <Widget>[
-        for (final cam in cameras)
+        // Frame rate: same options/default as Homestead (12 fps / Native).
+        Row(children: <Widget>[
+          line('Frame rate', size: 12),
+          const SizedBox(width: 8),
+          for (final m in const <List<String>>[['low','12 fps'],['native','Native']])
+            Padding(padding: const EdgeInsets.only(right: 6), child: ChoiceChip(
+              label: Text(m[1], style: const TextStyle(fontSize: 11)),
+              selected: fpsMode == m[0],
+              selectedColor: const Color(0xFF6366F1),
+              onSelected: (_) => _send(<String,dynamic>{'type':'setCameraFpsMode','mode':m[0]}),
+            )),
+        ]),
+        for (final cam in cameras) ...<Widget>[
           line('📷 ${asString(asJson(cam)['name'])}'),
+          _CameraPreview(name: asString(asJson(cam)['name']),
+              fpsMode: fpsMode,
+              initialPng: asString(asJson(cam)['frame_png'])),
+        ],
       ]));
     }
     final devices = asList(d['devices']);
@@ -2686,6 +2730,82 @@ class _PicketPageState extends State<PicketPage>
           ),
         ),
       ),
+    );
+  }
+}
+
+
+/// Homestead-style 14-segment gauge.
+class _SegmentGauge extends StatelessWidget {
+  const _SegmentGauge({required this.value, required this.min, required this.max, this.dangerBelow});
+  final double value; final double min; final double max; final double? dangerBelow;
+  @override Widget build(BuildContext context) {
+    final frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
+    final lit = (frac * 14).round();
+    final danger = dangerBelow != null && value <= dangerBelow!;
+    return Padding(padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(children: <Widget>[
+        for (var i = 0; i < 14; i++)
+          Expanded(child: Container(height: 8, margin: const EdgeInsets.only(right: 2),
+            decoration: BoxDecoration(
+              color: i < lit ? (danger ? const Color(0xFFEF4444) : const Color(0xFF6366F1))
+                             : Colors.white.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(2)))),
+      ]));
+  }
+}
+
+/// Mini live camera preview: polls Homestead's loopback widgets
+/// snapshot at the selected frame rate (12 fps = 83ms, Native =
+/// ~30fps fetch; frames change at the camera's own rate).
+class _CameraPreview extends StatefulWidget {
+  const _CameraPreview({required this.name, required this.fpsMode, required this.initialPng});
+  final String name; final String fpsMode; final String initialPng;
+  @override State<_CameraPreview> createState() => _CameraPreviewState();
+}
+class _CameraPreviewState extends State<_CameraPreview> {
+  Timer? _timer; List<int>? _png; bool _busy = false;
+  Duration get _interval => widget.fpsMode == 'native'
+      ? const Duration(milliseconds: 33) : const Duration(milliseconds: 83);
+  @override void initState() { super.initState();
+    if (widget.initialPng.isNotEmpty) { try { _png = base64Decode(widget.initialPng); } catch (_) {} }
+    _timer = Timer.periodic(_interval, (_) => unawaited(_fetch())); }
+  @override void didUpdateWidget(_CameraPreview old) { super.didUpdateWidget(old);
+    if (old.fpsMode != widget.fpsMode) { _timer?.cancel();
+      _timer = Timer.periodic(_interval, (_) => unawaited(_fetch())); } }
+  @override void dispose() { _timer?.cancel(); super.dispose(); }
+  Future<void> _fetch() async {
+    if (_busy || !mounted) return; _busy = true;
+    try {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
+      final req = await client.getUrl(Uri.parse('http://127.0.0.1:18780/widgets'));
+      final resp = await req.close();
+      final text = await resp.transform(utf8.decoder).join();
+      client.close(force: true);
+      final data = asJson(jsonDecode(text));
+      for (final cam in asList(data['cameras'])) {
+        final c = asJson(cam);
+        if (asString(c['name']) == widget.name && asString(c['frame_png']).isNotEmpty) {
+          final bytes = base64Decode(asString(c['frame_png']));
+          if (mounted) setState(() => _png = bytes);
+        }
+      }
+    } catch (_) { /* Homestead absent: keep last frame */ }
+    _busy = false;
+  }
+  @override Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(top: 4, bottom: 6),
+      decoration: BoxDecoration(color: const Color(0xFF0B0E14),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.09))),
+      child: ClipRRect(borderRadius: BorderRadius.circular(8),
+        child: AspectRatio(aspectRatio: 16 / 9,
+          child: _png == null
+              ? const Center(child: Text('Waiting for camera frame…',
+                  style: TextStyle(color: Colors.white54, fontSize: 12)))
+              : Image.memory(Uint8List.fromList(_png!), fit: BoxFit.contain,
+                  gaplessPlayback: true, filterQuality: FilterQuality.medium))),
     );
   }
 }
@@ -3381,6 +3501,18 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
         const SizedBox(height: 8),
         _cfgCheck('homestead_widgets', 'Enable Homestead widgets', false),
+        const SizedBox(height: 8),
+        Row(children: <Widget>[
+          Text('Camera frame rate', style: TextStyle(fontSize: 14, color: _text)),
+          const SizedBox(width: 10),
+          for (final m in const <List<String>>[['low','12 fps'],['native','Native']])
+            Padding(padding: const EdgeInsets.only(right: 6), child: ChoiceChip(
+              label: Text(m[1]),
+              selected: asString(_config['homestead_camera_fps_mode'], 'low') == m[0],
+              selectedColor: kAccent,
+              onSelected: (_) => _set('homestead_camera_fps_mode', m[0]),
+            )),
+        ]),
         const SizedBox(height: 8),
         _button('Add Homestead widget picket',
             () => _action('addHomesteadWidget'),

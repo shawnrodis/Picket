@@ -1,7 +1,7 @@
 ; Picket installer (NSIS 3.x), per-user, no admin needed.
 ; Layout: Picket.exe (Rust host) + window\ (Flutter UI).
 !define APP_NAME "Picket"
-!define APP_VERSION "1.0.0"
+!define APP_VERSION "1.1.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Picket"
 

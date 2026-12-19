@@ -32,7 +32,7 @@ const TITLEBAR_H: f32 = 34.0; // logical px; physical = * dpi scale
 /// sees real window rects, had seated it at the top. Both sides
 /// now agree on the visible footprint.
 fn visible_h(f: &Fence) -> f32 {
-    if f.rolled_up {
+    if f.rolled_up && !f.keep_open {
         TITLEBAR_H * win::dpi_scale_at(f.x + f.w / 2.0, f.y + 1.0)
     } else {
         f.h
@@ -688,7 +688,7 @@ impl Host {
                 "sort": sort, "list_view": fence.list_view,
                 "icon_size": fence.icon_size,
                 "opacity": fence.opacity, "tint": fence.tint,
-                "locked": fence.locked,
+                "locked": fence.locked, "keep_open": fence.keep_open,
                 "tabs": fence.tabs.iter().map(|t| json!({"title": t.title}))
                     .collect::<Vec<_>>(),
             },
@@ -714,6 +714,7 @@ impl Host {
                 "snap_enabled": self.cfg.snap_enabled,
                 "diagnostics_enabled": self.cfg.diagnostics_enabled,
                 "homestead_widgets": self.cfg.homestead_widgets,
+                "homestead_camera_fps_mode": self.cfg.homestead_camera_fps_mode,
             },
             "collapseNonce": self.collapse_nonce,
             "pendingCombine": self.pending_combine
@@ -779,6 +780,8 @@ impl Host {
                 self.dirty = true;
             }
             "toggleLock" => self.with_fence(id, |f| f.locked = !f.locked),
+            "toggleKeepOpen" => self.with_fence(id, |f| { f.keep_open = !f.keep_open; if f.keep_open { f.rolled_up = false; } }),
+            "setCameraFpsMode" => { let m = v["mode"].as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; self.dirty=true; }
             "configure" => self.show_settings = true,
             "rename" => {
                 let title = v["title"].as_str().unwrap_or("").to_string();
@@ -1128,6 +1131,7 @@ impl Host {
             "fade_until_mouseover" => self.cfg.fade_until_mouseover = b,
             "blur_background" => self.cfg.blur_background = b,
             "diagnostics_enabled" => self.cfg.diagnostics_enabled = b,
+            "homestead_camera_fps_mode" => { let m=val.as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; }
             "homestead_widgets" => {
                 self.cfg.homestead_widgets = b;
                 self.homestead_on.store(

@@ -54,10 +54,14 @@ pub struct Config {
     /// default; harmless when Homestead is not running.
     #[serde(default)]
     pub homestead_widgets: bool,
+    /// Homestead camera frame rate, same options/default as Homestead: "low" (12 fps, default) or "native".
+    #[serde(default = "default_cam_fps_mode")]
+    pub homestead_camera_fps_mode: String,
     pub layouts: std::collections::HashMap<String, Vec<Fence>>,
     pub migrated: bool,
 }
 fn default_true() -> bool { true }
+fn default_cam_fps_mode() -> String { "low".to_string() }
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -105,6 +109,7 @@ impl Default for Config {
             start_with_windows: true,
             diagnostics_enabled: true,
             homestead_widgets: false,
+            homestead_camera_fps_mode: default_cam_fps_mode(),
             layouts: std::collections::HashMap::new(),
             migrated: false,
         }
@@ -249,12 +254,15 @@ pub struct Fence {
     /// of desktop icons. Resizable like any picket.
     #[serde(default)]
     pub widget: bool,
+    /// Pin/keep-open: never hover-collapse this picket.
+    #[serde(default)]
+    pub keep_open: bool,
 }
 impl Default for Fence {
     fn default() -> Self {
         Self { id: 0, title: String::new(), x: 0.0, y: 0.0, w: 400.0, h: 300.0,
                page: 0, rolled_up: true, tabs: vec![], active_tab: 0,
-               sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None, locked: false, widget: false }
+               sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None, locked: false, widget: false, keep_open: false }
     }
 }
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
@@ -263,11 +271,11 @@ pub fn next_id() -> u64 { NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Rela
 impl Fence {
     pub fn portal(title: &str, path: PathBuf, x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: true,
-               tabs: vec![Tab { title: title.into(), kind: FenceKind::Portal { path } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None, locked: false, widget: false }
+               tabs: vec![Tab { title: title.into(), kind: FenceKind::Portal { path } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None, locked: false, widget: false, keep_open: false }
     }
     pub fn group(title: &str, x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { id: next_id(), title: title.into(), x, y, w, h, page: 0, rolled_up: true,
-               tabs: vec![Tab { title: title.into(), kind: FenceKind::Group { items: vec![] } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None, locked: false, widget: false }
+               tabs: vec![Tab { title: title.into(), kind: FenceKind::Group { items: vec![] } }], active_tab: 0, sort: SortMode::Name, excluded: vec![], icon_size: None, list_view: false, opacity: None, tint: None, locked: false, widget: false, keep_open: false }
     }
     pub fn kind(&self) -> &FenceKind {
         &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))].kind

@@ -27,6 +27,11 @@ Free and open source (GPL-3.0).
 - Daily layout backups (last 7 kept), restore from settings
 - Import an existing layout from a backup file (XML)
 - Multi-monitor aware, tray icon
+- Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
+
+## What's new
+
+- **v1.1.0** — Pin/keep-open toggle on pickets (titlebar pin + menu), Homestead mini camera preview with 12 fps / Native frame-rate options (12 fps default, same as Homestead), Homestead-style widget cards/gauge, smoother text rendering.
 
 ## Install
 
