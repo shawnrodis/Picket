@@ -1,6 +1,7 @@
 ; Picket installer (NSIS 3.x), per-user, no admin needed.
+; Layout: Picket.exe (Rust host) + window\ (Flutter UI).
 !define APP_NAME "Picket"
-!define APP_VERSION "0.2.0"
+!define APP_VERSION "1.0.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Picket"
 
@@ -27,8 +28,10 @@ ShowInstDetails show
 Section "Picket" SecApp
   SectionIn RO
   SetOutPath "$INSTDIR"
-  File "Picket.exe"
+  File "staging\Picket.exe"
   File "..\LICENSE"
+  SetOutPath "$INSTDIR\window"
+  File /r "staging\window\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayVersion" "${APP_VERSION}"
@@ -39,8 +42,6 @@ Section "Picket" SecApp
   CreateDirectory "$SMPROGRAMS\Picket"
   CreateShortcut "$SMPROGRAMS\Picket\Picket.lnk" "$INSTDIR\Picket.exe"
   CreateShortcut "$SMPROGRAMS\Picket\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
-  ; Start with Windows.
-  ; Bust the Windows icon cache so the new icon shows everywhere.
   Exec 'ie4uinit.exe -show'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket" "$\"$INSTDIR\Picket.exe$\""
 SectionEnd
@@ -51,6 +52,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Picket\Picket.lnk"
   Delete "$SMPROGRAMS\Picket\Uninstall.lnk"
   RMDir "$SMPROGRAMS\Picket"
+  RMDir /r "$INSTDIR\window"
   Delete "$INSTDIR\Picket.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"

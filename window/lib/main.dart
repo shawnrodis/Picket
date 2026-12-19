@@ -1,0 +1,2845 @@
+// Picket v1.0.0 — Flutter UI for picket windows and the settings window.
+// The Rust host owns all state; this process is a thin view. It connects to
+// the host over loopback TCP (newline-delimited JSON) and talks to the
+// native Windows runner over the 'picket/window' method channel for window
+// dragging, resizing, geometry, peek/lock, and file drops.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+
+typedef Json = Map<String, dynamic>;
+
+const Color kAccent = Color.fromRGBO(124, 92, 255, 1);
+const MethodChannel kWindowChannel = MethodChannel('picket/window');
+const double kTitlebarHeight = 34;
+
+// ---------------------------------------------------------------------------
+// JSON helpers (host state is untyped; never trust a field's presence/type)
+// ---------------------------------------------------------------------------
+
+Json asJson(Object? v) {
+  if (v is Map) {
+    return v.map((k, value) => MapEntry(k.toString(), value));
+  }
+  return <String, dynamic>{};
+}
+
+List<dynamic> asList(Object? v) => v is List ? v : const <dynamic>[];
+
+double asDouble(Object? v, double fallback) =>
+    v is num ? v.toDouble() : fallback;
+
+int asInt(Object? v, int fallback) => v is num ? v.toInt() : fallback;
+
+bool asBool(Object? v, bool fallback) => v is bool ? v : fallback;
+
+String asString(Object? v, [String fallback = '']) =>
+    v is String ? v : fallback;
+
+/// [r, g, b] (0-255) from host state, or [fallback] when absent/malformed.
+List<int> asRgb(Object? v, List<int> fallback) {
+  if (v is List && v.length >= 3 && v[0] is num && v[1] is num && v[2] is num) {
+    return <int>[
+      (v[0] as num).toInt().clamp(0, 255).toInt(),
+      (v[1] as num).toInt().clamp(0, 255).toInt(),
+      (v[2] as num).toInt().clamp(0, 255).toInt(),
+    ];
+  }
+  return fallback;
+}
+
+Color rgbColor(List<int> rgb, [double alpha = 1]) =>
+    Color.fromRGBO(rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0).toDouble());
+
+bool rgbEquals(List<int> a, List<int> b) =>
+    a.length == b.length && a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+
+// ---------------------------------------------------------------------------
+// Host connection
+// ---------------------------------------------------------------------------
+
+class Host {
+  Host();
+
+  Socket? _socket;
+  final ValueNotifier<Json?> state = ValueNotifier<Json?>(null);
+
+  /// Events sent while there is no socket (widget tests, --port omitted).
+  final List<Json> sentWithoutSocket = <Json>[];
+
+  void send(Json event) {
+    final socket = _socket;
+    if (socket == null) {
+      sentWithoutSocket.add(event);
+      return;
+    }
+    try {
+      socket.write('${jsonEncode(event)}\n');
+    } catch (_) {
+      // Socket is going away; the listen callbacks exit the process.
+    }
+  }
+
+  Future<void> connect(int port, String mode, int id) async {
+    try {
+      final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
+      _socket = socket;
+      socket.write('${jsonEncode(<String, dynamic>{
+            'hello': mode,
+            'id': id,
+          })}\n');
+      final buffer = StringBuffer();
+      socket.listen(
+        (List<int> data) {
+          buffer.write(utf8.decode(data, allowMalformed: true));
+          var text = buffer.toString();
+          var newline = text.indexOf('\n');
+          while (newline >= 0) {
+            final line = text.substring(0, newline).trim();
+            text = text.substring(newline + 1);
+            if (line.isNotEmpty) {
+              try {
+                final decoded = jsonDecode(line);
+                if (decoded is Map) {
+                  state.value = asJson(decoded);
+                }
+              } catch (_) {
+                // Ignore a malformed line; the next state supersedes it.
+              }
+            }
+            newline = text.indexOf('\n');
+          }
+          buffer
+            ..clear()
+            ..write(text);
+        },
+        onDone: () => exit(0),
+        onError: (Object _) => exit(0),
+        cancelOnError: true,
+      );
+    } catch (_) {
+      // Host is not there (or went away before we connected): nothing to show.
+      exit(0);
+    }
+  }
+}
+
+/// Fire-and-forget native window call; a missing runner (tests, other
+/// platforms) must never take the UI down.
+void nativeCall(String method, [Map<String, dynamic>? arguments]) {
+  unawaited(() async {
+    try {
+      await kWindowChannel.invokeMethod<void>(method, arguments);
+    } catch (_) {
+      // MissingPluginException / PlatformException: ignore.
+    }
+  }());
+}
+
+void main(List<String> args) {
+  WidgetsFlutterBinding.ensureInitialized();
+  var mode = 'picket';
+  var port = 0;
+  var id = 0;
+  for (final arg in args) {
+    if (arg.startsWith('--mode=')) {
+      mode = arg.substring('--mode='.length);
+    } else if (arg.startsWith('--port=')) {
+      port = int.tryParse(arg.substring('--port='.length)) ?? 0;
+    } else if (arg.startsWith('--id=')) {
+      id = int.tryParse(arg.substring('--id='.length)) ?? 0;
+    }
+  }
+  final host = Host();
+  if (port > 0) {
+    unawaited(host.connect(port, mode, id));
+  }
+  runApp(PicketRoot(mode: mode, host: host));
+}
+
+class PicketRoot extends StatelessWidget {
+  const PicketRoot({super.key, required this.mode, required this.host});
+
+  final String mode;
+  final Host host;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Json?>(
+      valueListenable: host.state,
+      builder: (BuildContext context, Json? state, Widget? child) {
+        final isSettings = mode == 'settings';
+        final config = asJson(state?['config']);
+        final light = isSettings && asBool(config['light_theme'], false);
+        final base = light ? ThemeData.light() : ThemeData.dark();
+        return MaterialApp(
+          debugShowCheckedModeBanner: false,
+          title: isSettings ? 'Picket Settings' : 'Picket',
+          theme: base.copyWith(
+            colorScheme: base.colorScheme.copyWith(
+              primary: kAccent,
+              secondary: kAccent,
+            ),
+            scaffoldBackgroundColor:
+                isSettings ? null : Colors.transparent,
+            sliderTheme: base.sliderTheme.copyWith(
+              activeTrackColor: kAccent,
+              thumbColor: kAccent,
+              overlayColor: kAccent.withValues(alpha: 0.16),
+            ),
+            checkboxTheme: base.checkboxTheme.copyWith(
+              fillColor: WidgetStateProperty.resolveWith<Color?>(
+                (Set<WidgetState> states) =>
+                    states.contains(WidgetState.selected) ? kAccent : null,
+              ),
+            ),
+          ),
+          home: isSettings
+              ? SettingsPage(host: host, state: state)
+              : PicketPage(host: host, state: state),
+        );
+      },
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mini-picket preview graphic (settings header, mirrors the egui preview)
+// ---------------------------------------------------------------------------
+
+const List<Color> kPreviewIconColors = <Color>[
+  Color.fromRGBO(96, 165, 250, 1),
+  Color.fromRGBO(244, 114, 182, 1),
+  Color.fromRGBO(52, 211, 153, 1),
+  Color.fromRGBO(251, 191, 36, 1),
+];
+
+class PreviewPainter extends CustomPainter {
+  const PreviewPainter(this.variant);
+
+  /// Tab title; Rollup/Tabs/Pages/Hide/Peek get their own composition.
+  final String variant;
+
+  void _fence(Canvas canvas, Rect r, String title, bool rolled) {
+    final rr = RRect.fromRectAndRadius(r, const Radius.circular(8));
+    canvas.drawRRect(
+      rr,
+      Paint()..color = const Color.fromRGBO(10, 10, 16, 200 / 255),
+    );
+    canvas.drawRRect(
+      rr.deflate(0.5),
+      Paint()
+        ..color = kAccent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
+    );
+    final tp = TextPainter(
+      text: TextSpan(
+        text: title,
+        style: const TextStyle(color: Colors.white, fontSize: 12),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+      ellipsis: '…',
+    )..layout(maxWidth: r.width - 12);
+    tp.paint(canvas, Offset(r.center.dx - tp.width / 2, r.top + 12 - tp.height / 2));
+    if (rolled) return;
+    for (var i = 0; i < 8; i++) {
+      final x = r.left + 18 + (i % 4) * 34.0;
+      final y = r.top + 36 + (i ~/ 4) * 34.0;
+      if (x + 20 > r.right - 6 || y + 20 > r.bottom - 6) continue;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(x, y, 20, 20),
+          const Radius.circular(5),
+        ),
+        Paint()..color = kPreviewIconColors[i % 4],
+      );
+    }
+  }
+
+  void _label(Canvas canvas, Offset center, String text) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: const TextStyle(color: Colors.white, fontSize: 15),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // The egui preview was drawn on a ~470x124 canvas; scale to fit.
+    final sx = size.width / 470;
+    final sy = size.height / 124;
+    canvas.save();
+    canvas.scale(sx, sy);
+    const rect = Rect.fromLTWH(0, 0, 470, 124);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(rect, const Radius.circular(10)),
+      Paint()..color = const Color.fromRGBO(18, 16, 34, 1),
+    );
+    // Wallpaper glow.
+    canvas.drawCircle(
+      Offset(rect.center.dx + 120, rect.center.dy),
+      70,
+      Paint()..color = kAccent.withValues(alpha: 40 / 255),
+    );
+    switch (variant) {
+      case 'Rollup':
+        _fence(canvas, const Rect.fromLTWH(30, 14, 170, 26),
+            'Files & Documents', true);
+        _fence(canvas, const Rect.fromLTWH(230, 14, 170, 96), 'Programs', false);
+      case 'Tabs':
+        _fence(canvas, const Rect.fromLTWH(60, 18, 220, 92),
+            'General  |  Archive', false);
+        _label(canvas, Offset(rect.center.dx + 130, rect.center.dy), 'Shift-click\nto detach');
+      case 'Pages':
+        const titles = <String>['Home', 'Work', 'Games'];
+        for (var i = 0; i < 3; i++) {
+          _fence(canvas, Rect.fromLTWH(30 + i * 150.0, 24, 130, 80),
+              titles[i], false);
+        }
+      case 'Hide':
+      case 'Peek':
+        _fence(canvas, const Rect.fromLTWH(60, 18, 180, 92), 'Programs', false);
+        _label(
+          canvas,
+          Offset(rect.center.dx + 120, rect.center.dy),
+          variant == 'Peek' ? 'Win + Space' : 'double-click desktop',
+        );
+      case 'Folder Portals':
+        _fence(canvas, const Rect.fromLTWH(30, 16, 220, 92), 'Documents', false);
+        // Portal path bar under the title.
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(280, 30, 160, 24),
+            const Radius.circular(6),
+          ),
+          Paint()..color = const Color.fromRGBO(10, 10, 16, 200 / 255),
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(280, 30, 160, 24),
+            const Radius.circular(6),
+          ),
+          Paint()
+            ..color = kAccent
+            ..style = PaintingStyle.stroke,
+        );
+        _label(canvas, const Offset(360, 42), r'C:\Users\…\Docs');
+        _fence(canvas, const Rect.fromLTWH(280, 66, 160, 26), 'Downloads', true);
+      case 'Rules':
+        _fence(canvas, const Rect.fromLTWH(250, 16, 190, 92), 'Programs', false);
+        for (var i = 0; i < 3; i++) {
+          final y = 30.0 + i * 28;
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTWH(36, y, 20, 20),
+              const Radius.circular(5),
+            ),
+            Paint()..color = kPreviewIconColors[i % 4],
+          );
+          canvas.drawLine(
+            Offset(64, y + 10),
+            Offset(238, y + 10),
+            Paint()
+              ..color = kAccent.withValues(alpha: 0.7)
+              ..strokeWidth = 2,
+          );
+          canvas.drawCircle(
+            Offset(238, y + 10),
+            3,
+            Paint()..color = kAccent,
+          );
+        }
+      default:
+        _fence(canvas, const Rect.fromLTWH(30, 16, 190, 92), 'Programs', false);
+        _fence(canvas, const Rect.fromLTWH(250, 16, 190, 26), 'Folders', true);
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(PreviewPainter oldDelegate) =>
+      oldDelegate.variant != variant;
+}
+
+/// Picket-slats logo mark: three rounded slats with colored icon squares,
+/// drawn (no image asset ships with the Flutter window).
+class SlatsPainter extends CustomPainter {
+  const SlatsPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final bg = RRect.fromRectAndRadius(
+      Offset.zero & size,
+      Radius.circular(w * 0.2),
+    );
+    canvas.drawRRect(
+      bg,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset.zero,
+          Offset(w, h),
+          const <Color>[Color.fromRGBO(38, 28, 74, 1), Color.fromRGBO(12, 12, 20, 1)],
+        ),
+    );
+    canvas.drawRRect(
+      bg.deflate(1),
+      Paint()
+        ..color = kAccent.withValues(alpha: 0.8)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = math.max(1.0, w * 0.02),
+    );
+    // Three horizontal slats, each holding a row of icon squares.
+    for (var row = 0; row < 3; row++) {
+      final top = h * (0.16 + row * 0.27);
+      final slat = RRect.fromRectAndRadius(
+        Rect.fromLTWH(w * 0.12, top, w * 0.76, h * 0.19),
+        Radius.circular(h * 0.06),
+      );
+      canvas.drawRRect(
+        slat,
+        Paint()..color = const Color.fromRGBO(10, 10, 16, 0.78),
+      );
+      canvas.drawRRect(
+        slat.deflate(0.5),
+        Paint()
+          ..color = kAccent.withValues(alpha: 0.55)
+          ..style = PaintingStyle.stroke,
+      );
+      for (var i = 0; i < 4; i++) {
+        final sq = h * 0.11;
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              w * 0.18 + i * w * 0.17,
+              top + (h * 0.19 - sq) / 2,
+              sq,
+              sq,
+            ),
+            Radius.circular(sq * 0.28),
+          ),
+          Paint()..color = kPreviewIconColors[(row + i) % 4],
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(SlatsPainter oldDelegate) => false;
+}
+
+class SlatsIcon extends StatelessWidget {
+  const SlatsIcon({super.key, required this.size});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: const CustomPaint(painter: SlatsPainter()),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Picket window
+// ---------------------------------------------------------------------------
+
+class PicketPage extends StatefulWidget {
+  const PicketPage({super.key, required this.host, required this.state});
+
+  final Host host;
+  final Json? state;
+
+  @override
+  State<PicketPage> createState() => _PicketPageState();
+}
+
+class _PicketPageState extends State<PicketPage> {
+  final ScrollController _scroll = ScrollController();
+  final FocusNode _focus = FocusNode();
+  final TextEditingController _filter = TextEditingController();
+
+  bool _hover = false;
+  bool _hoverExpanded = false;
+  bool _menuOpen = false;
+  Timer? _collapseTimer;
+  Timer? _filterTimer;
+  Timer? _settleTimer;
+
+  String? _selectedPath;
+  double? _wheelTarget;
+  double _gridWidth = 0;
+
+  int _snapSides = 0;
+  int _settleSides = 0;
+  double _settleOpacity = 0;
+
+  // Last geometry the native window is known to have (sent by us, or
+  // reported back after a native drag/resize). setGeometry is only called
+  // when the desired geometry differs from this, so we never fight a drag.
+  double? _knownX;
+  double? _knownY;
+  double? _knownW;
+  double? _knownH;
+  bool? _lastPeek;
+  bool? _lastLocked;
+  String? _lastPortalDir;
+  Offset _menuAnchor = Offset.zero;
+
+  Json get _state => widget.state ?? const <String, dynamic>{};
+  Json get _fence => asJson(_state['fence']);
+  Json get _style => asJson(_state['style']);
+  List<dynamic> get _items => asList(_state['items']);
+  Json? get _portal =>
+      _state['portal'] is Map ? asJson(_state['portal']) : null;
+
+  bool get _rolled => asBool(_fence['rolled_up'], false);
+  bool get _rollupEnabled => asBool(_style['rollup_enabled'], true);
+  bool get _locked =>
+      asBool(_fence['locked'], false) || asBool(_style['lock_all'], false);
+  bool get _expanded => !_rolled || _hoverExpanded;
+  double get _fullHeight => asDouble(_fence['h'], 300);
+  double get _targetHeight => _expanded ? _fullHeight : kTitlebarHeight;
+
+  void _send(Json event) => widget.host.send(event);
+
+  @override
+  void initState() {
+    super.initState();
+    kWindowChannel.setMethodCallHandler(_onNativeCall);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncFromState());
+  }
+
+  @override
+  void didUpdateWidget(PicketPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.state, widget.state)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _syncFromState();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _collapseTimer?.cancel();
+    _filterTimer?.cancel();
+    _settleTimer?.cancel();
+    _scroll.dispose();
+    _focus.dispose();
+    _filter.dispose();
+    kWindowChannel.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  Future<dynamic> _onNativeCall(MethodCall call) async {
+    final args = asJson(call.arguments);
+    switch (call.method) {
+      case 'geometry':
+        final x = asDouble(args['x'], asDouble(_fence['x'], 0));
+        final y = asDouble(args['y'], asDouble(_fence['y'], 0));
+        final w = asDouble(args['w'], asDouble(_fence['w'], 400));
+        final h = asDouble(args['h'], _targetHeight);
+        final prevH = _knownH;
+        _knownX = x;
+        _knownY = y;
+        _knownW = w;
+        _knownH = h;
+        if (_rolled &&
+            !_hoverExpanded &&
+            h > 80 &&
+            (prevH == null || (h - prevH).abs() > 2)) {
+          // Bottom-edge drag on a rolled picket expands it for real.
+          _hoverExpanded = false;
+          _send(<String, dynamic>{'type': 'toggleRollup'});
+          _send(<String, dynamic>{
+            'type': 'geometry',
+            'x': x,
+            'y': y,
+            'w': w,
+            'h': h,
+          });
+        } else {
+          // Report full expanded height even while rolled (native h is 34).
+          _send(<String, dynamic>{
+            'type': 'geometry',
+            'x': x,
+            'y': y,
+            'w': w,
+            'h': _expanded ? h : _fullHeight,
+          });
+        }
+      case 'snap':
+        if (mounted) setState(() => _snapSides = asInt(args['sides'], 0));
+      case 'settle':
+        if (!mounted) return null;
+        setState(() {
+          _settleSides = asInt(args['sides'], 0);
+          _settleOpacity = 1;
+        });
+        _settleTimer?.cancel();
+        // Decay the settle flash over ~400ms.
+        _settleTimer = Timer.periodic(const Duration(milliseconds: 40), (t) {
+          if (!mounted) {
+            t.cancel();
+            return;
+          }
+          setState(() {
+            _settleOpacity -= 0.1;
+            if (_settleOpacity <= 0) {
+              _settleOpacity = 0;
+              _settleSides = 0;
+              t.cancel();
+            }
+          });
+        });
+      case 'dropped':
+        final files = asList(args['files'])
+            .map((Object? f) => f.toString())
+            .toList();
+        if (files.isNotEmpty) {
+          _send(<String, dynamic>{'type': 'dropped', 'files': files});
+        }
+    }
+    return null;
+  }
+
+  /// Push host state that the native window must mirror: geometry (only
+  /// when it actually differs), peek, and locked.
+  void _syncFromState() {
+    if (!mounted || widget.state == null) return;
+    final peek = asBool(_state['peek'], false);
+    if (_lastPeek != peek) {
+      _lastPeek = peek;
+      nativeCall('setPeek', <String, dynamic>{'peek': peek});
+    }
+    final locked = _locked;
+    if (_lastLocked != locked) {
+      _lastLocked = locked;
+      nativeCall('setLocked', <String, dynamic>{'locked': locked});
+    }
+    final portal = _portal;
+    if (portal != null) {
+      final dir = asString(portal['dir']);
+      if (_lastPortalDir != dir) {
+        _lastPortalDir = dir;
+        final filter = asString(portal['filter']);
+        if (_filter.text != filter) {
+          _filter.value = TextEditingValue(
+            text: filter,
+            selection: TextSelection.collapsed(offset: filter.length),
+          );
+        }
+      }
+    }
+    _syncGeometry();
+  }
+
+  void _syncGeometry() {
+    if (widget.state == null) return;
+    final x = asDouble(_fence['x'], 0);
+    final y = asDouble(_fence['y'], 0);
+    final w = asDouble(_fence['w'], 400);
+    final h = _targetHeight;
+    bool differs(double? known, double want) =>
+        known == null || (known - want).abs() > 0.5;
+    if (differs(_knownX, x) ||
+        differs(_knownY, y) ||
+        differs(_knownW, w) ||
+        differs(_knownH, h)) {
+      _knownX = x;
+      _knownY = y;
+      _knownW = w;
+      _knownH = h;
+      nativeCall('setGeometry', <String, dynamic>{
+        'x': x,
+        'y': y,
+        'w': w,
+        'h': h,
+      });
+    }
+  }
+
+  /// Hover expand/collapse changes height only; x/y/w stay as known.
+  void _syncHeightOnly() {
+    final h = _targetHeight;
+    if (_knownH != null && (_knownH! - h).abs() <= 0.5) return;
+    final x = _knownX ?? asDouble(_fence['x'], 0);
+    final y = _knownY ?? asDouble(_fence['y'], 0);
+    final w = _knownW ?? asDouble(_fence['w'], 400);
+    _knownX = x;
+    _knownY = y;
+    _knownW = w;
+    _knownH = h;
+    nativeCall('setGeometry', <String, dynamic>{
+      'x': x,
+      'y': y,
+      'w': w,
+      'h': h,
+    });
+  }
+
+  void _onHoverEnter() {
+    _collapseTimer?.cancel();
+    if (!_hover) setState(() => _hover = true);
+    if (_rolled && _rollupEnabled && !_hoverExpanded) {
+      setState(() => _hoverExpanded = true);
+      _syncHeightOnly();
+    }
+  }
+
+  void _onHoverExit() {
+    if (_hover) setState(() => _hover = false);
+    _scheduleCollapse();
+  }
+
+  void _scheduleCollapse() {
+    _collapseTimer?.cancel();
+    if (!_hoverExpanded) return;
+    // 350ms grace so brief excursions (menu, scrollbar) don't collapse.
+    _collapseTimer = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted || _hover || _menuOpen) return;
+      setState(() => _hoverExpanded = false);
+      _syncHeightOnly();
+    });
+  }
+
+  void _toggleRollup() {
+    if (!_rollupEnabled) return;
+    _hoverExpanded = false;
+    _send(<String, dynamic>{'type': 'toggleRollup'});
+  }
+
+  // --- Context menu --------------------------------------------------------
+
+  PopupMenuItem<String> _menuItem(
+    String value,
+    String label, {
+    bool checked = false,
+    IconData? icon,
+  }) {
+    return PopupMenuItem<String>(
+      value: value,
+      height: 34,
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 22,
+            child: checked
+                ? const Icon(Icons.check, size: 16, color: kAccent)
+                : (icon != null ? Icon(icon, size: 16) : null),
+          ),
+          Text(label, style: const TextStyle(fontSize: 13)),
+        ],
+      ),
+    );
+  }
+
+  PopupMenuItem<String> _menuHeader(String label) {
+    return PopupMenuItem<String>(
+      enabled: false,
+      height: 26,
+      child: Text(
+        label.toUpperCase(),
+        style: const TextStyle(
+          fontSize: 10,
+          letterSpacing: 1.2,
+          color: Color.fromRGBO(160, 160, 175, 1),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showMenu() async {
+    if (_menuOpen) return;
+    final fence = _fence;
+    final style = _style;
+    final listView = asBool(fence['list_view'], false);
+    final iconSize = asDouble(fence['icon_size'], asDouble(style['icon_size'], 40));
+    final sort = asString(fence['sort'], 'Name');
+    final opacity = fence['opacity'] is num
+        ? (fence['opacity'] as num).toDouble()
+        : null;
+    final tint = fence['tint'] is List ? asRgb(fence['tint'], const [0, 0, 0]) : null;
+    final showTitles = asBool(style['show_titles'], true);
+    final size = MediaQuery.sizeOf(context);
+    _menuOpen = true;
+    String? choice;
+    try {
+      choice = await showMenu<String>(
+        context: context,
+        position: RelativeRect.fromRect(
+          Rect.fromLTWH(_menuAnchor.dx, _menuAnchor.dy, 0, 0),
+          Offset.zero & size,
+        ),
+        color: const Color.fromRGBO(30, 30, 38, 1),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: Color.fromRGBO(124, 92, 255, 0.35)),
+        ),
+        items: <PopupMenuEntry<String>>[
+          _menuItem('rename', 'Rename', icon: Icons.edit_outlined),
+          const PopupMenuDivider(),
+          _menuHeader('View'),
+          _menuItem('viewIcons', 'Icons', checked: !listView),
+          _menuItem('viewList', 'List', checked: listView),
+          for (final s in const <int>[32, 40, 48, 56])
+            _menuItem('size$s', 'Icon size $s',
+                checked: (iconSize - s).abs() < 0.5),
+          _menuItem('titles', 'Show titles', checked: showTitles),
+          const PopupMenuDivider(),
+          _menuHeader('Sort by'),
+          _menuItem('sortName', 'Name', checked: sort == 'Name'),
+          _menuItem('sortType', 'Type', checked: sort == 'Type'),
+          _menuItem('sortDate', 'Date', checked: sort == 'Date'),
+          const PopupMenuDivider(),
+          _menuHeader('Opacity'),
+          for (final o in const <int>[30, 55, 75, 100])
+            _menuItem('opacity$o', '$o%',
+                checked: opacity != null && (opacity * 100 - o).abs() < 1),
+          _menuItem('opacityReset', 'Reset opacity', checked: opacity == null),
+          const PopupMenuDivider(),
+          _menuHeader('Tint'),
+          _menuItem('tintBlack', 'Black',
+              checked: tint != null && rgbEquals(tint, const [10, 10, 14])),
+          _menuItem('tintViolet', 'Violet',
+              checked: tint != null && rgbEquals(tint, const [38, 28, 64])),
+          _menuItem('tintBlue', 'Blue',
+              checked: tint != null && rgbEquals(tint, const [16, 32, 54])),
+          _menuItem('tintGreen', 'Green',
+              checked: tint != null && rgbEquals(tint, const [14, 42, 32])),
+          _menuItem('tintRed', 'Red',
+              checked: tint != null && rgbEquals(tint, const [54, 20, 24])),
+          _menuItem('tintReset', 'Reset tint', checked: tint == null),
+          const PopupMenuDivider(),
+          _menuItem('rollup', _rolled ? 'Expand' : 'Roll up',
+              icon: _rolled ? Icons.expand_more : Icons.expand_less),
+          _menuItem('addTab', 'Add tab', icon: Icons.tab_outlined),
+          _menuItem('lock', 'Lock position', checked: _locked),
+          _menuItem('delete', 'Delete', icon: Icons.delete_outline),
+          _menuItem('configure', 'Configure', icon: Icons.settings_outlined),
+        ],
+      );
+    } finally {
+      _menuOpen = false;
+      if (!_hover) _scheduleCollapse();
+    }
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case 'rename':
+        await _renameDialog();
+      case 'viewIcons':
+        _send(<String, dynamic>{'type': 'listView', 'list': false});
+      case 'viewList':
+        _send(<String, dynamic>{'type': 'listView', 'list': true});
+      case 'titles':
+        _send(<String, dynamic>{'type': 'toggleTitles'});
+      case 'sortName':
+        _send(<String, dynamic>{'type': 'sort', 'mode': 'Name'});
+      case 'sortType':
+        _send(<String, dynamic>{'type': 'sort', 'mode': 'Type'});
+      case 'sortDate':
+        _send(<String, dynamic>{'type': 'sort', 'mode': 'Date'});
+      case 'opacityReset':
+        _send(<String, dynamic>{'type': 'opacity', 'opacity': null});
+      case 'tintBlack':
+        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[10, 10, 14]});
+      case 'tintViolet':
+        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[38, 28, 64]});
+      case 'tintBlue':
+        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[16, 32, 54]});
+      case 'tintGreen':
+        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[14, 42, 32]});
+      case 'tintRed':
+        _send(<String, dynamic>{'type': 'tint', 'tint': <int>[54, 20, 24]});
+      case 'tintReset':
+        _send(<String, dynamic>{'type': 'tint', 'tint': null});
+      case 'rollup':
+        _toggleRollup();
+      case 'addTab':
+        _send(<String, dynamic>{'type': 'addTab'});
+      case 'lock':
+        _send(<String, dynamic>{'type': 'toggleLock'});
+      case 'delete':
+        _send(<String, dynamic>{'type': 'delete'});
+      case 'configure':
+        _send(<String, dynamic>{'type': 'configure'});
+      default:
+        if (choice.startsWith('size')) {
+          _send(<String, dynamic>{
+            'type': 'iconSize',
+            'size': double.parse(choice.substring(4)),
+          });
+        } else if (choice.startsWith('opacity')) {
+          _send(<String, dynamic>{
+            'type': 'opacity',
+            'opacity': int.parse(choice.substring(7)) / 100,
+          });
+        }
+    }
+  }
+
+  Future<void> _renameDialog() async {
+    final controller =
+        TextEditingController(text: asString(_fence['title']));
+    _menuOpen = true;
+    try {
+      final title = await showDialog<String>(
+        context: context,
+        builder: (BuildContext context) {
+          return AlertDialog(
+            backgroundColor: const Color.fromRGBO(30, 30, 38, 1),
+            title: const Text('Rename picket'),
+            content: TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(labelText: 'Title'),
+              onSubmitted: (String v) => Navigator.of(context).pop(v),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: kAccent),
+                onPressed: () => Navigator.of(context).pop(controller.text),
+                child: const Text('Rename'),
+              ),
+            ],
+          );
+        },
+      );
+      if (title != null && title.trim().isNotEmpty) {
+        _send(<String, dynamic>{'type': 'rename', 'title': title.trim()});
+      }
+    } finally {
+      _menuOpen = false;
+      controller.dispose();
+      if (!_hover) _scheduleCollapse();
+    }
+  }
+
+  // --- Items ---------------------------------------------------------------
+
+  double get _iconSize =>
+      asDouble(_fence['icon_size'], asDouble(_style['icon_size'], 40))
+          .clamp(16, 96).toDouble();
+  bool get _showTitles => asBool(_style['show_titles'], true);
+  double get _cellWidth => _iconSize + 36;
+  double get _cellHeight => _iconSize + (_showTitles ? 48 : 14);
+  double get _rowHeight => math.max(30.0, _iconSize * 0.75 + 8);
+
+  Widget _itemIcon(Json item, double size) {
+    final iconPath = asString(item['icon']);
+    final isDir = asBool(item['is_dir'], false);
+    Widget fallback() => Icon(
+          isDir ? Icons.folder : Icons.insert_drive_file_outlined,
+          size: size,
+          color: isDir
+              ? const Color.fromRGBO(255, 200, 87, 1)
+              : const Color.fromRGBO(190, 190, 205, 1),
+        );
+    if (iconPath.isEmpty) return fallback();
+    return Image.file(
+      File(iconPath),
+      width: size,
+      height: size,
+      fit: BoxFit.contain,
+      errorBuilder: (BuildContext c, Object e, StackTrace? s) => fallback(),
+    );
+  }
+
+  void _select(String path) {
+    setState(() => _selectedPath = path);
+    _focus.requestFocus();
+  }
+
+  void _open(String path) =>
+      _send(<String, dynamic>{'type': 'open', 'path': path});
+
+  Widget _draggableItem(Json item, Widget child) {
+    final path = asString(item['path']);
+    return Draggable<String>(
+      data: path,
+      feedback: Material(
+        color: Colors.transparent,
+        child: Opacity(
+          opacity: 0.85,
+          child: SizedBox(
+            width: _cellWidth,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                _itemIcon(item, _iconSize),
+                if (_showTitles)
+                  Text(
+                    asString(item['name']),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 11, color: Colors.white),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      childWhenDragging: Opacity(opacity: 0.4, child: child),
+      onDragEnd: (DraggableDetails details) {
+        // details.offset is the feedback's top-left in window coordinates;
+        // approximate the cursor as its center and report global screen
+        // coordinates for the host's drop targeting.
+        final fenceX = _knownX ?? asDouble(_fence['x'], 0);
+        final fenceY = _knownY ?? asDouble(_fence['y'], 0);
+        _send(<String, dynamic>{
+          'type': 'dropItem',
+          'path': path,
+          'cursorX': fenceX + details.offset.dx + _cellWidth / 2,
+          'cursorY': fenceY + details.offset.dy + _cellHeight / 2,
+        });
+      },
+      child: child,
+    );
+  }
+
+  Widget _itemCell(Json item) {
+    final path = asString(item['path']);
+    final selected = path == _selectedPath;
+    final cell = Container(
+      margin: const EdgeInsets.all(2),
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+      decoration: BoxDecoration(
+        color: selected ? kAccent.withValues(alpha: 0.35) : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        border: selected
+            ? Border.all(color: kAccent.withValues(alpha: 0.8))
+            : null,
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.start,
+        children: <Widget>[
+          _itemIcon(item, _iconSize),
+          if (_showTitles) ...<Widget>[
+            const SizedBox(height: 4),
+            Text(
+              asString(item['name']),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontSize: 11,
+                height: 1.15,
+                color: Colors.white,
+                shadows: <Shadow>[Shadow(color: Colors.black54, blurRadius: 3)],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _select(path),
+      onDoubleTap: () => _open(path),
+      onSecondaryTapDown: (TapDownDetails d) {
+        _select(path);
+        _menuAnchor = d.globalPosition;
+        unawaited(_showMenu());
+      },
+      child: _draggableItem(item, cell),
+    );
+  }
+
+  Widget _itemRow(Json item) {
+    final path = asString(item['path']);
+    final selected = path == _selectedPath;
+    final iconSize = (_iconSize * 0.6).clamp(18, 36).toDouble();
+    final row = Container(
+      height: _rowHeight,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: selected ? kAccent.withValues(alpha: 0.35) : Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        children: <Widget>[
+          _itemIcon(item, iconSize),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              asString(item['name']),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 13, color: Colors.white),
+            ),
+          ),
+        ],
+      ),
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _select(path),
+      onDoubleTap: () => _open(path),
+      onSecondaryTapDown: (TapDownDetails d) {
+        _select(path);
+        _menuAnchor = d.globalPosition;
+        unawaited(_showMenu());
+      },
+      child: _draggableItem(item, row),
+    );
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !_scroll.hasClients) return;
+    // Claim the wheel event so the Scrollable does not also scroll; we
+    // animate toward an accumulated target for smooth wheel scrolling.
+    // Touch drag / fling still goes through the Scrollable's own physics.
+    GestureBinding.instance.pointerSignalResolver.register(event, (e) {
+      if (e is! PointerScrollEvent || !_scroll.hasClients) return;
+      final position = _scroll.position;
+      final base = _wheelTarget ?? position.pixels;
+      _wheelTarget = (base + e.scrollDelta.dy)
+          .clamp(position.minScrollExtent, position.maxScrollExtent)
+          .toDouble();
+      unawaited(
+        _scroll
+            .animateTo(
+              _wheelTarget!,
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+            )
+            .whenComplete(() => _wheelTarget = null),
+      );
+    });
+  }
+
+  void _scrollToIndex(int index) {
+    if (!_scroll.hasClients) return;
+    final listView = asBool(_fence['list_view'], false);
+    double target;
+    if (listView) {
+      target = index * _rowHeight;
+    } else {
+      final cols = math.max(1, (_gridWidth / _cellWidth).floor());
+      target = (index ~/ cols) * _cellHeight;
+    }
+    final position = _scroll.position;
+    // Keep the item comfortably inside the viewport rather than flush top.
+    target = (target - _cellHeight)
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+    _wheelTarget = null;
+    unawaited(_scroll.animateTo(
+      target,
+      duration: const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+    ));
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    // The portal filter field is a descendant; while it has primary focus
+    // letters are filter text, not type-ahead.
+    if (!_focus.hasPrimaryFocus) return KeyEventResult.ignored;
+    final items = _items.map(asJson).toList();
+    if (items.isEmpty) return KeyEventResult.ignored;
+    final selectedIndex =
+        items.indexWhere((Json it) => asString(it['path']) == _selectedPath);
+    if (event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter) {
+      if (selectedIndex >= 0) {
+        _open(asString(items[selectedIndex]['path']));
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    final listView = asBool(_fence['list_view'], false);
+    final cols = listView
+        ? 1
+        : math.max(1, (_gridWidth / _cellWidth).floor());
+    int? move;
+    if (event.logicalKey == LogicalKeyboardKey.arrowRight) move = 1;
+    if (event.logicalKey == LogicalKeyboardKey.arrowLeft) move = -1;
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown) move = cols;
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) move = -cols;
+    if (move != null) {
+      final next = selectedIndex < 0
+          ? 0
+          : (selectedIndex + move).clamp(0, items.length - 1).toInt();
+      _select(asString(items[next]['path']));
+      _scrollToIndex(next);
+      return KeyEventResult.handled;
+    }
+    // Type-ahead: a letter jumps to the next item starting with it;
+    // pressing the same letter again cycles through matches.
+    final label = event.logicalKey.keyLabel;
+    if (label.length == 1 &&
+        label.toLowerCase() != label.toUpperCase()) {
+      final letter = label.toLowerCase();
+      final matches = <int>[
+        for (var i = 0; i < items.length; i++)
+          if (asString(items[i]['name']).toLowerCase().startsWith(letter)) i,
+      ];
+      if (matches.isEmpty) return KeyEventResult.handled;
+      final next = matches.firstWhere(
+        (int i) => i > selectedIndex,
+        orElse: () => matches.first,
+      );
+      _select(asString(items[next]['path']));
+      _scrollToIndex(next);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Widget _itemsView() {
+    final items = _items.map(asJson).toList();
+    final listView = asBool(_fence['list_view'], false);
+    final hideScrollbars = asBool(_style['hide_scrollbars'], true);
+    Widget scrollable;
+    if (items.isEmpty) {
+      scrollable = const Center(
+        child: Text(
+          'Drop icons here',
+          style: TextStyle(color: Color.fromRGBO(170, 170, 185, 1), fontSize: 12),
+        ),
+      );
+    } else if (listView) {
+      scrollable = ListView.builder(
+        controller: _scroll,
+        physics: const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics(),
+        ),
+        padding: const EdgeInsets.all(6),
+        itemCount: items.length,
+        itemExtent: _rowHeight,
+        itemBuilder: (BuildContext c, int i) => _itemRow(items[i]),
+      );
+    } else {
+      scrollable = LayoutBuilder(
+        builder: (BuildContext c, BoxConstraints constraints) {
+          _gridWidth = constraints.maxWidth - 12;
+          return GridView.builder(
+            controller: _scroll,
+            physics: const BouncingScrollPhysics(
+              parent: AlwaysScrollableScrollPhysics(),
+            ),
+            padding: const EdgeInsets.all(6),
+            gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: _cellWidth,
+              mainAxisExtent: _cellHeight,
+              crossAxisSpacing: 2,
+              mainAxisSpacing: 2,
+            ),
+            itemCount: items.length,
+            itemBuilder: (BuildContext c, int i) => _itemCell(items[i]),
+          );
+        },
+      );
+    }
+    if (items.isEmpty) return scrollable;
+    return Listener(
+      onPointerSignal: _onPointerSignal,
+      child: Scrollbar(
+        controller: _scroll,
+        thumbVisibility: !hideScrollbars || _hover,
+        interactive: true,
+        child: scrollable,
+      ),
+    );
+  }
+
+  // --- Chrome: titlebar, tabs, portal bar ----------------------------------
+
+  Widget _titlebar(List<int> titlebarTint, double opacity) {
+    final title = asString(_fence['title'], 'Picket');
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _toggleRollup,
+      onDoubleTap: _toggleRollup,
+      onPanStart: _locked
+          ? null
+          : (DragStartDetails d) => nativeCall('startDrag'),
+      onSecondaryTapDown: (TapDownDetails d) {
+        _menuAnchor = d.globalPosition;
+        unawaited(_showMenu());
+      },
+      child: Container(
+        height: kTitlebarHeight,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        decoration: BoxDecoration(
+          color: rgbColor(titlebarTint, math.min(1.0, opacity + 0.18)),
+        ),
+        child: Row(
+          children: <Widget>[
+            // Hamburger: its own tap target so it wins over the titlebar's
+            // tap/drag gestures.
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (TapDownDetails d) => _menuAnchor = d.globalPosition,
+              onTap: () => unawaited(_showMenu()),
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                child: Icon(Icons.menu, size: 18, color: Colors.white),
+              ),
+            ),
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+            ),
+            SizedBox(
+              width: 30,
+              child: _locked
+                  ? const Icon(Icons.lock_outline,
+                      size: 14, color: Color.fromRGBO(190, 190, 205, 1))
+                  : (_rolled
+                      ? const Icon(Icons.expand_more,
+                          size: 16, color: Color.fromRGBO(190, 190, 205, 1))
+                      : null),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _tabsRow() {
+    final tabs = asList(_fence['tabs']).map(asJson).toList();
+    final active = asInt(_fence['active_tab'], 0);
+    final mouseover = asBool(_style['tabs_mouseover'], false);
+    return Container(
+      height: 27,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+      child: Row(
+        children: <Widget>[
+          for (var i = 0; i < tabs.length; i++)
+            Expanded(
+              child: MouseRegion(
+                onEnter: (_) {
+                  if (mouseover && i != active) {
+                    _send(<String, dynamic>{'type': 'setTab', 'tab': i});
+                  }
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    if (HardwareKeyboard.instance.isShiftPressed) {
+                      _send(<String, dynamic>{
+                        'type': 'detachTab',
+                        'tab': i,
+                      });
+                    } else if (i != active) {
+                      _send(<String, dynamic>{'type': 'setTab', 'tab': i});
+                    }
+                  },
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 2),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: i == active
+                          ? kAccent.withValues(alpha: 0.45)
+                          : Colors.white.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(6),
+                      border: i == active
+                          ? Border.all(color: kAccent.withValues(alpha: 0.8))
+                          : null,
+                    ),
+                    child: Text(
+                      asString(tabs[i]['title'], 'Tab ${i + 1}'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: i == active
+                            ? Colors.white
+                            : const Color.fromRGBO(190, 190, 205, 1),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _parentDir(String dir) {
+    var d = dir.replaceAll('/', r'\');
+    while (d.length > 3 && d.endsWith(r'\')) {
+      d = d.substring(0, d.length - 1);
+    }
+    final idx = d.lastIndexOf(r'\');
+    if (idx < 0) return dir;
+    if (idx == 2 && d.length >= 3 && d[1] == ':') return d.substring(0, 3);
+    if (idx == 0) return r'\';
+    return d.substring(0, idx);
+  }
+
+  Widget _portalBar(Json portal) {
+    final root = asString(portal['root']);
+    final dir = asString(portal['dir'], root);
+    final atRoot = dir.toLowerCase() == root.toLowerCase();
+    return Container(
+      height: 36,
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: Row(
+        children: <Widget>[
+          IconButton(
+            icon: const Icon(Icons.arrow_back, size: 16),
+            color: Colors.white,
+            disabledColor: Colors.white24,
+            tooltip: 'Back',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            onPressed: atRoot
+                ? null
+                : () => _send(<String, dynamic>{
+                      'type': 'portalNav',
+                      'dir': _parentDir(dir),
+                    }),
+          ),
+          Expanded(
+            child: TextField(
+              controller: _filter,
+              style: const TextStyle(fontSize: 12, color: Colors.white),
+              decoration: InputDecoration(
+                hintText: 'Filter…',
+                hintStyle: const TextStyle(
+                  fontSize: 12,
+                  color: Color.fromRGBO(150, 150, 165, 1),
+                ),
+                isDense: true,
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                filled: true,
+                fillColor: Colors.white.withValues(alpha: 0.07),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(6),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+              onChanged: (String v) {
+                _filterTimer?.cancel();
+                _filterTimer = Timer(const Duration(milliseconds: 300), () {
+                  _send(<String, dynamic>{
+                    'type': 'portalFilter',
+                    'filter': v,
+                  });
+                });
+              },
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.folder_open_outlined, size: 16),
+            color: Colors.white,
+            tooltip: 'Open folder',
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            onPressed: () => _open(dir),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // --- Resize zones + snap glow ---------------------------------------------
+
+  Widget _resizeZone(String edge, MouseCursor cursor,
+      {double? left, double? right, double? top, double? bottom,
+      double? width, double? height}) {
+    return Positioned(
+      left: left,
+      right: right,
+      top: top,
+      bottom: bottom,
+      width: width,
+      height: height,
+      child: MouseRegion(
+        cursor: cursor,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onPanStart: (DragStartDetails d) => nativeCall(
+            'startResize',
+            <String, dynamic>{'edge': edge},
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _resizeZones() {
+    if (_locked) return const <Widget>[];
+    const e = 8.0; // edge thickness
+    const c = 16.0; // corner size
+    return <Widget>[
+      _resizeZone('left', SystemMouseCursors.resizeLeftRight,
+          left: 0, top: c, bottom: c, width: e),
+      _resizeZone('right', SystemMouseCursors.resizeLeftRight,
+          right: 0, top: c, bottom: c, width: e),
+      _resizeZone('top', SystemMouseCursors.resizeUpDown,
+          top: 0, left: c, right: c, height: e),
+      _resizeZone('bottom', SystemMouseCursors.resizeUpDown,
+          bottom: 0, left: c, right: c, height: e),
+      _resizeZone('topleft', SystemMouseCursors.resizeUpLeftDownRight,
+          left: 0, top: 0, width: c, height: c),
+      _resizeZone('topright', SystemMouseCursors.resizeUpRightDownLeft,
+          right: 0, top: 0, width: c, height: c),
+      _resizeZone('bottomleft', SystemMouseCursors.resizeUpRightDownLeft,
+          left: 0, bottom: 0, width: c, height: c),
+      _resizeZone('bottomright', SystemMouseCursors.resizeUpLeftDownRight,
+          right: 0, bottom: 0, width: c, height: c),
+    ];
+  }
+
+  List<Widget> _glowEdges(int sides, double alpha) {
+    if (sides == 0 || alpha <= 0) return const <Widget>[];
+    final color =
+        kAccent.withValues(alpha: alpha.clamp(0.0, 1.0).toDouble());
+    final shadow = <BoxShadow>[
+      BoxShadow(color: kAccent.withValues(alpha: 0.8 * alpha), blurRadius: 10),
+    ];
+    Widget edge({double? l, double? r, double? t, double? b,
+        double? w, double? h}) {
+      return Positioned(
+        left: l,
+        right: r,
+        top: t,
+        bottom: b,
+        width: w,
+        height: h,
+        child: IgnorePointer(
+          child: Container(
+            decoration: BoxDecoration(color: color, boxShadow: shadow),
+          ),
+        ),
+      );
+    }
+
+    return <Widget>[
+      if (sides & 1 != 0) edge(l: 0, t: 0, b: 0, w: 3),
+      if (sides & 2 != 0) edge(t: 0, l: 0, r: 0, h: 3),
+      if (sides & 4 != 0) edge(r: 0, t: 0, b: 0, w: 3),
+      if (sides & 8 != 0) edge(b: 0, l: 0, r: 0, h: 3),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.state == null) {
+      // Waiting for the host's first state.
+      return const Scaffold(
+        backgroundColor: Colors.transparent,
+        body: SizedBox.expand(),
+      );
+    }
+    if (!asBool(_state['visible'], true)) {
+      return const Scaffold(
+        backgroundColor: Colors.transparent,
+        body: SizedBox.expand(),
+      );
+    }
+    final style = _style;
+    final opacity = asDouble(_fence['opacity'], asDouble(style['opacity'], 0.55))
+        .clamp(0.05, 1.0).toDouble();
+    final tint = _fence['tint'] is List
+        ? asRgb(_fence['tint'], const [10, 10, 14])
+        : asRgb(style['tint'], const [10, 10, 14]);
+    final titlebarTint = asRgb(style['titlebar_tint'], const [5, 5, 8]);
+    final radius = asDouble(style['corner_radius'], 10).clamp(0, 32).toDouble();
+    final tabs = asList(_fence['tabs']);
+    final portal = _portal;
+    final fade = asBool(style['fade_until_mouseover'], false);
+
+    final content = Column(
+      children: <Widget>[
+        _titlebar(titlebarTint, opacity),
+        if (_expanded && tabs.length > 1) _tabsRow(),
+        if (_expanded && portal != null) _portalBar(portal),
+        if (_expanded) Expanded(child: _itemsView()),
+      ],
+    );
+
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Focus(
+        focusNode: _focus,
+        autofocus: true,
+        onKeyEvent: _onKey,
+        child: MouseRegion(
+          onEnter: (_) => _onHoverEnter(),
+          onExit: (_) => _onHoverExit(),
+          child: GestureDetector(
+            behavior: HitTestBehavior.deferToChild,
+            onSecondaryTapDown: (TapDownDetails d) {
+              // Body right-click opens the same menu (titlebar/items handle
+              // their own and win the arena first).
+              _menuAnchor = d.globalPosition;
+              unawaited(_showMenu());
+            },
+            child: AnimatedOpacity(
+              opacity: fade && !_hover ? 0.35 : 1,
+              duration: const Duration(milliseconds: 200),
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  Container(
+                    decoration: BoxDecoration(
+                      // Frosted black: near-black tint at the configured
+                      // opacity over the native acrylic backdrop.
+                      color: rgbColor(tint, opacity),
+                      borderRadius: BorderRadius.circular(radius),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.09),
+                      ),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(radius),
+                      child: content,
+                    ),
+                  ),
+                  ..._glowEdges(_snapSides, 0.95),
+                  ..._glowEdges(_settleSides, _settleOpacity),
+                  ..._resizeZones(),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings window
+// ---------------------------------------------------------------------------
+
+class _TabDef {
+  const _TabDef(this.title, this.icon, this.description);
+  final String title;
+  final IconData icon;
+  final String description;
+}
+
+const List<_TabDef> kSettingsTabs = <_TabDef>[
+  _TabDef('Welcome', Icons.waving_hand_outlined,
+      'Group icons on your desktop, access folders from your desktop, and scroll them smoothly.'),
+  _TabDef('Personalization', Icons.palette_outlined,
+      "Customize your picket groups' background color & style."),
+  _TabDef('Folder Portals', Icons.folder_open_outlined,
+      'Access the contents of any folder directly from the desktop.'),
+  _TabDef('Peek', Icons.visibility_outlined,
+      'Bring pickets to the top instantly with hotkeys.'),
+  _TabDef('Hide', Icons.visibility_off_outlined,
+      'Quickly hide & show desktop icons by double-clicking blank space.'),
+  _TabDef('Rollup', Icons.unfold_less_outlined,
+      'Collapse a picket into its titlebar; hover to reveal.'),
+  _TabDef('Tabs', Icons.tab_outlined,
+      'Combine multiple picket groups into one tabbed group.'),
+  _TabDef('Pages', Icons.view_carousel_outlined,
+      'Multiple screens of icons, like pages on a phone.'),
+  _TabDef('Rules', Icons.rule_outlined,
+      'Automatically sort icons into groups by type, name, or criteria.'),
+  _TabDef('Layout', Icons.dashboard_outlined,
+      'Backups, snapping, and layout settings.'),
+  _TabDef('About', Icons.info_outline,
+      'Picket — free forever, smooth scrolling.'),
+];
+
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key, required this.host, required this.state});
+
+  final Host host;
+  final Json? state;
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  int _tab = 0;
+  final GlobalKey _shotKey = GlobalKey();
+  final TextEditingController _portalPath = TextEditingController();
+  final TextEditingController _groupTitle = TextEditingController();
+  final TextEditingController _ruleName = TextEditingController();
+  final TextEditingController _ruleFence = TextEditingController();
+
+  // Local slider values while dragging (host echo would lag the thumb);
+  // the value is sent onChangeEnd.
+  final Map<String, double> _sliderLocal = <String, double>{};
+
+  Json get _state => widget.state ?? const <String, dynamic>{};
+  Json get _config => asJson(_state['config']);
+  bool get _light => asBool(_config['light_theme'], false);
+
+  Color get _bg =>
+      _light ? const Color.fromRGBO(242, 242, 245, 1) : const Color.fromRGBO(30, 30, 36, 1);
+  Color get _sidebarBg =>
+      _light ? const Color.fromRGBO(232, 232, 238, 1) : const Color.fromRGBO(24, 24, 30, 1);
+  Color get _cardBg =>
+      _light ? Colors.white : const Color.fromRGBO(38, 38, 46, 1);
+  Color get _border => _light
+      ? const Color.fromRGBO(0, 0, 0, 0.10)
+      : Colors.white.withValues(alpha: 0.08);
+  Color get _text => _light ? const Color.fromRGBO(24, 24, 30, 1) : Colors.white;
+  Color get _muted => _light
+      ? const Color.fromRGBO(95, 95, 110, 1)
+      : const Color.fromRGBO(160, 160, 175, 1);
+
+  bool _cfgBool(String key, bool fallback) => asBool(_config[key], fallback);
+  double _cfgDouble(String key, double fallback) =>
+      asDouble(_config[key], fallback);
+
+  void _set(String key, Object? value) => widget.host.send(
+        <String, dynamic>{'type': 'set', 'key': key, 'value': value},
+      );
+
+  void _action(String name, [Map<String, dynamic>? extra]) {
+    widget.host.send(<String, dynamic>{
+      'type': 'action',
+      'name': name,
+      ...?extra,
+    });
+  }
+
+  @override
+  void dispose() {
+    _portalPath.dispose();
+    _groupTitle.dispose();
+    _ruleName.dispose();
+    _ruleFence.dispose();
+    super.dispose();
+  }
+
+  Future<void> _screenshot() async {
+    try {
+      final boundary =
+          _shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null) return;
+      final image = await boundary.toImage(pixelRatio: 2);
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (bytes == null) return;
+      _action('screenshot', <String, dynamic>{
+        'pngBase64': base64Encode(bytes.buffer.asUint8List()),
+      });
+    } catch (_) {
+      // Capture failure is non-fatal; host status stays as-is.
+    }
+  }
+
+  // --- Shared building blocks ------------------------------------------------
+
+  Widget _card(String? title, List<Widget> children) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _cardBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          if (title != null) ...<Widget>[
+            Text(
+              title,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: _text,
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
+          ...children,
+        ],
+      ),
+    );
+  }
+
+  Widget _check(String label, bool value, ValueChanged<bool> onChanged,
+      {String? subtitle}) {
+    return InkWell(
+      onTap: () => onChanged(!value),
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            SizedBox(
+              width: 32,
+              height: 32,
+              child: Checkbox(
+                value: value,
+                onChanged: (bool? v) => onChanged(v ?? false),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(label, style: TextStyle(fontSize: 14, color: _text)),
+                    if (subtitle != null)
+                      Text(subtitle,
+                          style: TextStyle(fontSize: 12, color: _muted)),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _cfgCheck(String key, String label, bool fallback,
+      {String? subtitle}) {
+    return _check(
+      label,
+      _cfgBool(key, fallback),
+      (bool v) => _set(key, v),
+      subtitle: subtitle,
+    );
+  }
+
+  Widget _slider(String key, String label, double min, double max,
+      double fallback, String Function(double) format) {
+    final value = (_sliderLocal[key] ?? _cfgDouble(key, fallback))
+        .clamp(min, max)
+        .toDouble();
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 150,
+            child: Text(label, style: TextStyle(fontSize: 14, color: _text)),
+          ),
+          Expanded(
+            child: Slider(
+              value: value,
+              min: min,
+              max: max,
+              onChanged: (double v) =>
+                  setState(() => _sliderLocal[key] = v),
+              onChangeEnd: (double v) {
+                _set(key, v);
+                setState(() => _sliderLocal.remove(key));
+              },
+            ),
+          ),
+          SizedBox(
+            width: 56,
+            child: Text(
+              format(value),
+              textAlign: TextAlign.right,
+              style: TextStyle(fontSize: 13, color: _muted),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _primaryButton(String label, VoidCallback onPressed,
+      {IconData? icon}) {
+    return FilledButton.icon(
+      style: FilledButton.styleFrom(backgroundColor: kAccent),
+      onPressed: onPressed,
+      icon: icon == null ? const SizedBox.shrink() : Icon(icon, size: 16),
+      label: Text(label),
+    );
+  }
+
+  Widget _button(String label, VoidCallback onPressed, {IconData? icon}) {
+    return OutlinedButton.icon(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: _text,
+        side: BorderSide(color: _border),
+      ),
+      onPressed: onPressed,
+      icon: icon == null ? const SizedBox.shrink() : Icon(icon, size: 16),
+      label: Text(label),
+    );
+  }
+
+  Widget _bullet(String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text('•  ', style: TextStyle(color: kAccent, fontSize: 14)),
+          Expanded(
+            child: Text(text, style: TextStyle(fontSize: 14, color: _text)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _textField(
+    TextEditingController controller,
+    String hint, {
+    VoidCallback? onSubmitted,
+  }) {
+    return TextField(
+      controller: controller,
+      style: TextStyle(fontSize: 14, color: _text),
+      decoration: InputDecoration(
+        hintText: hint,
+        hintStyle: TextStyle(color: _muted),
+        isDense: true,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        filled: true,
+        fillColor: _light
+            ? const Color.fromRGBO(242, 242, 245, 1)
+            : Colors.white.withValues(alpha: 0.05),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: _border),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: _border),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: const BorderSide(color: kAccent),
+        ),
+      ),
+      onSubmitted: (_) => onSubmitted?.call(),
+    );
+  }
+
+  static const List<List<int>> _swatches = <List<int>>[
+    <int>[10, 10, 14],
+    <int>[38, 28, 64],
+    <int>[16, 32, 54],
+    <int>[14, 42, 32],
+    <int>[54, 20, 24],
+    <int>[40, 40, 46],
+    <int>[70, 50, 20],
+    <int>[20, 48, 52],
+  ];
+
+  Widget _colorRow(String label, String key, List<int> fallback) {
+    final current = asRgb(_config[key], fallback);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 150,
+            child: Text(label, style: TextStyle(fontSize: 14, color: _text)),
+          ),
+          for (final rgb in _swatches)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: InkWell(
+                onTap: () => _set(key, rgb),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    color: rgbColor(rgb),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: rgbEquals(current, rgb)
+                          ? kAccent
+                          : _border,
+                      width: rgbEquals(current, rgb) ? 2.5 : 1,
+                    ),
+                  ),
+                  child: rgbEquals(current, rgb)
+                      ? const Icon(Icons.check, size: 16, color: Colors.white)
+                      : null,
+                ),
+              ),
+            ),
+          _button('Custom…', () => unawaited(_rgbDialog(label, key, current))),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _rgbDialog(String label, String key, List<int> initial) async {
+    var r = initial[0].toDouble();
+    var g = initial[1].toDouble();
+    var b = initial[2].toDouble();
+    final result = await showDialog<List<int>>(
+      context: context,
+      builder: (BuildContext context) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setLocal) {
+            Widget channel(String name, double value,
+                ValueChanged<double> onChanged) {
+              return Row(
+                children: <Widget>[
+                  SizedBox(width: 24, child: Text(name)),
+                  Expanded(
+                    child: Slider(
+                      value: value,
+                      min: 0,
+                      max: 255,
+                      divisions: 255,
+                      onChanged: (double v) => setLocal(() => onChanged(v)),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 36,
+                    child: Text('${value.round()}',
+                        textAlign: TextAlign.right),
+                  ),
+                ],
+              );
+            }
+
+            return AlertDialog(
+              title: Text(label),
+              content: SizedBox(
+                width: 340,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Container(
+                      height: 54,
+                      decoration: BoxDecoration(
+                        color: Color.fromRGBO(
+                            r.round(), g.round(), b.round(), 1),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: kAccent),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    channel('R', r, (double v) => r = v),
+                    channel('G', g, (double v) => g = v),
+                    channel('B', b, (double v) => b = v),
+                  ],
+                ),
+              ),
+              actions: <Widget>[
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  style: FilledButton.styleFrom(backgroundColor: kAccent),
+                  onPressed: () => Navigator.of(context).pop(
+                    <int>[r.round(), g.round(), b.round()],
+                  ),
+                  child: const Text('Apply'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    if (result != null) _set(key, result);
+  }
+
+  // --- Tab contents ----------------------------------------------------------
+
+  List<Widget> _welcomeTab() {
+    final firstLaunch = asBool(_state['firstLaunch'], false);
+    final hasBackup = asBool(_state['hasBackup'], false);
+    return <Widget>[
+      _card('Getting started', <Widget>[
+        _bullet('Draw a rectangle on your desktop holding left + right '
+            'mouse to create a picket.'),
+        _bullet('Mouse over a picket title to expand it.'),
+        _bullet('Drag a picket by its titlebar; drag any edge or corner '
+            'to resize.'),
+        _bullet('Right-click a picket title for Rename, View, Sort by, '
+            'and Configure.'),
+        _bullet('Drag icons between pickets, or out to the desktop.'),
+      ]),
+      if (firstLaunch)
+        _card('First launch', <Widget>[
+          Text(
+            'Auto-group your desktop icons into Programs, Documents, '
+            'and Folders?',
+            style: TextStyle(fontSize: 14, color: _text),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: <Widget>[
+              _primaryButton('Auto-group my desktop icons',
+                  () => _action('autogroup')),
+              _button('No thanks', () => _action('noAutogroup')),
+            ],
+          ),
+        ]),
+      if (hasBackup)
+        _card('Backup file found', <Widget>[
+          Text(
+            'Import a layout from a backup file — picket positions, '
+            'titles, and which icons go where. This replaces the '
+            'current pickets.',
+            style: TextStyle(fontSize: 14, color: _text),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: <Widget>[
+              _primaryButton('Import from a backup file',
+                  () => _action('importLatest'),
+                  icon: Icons.download_outlined),
+              _button('Choose backup file…',
+                  () => _action('importPicker')),
+            ],
+          ),
+        ]),
+      _card('Basic options', <Widget>[
+        _check(
+          'Enable Picket',
+          !_cfgBool('hidden', false),
+          (bool v) => _set('hidden', !v),
+        ),
+        _cfgCheck('create_gesture',
+            'Create pickets by drawing with left + right mouse', true),
+        _cfgCheck('hide_desktop_icons',
+            'Hide desktop icons (icons live in pickets)', true),
+        _cfgCheck('win_d_hide', 'Win+D hides/shows pickets instantly', false),
+        _cfgCheck('start_with_windows', 'Start with Windows', true),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: <Widget>[
+            _button('Hide / show pickets', () => _action('toggleHidden')),
+            _button('Peek', () => _action('peek')),
+            _button('Screenshot', () => unawaited(_screenshot()),
+                icon: Icons.photo_camera_outlined),
+          ],
+        ),
+      ]),
+    ];
+  }
+
+  List<Widget> _personalizationTab() {
+    return <Widget>[
+      _card('Background color', <Widget>[
+        _colorRow('Background', 'tint', const <int>[10, 10, 14]),
+        _slider('opacity', 'Transparency', 0.2, 1.0, 0.55,
+            (double v) => '${(v * 100).round()}%'),
+      ]),
+      _card('Icons', <Widget>[
+        _slider('icon_size', 'Icon size', 24, 64, 40,
+            (double v) => '${v.round()}px'),
+      ]),
+      _card('Titlebars', <Widget>[
+        _cfgCheck('show_titles', 'Always visible', true),
+        _colorRow('Titlebar color', 'titlebar_tint', const <int>[5, 5, 8]),
+      ]),
+      _card('Additional tweaks', <Widget>[
+        _cfgCheck('hide_scrollbars', 'Hide scrollbars until mouseover', true),
+        _cfgCheck('fade_until_mouseover', 'Fade pickets until mouseover', false),
+        _cfgCheck('blur_background', 'Blur / frosted background', true),
+        _cfgCheck('light_theme', 'Light theme', false),
+        _slider('corner_radius', 'Corner radius', 0, 24, 10,
+            (double v) => '${v.round()}px'),
+        _cfgCheck('hide_shortcut_arrows',
+            'Hide shortcut arrows (needs Explorer restart)', false),
+      ]),
+    ];
+  }
+
+  List<Widget> _portalsTab() {
+    final fences = asList(_config['fences']).map(asJson).toList();
+    void addPortal() {
+      final path = _portalPath.text.trim();
+      if (path.isEmpty) return;
+      _action('addPortal', <String, dynamic>{'path': path});
+      _portalPath.clear();
+    }
+
+    void addGroup() {
+      final title = _groupTitle.text.trim();
+      if (title.isEmpty) return;
+      _action('addGroup', <String, dynamic>{'title': title});
+      _groupTitle.clear();
+    }
+
+    return <Widget>[
+      _card('Folder portal', <Widget>[
+        Text(
+          'Access the contents of any folder directly from the desktop '
+          'in a live view.',
+          style: TextStyle(fontSize: 14, color: _text),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: <Widget>[
+            Text('Folder:', style: TextStyle(fontSize: 14, color: _text)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _textField(_portalPath, r'C:\Users\…\Documents',
+                  onSubmitted: addPortal),
+            ),
+            const SizedBox(width: 10),
+            _primaryButton('Add folder portal', addPortal),
+          ],
+        ),
+      ]),
+      _card('Settings', <Widget>[
+        _cfgCheck('inherit_portal_view', 'Inherit view mode from parent', true),
+      ]),
+      _card('Pickets', <Widget>[
+        if (fences.isEmpty)
+          Text('No pickets yet.',
+              style: TextStyle(fontSize: 14, color: _muted)),
+        for (final fence in fences)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: Row(
+              children: <Widget>[
+                Icon(Icons.dashboard_outlined, size: 16, color: _muted),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${asString(fence['title'], 'Picket')} — '
+                    '${asDouble(fence['w'], 0).round()}x'
+                    '${asDouble(fence['h'], 0).round()} at '
+                    '${asDouble(fence['x'], 0).round()},'
+                    '${asDouble(fence['y'], 0).round()}',
+                    style: TextStyle(fontSize: 14, color: _text),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        const SizedBox(height: 10),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: _textField(_groupTitle, 'New group title',
+                  onSubmitted: addGroup),
+            ),
+            const SizedBox(width: 10),
+            _button('Add group picket', addGroup),
+          ],
+        ),
+      ]),
+    ];
+  }
+
+  List<Widget> _peekTab() {
+    return <Widget>[
+      _card('Taskbar icon', <Widget>[
+        _cfgCheck('peek_taskbar_icon',
+            'Add "Show pickets" icon to my taskbar', false),
+      ]),
+      _card('Hot corner', <Widget>[
+        _cfgCheck('peek_hot_corner',
+            'Show pickets by clicking the lower right corner of your screen',
+            false),
+      ]),
+      _card('Hot keys', <Widget>[
+        _cfgCheck('peek_hotkeys', 'Show pickets with hotkeys', true),
+        const SizedBox(height: 6),
+        Text('Show pickets (toggle):        Win + Space',
+            style: TextStyle(fontSize: 14, color: _text)),
+        const SizedBox(height: 4),
+        Text('Show pickets (press & hold):  Win + Control + Space',
+            style: TextStyle(fontSize: 14, color: _text)),
+        const SizedBox(height: 10),
+        _button('Peek now', () => _action('peek')),
+      ]),
+    ];
+  }
+
+  List<Widget> _hideTab() {
+    return <Widget>[
+      _card('Settings', <Widget>[
+        _cfgCheck('quick_hide_enabled', 'Enabled', false),
+        Text(
+          'Hide all desktop icons and picket groups by double-clicking '
+          'blank space on your desktop.',
+          style: TextStyle(fontSize: 13, color: _muted),
+        ),
+        const SizedBox(height: 10),
+        _button('Hide / show pickets', () => _action('toggleHidden')),
+      ]),
+    ];
+  }
+
+  List<Widget> _rollupTab() {
+    return <Widget>[
+      _card(null, <Widget>[
+        _bullet('Double-click a picket titlebar to roll it up'),
+        _bullet('Pickets at the top edge of the screen start rolled up'),
+        _bullet('Move mouse over the titlebar to reveal'),
+      ]),
+      _card('Settings', <Widget>[
+        _cfgCheck('rollup_enabled', 'Enabled', true),
+        _cfgCheck('rollup_double_click',
+            'Double-click picket titlebar to enable/disable roll-up', true),
+        _cfgCheck('rollup_edge_dock',
+            'Roll up picket groups placed on edge of screen', true),
+      ]),
+    ];
+  }
+
+  List<Widget> _tabsTab() {
+    return <Widget>[
+      _card(null, <Widget>[
+        _bullet('Right-click a picket title and choose Add tab'),
+        _bullet('Shift-click a tab to detach it into its own picket'),
+      ]),
+      _card('Settings', <Widget>[
+        _cfgCheck('tabs_enabled', 'Enable creating new tabs', true),
+        _cfgCheck('tabs_confirm',
+            'Require confirmation before creating new tabs', true),
+        _cfgCheck('tabs_mouseover', 'Switch tabs on mouseover', false),
+      ]),
+    ];
+  }
+
+  List<Widget> _pagesTab() {
+    final enabled = _cfgBool('pages_enabled', false);
+    final page = asInt(_config['page'], 0);
+    return <Widget>[
+      _card('Settings', <Widget>[
+        _cfgCheck('pages_enabled', 'Enable pages', false),
+        if (enabled) ...<Widget>[
+          const SizedBox(height: 8),
+          Row(
+            children: <Widget>[
+              Text('Page:', style: TextStyle(fontSize: 14, color: _text)),
+              const SizedBox(width: 12),
+              for (var p = 0; p < 2; p++)
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text('${p + 1}'),
+                    selected: page == p,
+                    selectedColor: kAccent,
+                    labelStyle: TextStyle(
+                      color: page == p ? Colors.white : _text,
+                    ),
+                    onSelected: (_) => _set('page', p),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ]),
+    ];
+  }
+
+  String _ruleLabel(Object? kind) {
+    if (kind is String) {
+      switch (kind) {
+        case 'Folders':
+          return 'Folders';
+        case 'Documents':
+          return 'Documents';
+        case 'Images':
+          return 'Images';
+        case 'MusicVideo':
+          return 'Music & Video';
+        case 'Downloads':
+          return 'Downloads';
+        case 'WebLinks':
+          return 'Web Links';
+        case 'ProgramShortcuts':
+          return 'Program Shortcuts';
+        default:
+          return kind;
+      }
+    }
+    if (kind is Map && kind.isNotEmpty) {
+      final entry = kind.entries.first;
+      final value = entry.value;
+      switch (entry.key.toString()) {
+        case 'NameContains':
+          return "Name contains '$value'";
+        case 'NameStartsEnds':
+          final pair = asList(value);
+          final a = pair.isNotEmpty ? pair[0] : '';
+          final b = pair.length > 1 ? pair[1] : '';
+          return "Name starts '$a' / ends '$b'";
+        case 'TargetContains':
+          return "Target contains '$value'";
+        case 'CreatedDuring':
+          final pair = asList(value);
+          final a = pair.isNotEmpty ? pair[0] : '';
+          final b = pair.length > 1 ? pair[1] : '';
+          return 'Created $a:00–$b:00';
+        case 'CreatedOnDay':
+          return 'Created on day $value';
+        case 'SizeGreaterThan':
+          return 'Size > $value bytes';
+        case 'Extension':
+          return '.$value files';
+        default:
+          return '${entry.key} $value';
+      }
+    }
+    return 'Rule';
+  }
+
+  List<Widget> _rulesTab() {
+    final rules = asList(_config['rules']).map(asJson).toList();
+    void addRule() {
+      final name = _ruleName.text.trim();
+      final fence = _ruleFence.text.trim();
+      if (name.isEmpty || fence.isEmpty) return;
+      _action('addRule', <String, dynamic>{'name': name, 'fence': fence});
+      _ruleName.clear();
+      _ruleFence.clear();
+    }
+
+    return <Widget>[
+      _card('Type-based rules', <Widget>[
+        if (rules.isEmpty)
+          Text('No rules yet.', style: TextStyle(fontSize: 14, color: _muted)),
+        for (var i = 0; i < rules.length; i++)
+          _check(
+            '${_ruleLabel(rules[i]['kind'])} go to '
+            '${asString(rules[i]['fence_title'])}',
+            asBool(rules[i]['enabled'], true),
+            (bool v) => widget.host.send(<String, dynamic>{
+              'type': 'setRule',
+              'index': i,
+              'enabled': v,
+            }),
+          ),
+        const SizedBox(height: 8),
+        Text(
+          'Rules are evaluated in order; new desktop icons are sorted '
+          'immediately.',
+          style: TextStyle(fontSize: 13, color: _muted),
+        ),
+        const SizedBox(height: 10),
+        _primaryButton('Apply rules now', () => _action('applyRules')),
+      ]),
+      _card('Name-based rules', <Widget>[
+        Row(
+          children: <Widget>[
+            Text('Icons whose name contains:',
+                style: TextStyle(fontSize: 14, color: _text)),
+            const SizedBox(width: 10),
+            Expanded(child: _textField(_ruleName, 'name', onSubmitted: addRule)),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: <Widget>[
+            Text('go to picket:',
+                style: TextStyle(fontSize: 14, color: _text)),
+            const SizedBox(width: 10),
+            Expanded(
+                child: _textField(_ruleFence, 'picket title',
+                    onSubmitted: addRule)),
+            const SizedBox(width: 10),
+            _button('Add rule', addRule),
+          ],
+        ),
+      ]),
+    ];
+  }
+
+  List<Widget> _layoutTab() {
+    final backups = asList(_state['backups'])
+        .map((Object? b) => b.toString())
+        .toList();
+    final configDir = asString(_state['configDir']);
+    return <Widget>[
+      _card(null, <Widget>[
+        _cfgCheck('lock_all', 'Lock all pickets in place', false),
+      ]),
+      _card('Layout backups', <Widget>[
+        _cfgCheck('daily_backups',
+            'Maintain daily backups (most recent 7 days will be kept)', true),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: <Widget>[
+            _primaryButton('Import from a backup file',
+                () => _action('importLatest'),
+                icon: Icons.download_outlined),
+            _button('Choose backup file…', () => _action('importPicker')),
+            _button('Export backup…', () => _action('export'),
+                icon: Icons.upload_outlined),
+          ],
+        ),
+        if (configDir.isNotEmpty) ...<Widget>[
+          const SizedBox(height: 10),
+          Text('Backups: $configDir\\Backups',
+              style: TextStyle(fontSize: 12, color: _muted)),
+        ],
+        if (backups.isNotEmpty) const SizedBox(height: 10),
+        for (final name in backups)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: _button(
+              'Restore $name',
+              () => _action('restore', <String, dynamic>{'file': name}),
+              icon: Icons.restore_outlined,
+            ),
+          ),
+        const SizedBox(height: 4),
+        _button('Clear all pickets (fresh start)',
+            () => _action('clearAll'),
+            icon: Icons.delete_sweep_outlined),
+      ]),
+      _card('Group spacing & layout snapping', <Widget>[
+        _cfgCheck('snap_enabled', 'Enable snapping', true),
+        _cfgCheck('snap_spacing', 'Keep groups spaced', true),
+        _slider('snap_spacing_px', 'Spacing', 0, 40, 12,
+            (double v) => '${v.round()}px'),
+        Text('pixels apart when moving',
+            style: TextStyle(fontSize: 12, color: _muted)),
+        _cfgCheck(
+            'snap_even_multiples',
+            'Keep groups sized to even multiples (1x1, 2x2, 3x2, etc) '
+            'when resizing',
+            false),
+        _cfgCheck('snap_align_edges',
+            'Keep group edges lined up when moving', true),
+        Text('Disable snapping at any time by holding shift',
+            style: TextStyle(fontSize: 12, color: _muted)),
+      ]),
+      _card('Icon spacing', <Widget>[
+        _cfgCheck('icon_spacing_same',
+            'Use same spacing inside and outside of picket groups', false),
+      ]),
+    ];
+  }
+
+  List<Widget> _aboutTab() {
+    final version = asString(_state['version'], '1.0.0');
+    return <Widget>[
+      _card(null, <Widget>[
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            const SlatsIcon(size: 72),
+            const SizedBox(width: 18),
+            Expanded(
+              child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  'Picket',
+                  style: TextStyle(
+                    fontSize: 28,
+                    fontWeight: FontWeight.w800,
+                    color: _text,
+                  ),
+                ),
+                Text('Version $version',
+                    style: TextStyle(fontSize: 14, color: _muted)),
+                Text('Free and open source, and staying that way.',
+                    style: TextStyle(fontSize: 14, color: _text)),
+              ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: <Widget>[
+            _button('Check for updates', () => _action('checkUpdate'),
+                icon: Icons.system_update_outlined),
+            _button('Reinstall / patch', () => _action('reinstall'),
+                icon: Icons.build_outlined),
+          ],
+        ),
+      ]),
+      _card('Donations', <Widget>[
+        Text(
+          'Free and open source, and staying that way. Donations are '
+          'optional, any amount, none expected.',
+          style: TextStyle(fontSize: 14, color: _text),
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 10,
+          runSpacing: 8,
+          children: <Widget>[
+            _primaryButton(
+              'Venmo @Shawn-Rodis',
+              () => _action('openUrl', <String, dynamic>{
+                'url': 'https://venmo.com/u/Shawn-Rodis',
+              }),
+            ),
+            _primaryButton(
+              r'Cash App $ShawnRodis',
+              () => _action('openUrl', <String, dynamic>{
+                'url': 'https://cash.app/\$ShawnRodis',
+              }),
+            ),
+          ],
+        ),
+      ]),
+    ];
+  }
+
+  List<Widget> _tabContent() {
+    switch (kSettingsTabs[_tab].title) {
+      case 'Personalization':
+        return _personalizationTab();
+      case 'Folder Portals':
+        return _portalsTab();
+      case 'Peek':
+        return _peekTab();
+      case 'Hide':
+        return _hideTab();
+      case 'Rollup':
+        return _rollupTab();
+      case 'Tabs':
+        return _tabsTab();
+      case 'Pages':
+        return _pagesTab();
+      case 'Rules':
+        return _rulesTab();
+      case 'Layout':
+        return _layoutTab();
+      case 'About':
+        return _aboutTab();
+      default:
+        return _welcomeTab();
+    }
+  }
+
+  Widget _updateBanner() {
+    final update = _state['update'] is Map ? asJson(_state['update']) : null;
+    if (update == null || !asBool(update['offer'], false)) {
+      return const SizedBox.shrink();
+    }
+    final label = asBool(update['isNewer'], false)
+        ? 'Update available: ${asString(update['tag'])}'
+        : 'Patched build available';
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: kAccent.withValues(alpha: _light ? 0.14 : 0.22),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: kAccent.withValues(alpha: 0.6)),
+      ),
+      child: Row(
+        children: <Widget>[
+          const Icon(Icons.system_update_outlined, size: 18, color: kAccent),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: _light ? _text : const Color.fromRGBO(140, 220, 160, 1),
+              ),
+            ),
+          ),
+          _primaryButton('Update now', () => _action('updateNow')),
+        ],
+      ),
+    );
+  }
+
+  Widget _sidebar() {
+    final version = asString(_state['version']);
+    return Container(
+      width: 190,
+      color: _sidebarBg,
+      padding: const EdgeInsets.all(8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 8, 8, 14),
+            child: Row(
+              children: <Widget>[
+                const SlatsIcon(size: 30),
+                const SizedBox(width: 10),
+                Text(
+                  'Picket',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: _text,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: kSettingsTabs.length,
+              itemBuilder: (BuildContext context, int i) {
+                final tab = kSettingsTabs[i];
+                final selected = i == _tab;
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: InkWell(
+                    onTap: () => setState(() => _tab = i),
+                    borderRadius: BorderRadius.circular(8),
+                    child: Container(
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? kAccent.withValues(alpha: 0.28)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(8),
+                        border: selected
+                            ? Border.all(
+                                color: kAccent.withValues(alpha: 0.55))
+                            : null,
+                      ),
+                      child: Row(
+                        children: <Widget>[
+                          Icon(
+                            tab.icon,
+                            size: 17,
+                            color: selected
+                                ? (_light ? kAccent : Colors.white)
+                                : _muted,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              tab.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
+                                color: selected
+                                    ? _text
+                                    : (_light
+                                        ? _muted
+                                        : const Color.fromRGBO(
+                                            190, 190, 200, 1)),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          if (version.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Text('v$version',
+                  style: TextStyle(fontSize: 11, color: _muted)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tab = kSettingsTabs[_tab];
+    final status = asString(_state['status']);
+    return Scaffold(
+      backgroundColor: _bg,
+      body: RepaintBoundary(
+        key: _shotKey,
+        child: Container(
+          color: _bg,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              _sidebar(),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+                  children: <Widget>[
+                    _updateBanner(),
+                    Text(
+                      tab.title,
+                      style: TextStyle(
+                        fontSize: 26,
+                        fontWeight: FontWeight.w800,
+                        color: _text,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      tab.description,
+                      style: TextStyle(fontSize: 14, color: _muted),
+                    ),
+                    const SizedBox(height: 14),
+                    // Mini-picket preview mockup, like the egui settings.
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: SizedBox(
+                        height: 124,
+                        width: double.infinity,
+                        child: CustomPaint(painter: PreviewPainter(tab.title)),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    ..._tabContent(),
+                    if (status.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          status,
+                          style: TextStyle(fontSize: 13, color: _muted),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

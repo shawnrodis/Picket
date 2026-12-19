@@ -12,24 +12,42 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
       - name: Install MinGW (windres + GNU linker)
         run: |
           choco install mingw -y
           $windres = Get-ChildItem -Path C:\ProgramData\mingw64 -Recurse -Filter windres.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $windres) { throw "windres not found after mingw install" }
           $windres.Directory.FullName >> $env:GITHUB_PATH
-      - name: Test
+      - name: Test Rust host
         run: cargo test --target x86_64-pc-windows-gnu
-      - name: Build
+      - name: Build Rust host
         run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: Build Flutter window
+        run: |
+          cd window
+          flutter pub get
+          flutter test
+          if ($LASTEXITCODE -ne 0) { throw 'flutter test failed' }
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
+      - name: Stage installer payload
+        run: |
+          New-Item -ItemType Directory -Force installer/staging/window | Out-Null
+          Copy-Item -Force target/x86_64-pc-windows-gnu/release/Picket.exe installer/staging/
+          Copy-Item -Recurse -Force window/build/windows/x64/runner/Release/* installer/staging/window/
+          if (-not (Test-Path installer/staging/window/picket_window.exe)) { throw 'picket_window.exe missing from staging' }
+          Get-ChildItem -Recurse installer/staging | Select-Object FullName, Length
       - name: Build NSIS installer
         run: |
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y }
           $env:PATH += ';C:\Program Files (x86)\NSIS'
           Remove-Item installer/Picket-Setup-*.exe -ErrorAction SilentlyContinue
-          Copy-Item -Force target/x86_64-pc-windows-gnu/release/Picket.exe installer/
           cd installer
           makensis installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: picket-windows

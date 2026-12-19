@@ -1,0 +1,371 @@
+//! Picket geometry: snap, monitor-boundary resistance,
+//! clamping, overlap, recovery. Pure and tested; the
+//! Flutter runner mirrors the live-drag parts in C++,
+//! the host applies these on release/startup.
+
+/// which sides snapped (bitmask L=1,T=2,R=4,B=8) so the caller
+/// can flash the snapped edge(s) as feedback.
+pub fn snap_pos(x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32,
+                others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    snap_target(x, y, w, h, &[(0.0, 0.0, sw, sh)], others).0
+}
+
+pub fn snap_target(x: f32, y: f32, w: f32, h: f32,
+                   areas: &[(f32, f32, f32, f32)],
+                   others: &[(f32, f32, f32, f32)])
+    -> ((f32, f32), u8) {
+    const T: f32 = 28.0;
+    // (candidate, side bit)
+    let mut xs: Vec<(f32, u8)> = Vec::new();
+    let mut ys: Vec<(f32, u8)> = Vec::new();
+    for (ax, ay, aw, ah) in areas {
+        xs.extend([(*ax, 1), (ax + aw - w, 4)]);
+        ys.extend([(*ay, 2), (ay + ah - h, 8)]);
+    }
+    for (ox, oy, ow, oh) in others {
+        xs.extend([(*ox, 1), (ox + ow, 1), (ox - w, 4), (ox + ow - w, 4)]);
+        ys.extend([(*oy, 2), (oy + oh, 2), (oy - h, 8), (oy + oh - h, 8)]);
+    }
+    let snap = |v: f32, cands: &[(f32, u8)]| -> (f32, u8) {
+        cands.iter().copied()
+            .filter(|(c, _)| (v - c).abs() <= T)
+            .min_by(|a, b| (v - a.0).abs().partial_cmp(&(v - b.0).abs()).unwrap())
+            .map(|(c, side)| if (c - v).abs() > 0.5 { (c, side) } else { (c, 0) })
+            .unwrap_or((v, 0))
+    };
+    let (nx, sx) = snap(x, &xs);
+    let (ny, sy) = snap(y, &ys);
+    ((nx, ny), sx | sy)
+}
+
+
+/// Magnetic resistance at interior monitor boundaries: a
+/// picket dragged toward the next monitor sticks to the
+/// current screen's edge (top-right corner included, via the
+/// y snap) and only slides across once pushed ~80 px past
+/// the boundary. Symmetric coming back. Outer virtual edges
+/// are clamp_to_virtual's job, not this.
+pub fn boundary_resistance(x: f32, y: f32, w: f32, h: f32,
+                           areas: &[(f32, f32, f32, f32)])
+    -> ((f32, f32), u8) {
+    const NEAR: f32 = 28.0;  // approach snap, matches snap_target
+    const PUSH: f32 = 80.0;  // push-through distance past boundary
+    let (mut nx, mut ny, mut sides) = (x, y, 0u8);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    for a in areas {
+        for b in areas {
+            // Vertical boundary: a's right edge, b beyond it,
+            // with vertical overlap the picket centre is in.
+            let bx = a.0 + a.2;
+            if (b.0 - bx).abs() <= 1.0 {
+                let (oy0, oy1) = (a.1.max(b.1),
+                                  (a.1 + a.3).min(b.1 + b.3));
+                if cy >= oy0 && cy <= oy1 {
+                    if cx < bx && x >= bx - w - NEAR
+                        && x <= bx - w + PUSH {
+                        nx = bx - w; sides |= 4;
+                    } else if cx > bx && x >= bx - PUSH
+                        && x <= bx + NEAR {
+                        nx = bx; sides |= 1;
+                    }
+                }
+            }
+            // Horizontal boundary: a's bottom, b below it.
+            let by = a.1 + a.3;
+            if (b.1 - by).abs() <= 1.0 {
+                let (ox0, ox1) = (a.0.max(b.0),
+                                  (a.0 + a.2).min(b.0 + b.2));
+                if cx >= ox0 && cx <= ox1 {
+                    if cy < by && y >= by - h - NEAR
+                        && y <= by - h + PUSH {
+                        ny = by - h; sides |= 8;
+                    } else if cy > by && y >= by - PUSH
+                        && y <= by + NEAR {
+                        ny = by; sides |= 2;
+                    }
+                }
+            }
+        }
+    }
+    ((nx, ny), sides)
+}
+
+/// Bounding box of all monitor work areas (virtual desktop).
+/// Coordinates may be negative (monitor left of / above the
+/// primary, e.g. a portrait secondary).
+pub fn virtual_bounds(areas: &[(f32, f32, f32, f32)])
+    -> Option<(f32, f32, f32, f32)> {
+    let mut it = areas.iter();
+    let first = *it.next()?;
+    let (mut x0, mut y0) = (first.0, first.1);
+    let (mut x1, mut y1) = (first.0 + first.2, first.1 + first.3);
+    for a in it {
+        x0 = x0.min(a.0); y0 = y0.min(a.1);
+        x1 = x1.max(a.0 + a.2); y1 = y1.max(a.1 + a.3);
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Live-drag clamp: keep the rect inside the virtual desktop
+/// only, so it can straddle a monitor boundary while crossing.
+/// Clamping fully inside ONE work area mid-drag pinned the
+/// picket at the first monitor's edge until it was more than
+/// half across, then jumped it into the next monitor (and if
+/// its y missed the portrait monitor's work area entirely it
+/// could end up lost off-screen).
+pub fn clamp_to_virtual(x: f32, y: f32, w: f32, h: f32,
+                        areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    match virtual_bounds(areas) {
+        Some((ax, ay, aw, ah)) => (
+            x.clamp(ax, (ax + aw - w).max(ax)),
+            y.clamp(ay, (ay + ah - h).max(ay)),
+        ),
+        None => (x, y),
+    }
+}
+
+/// Clamp a rect fully inside one monitor work area: the one
+/// containing its centre (so crossing is decided by where the
+/// picket mostly is, not by stale overlap), else the nearest
+/// work area to the centre. Used on drag release, never live.
+pub fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
+                           areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let mut best: Option<((f32, f32, f32, f32), f32)> = None;
+    for a in areas {
+        // Distance from centre to this work area (0 inside).
+        let dx = (a.0 - cx).max(cx - (a.0 + a.2)).max(0.0);
+        let dy = (a.1 - cy).max(cy - (a.1 + a.3)).max(0.0);
+        let d = dx * dx + dy * dy;
+        if best.is_none_or(|(_, bd)| d < bd) { best = Some((*a, d)); }
+    }
+    match best {
+        Some(((ax, ay, aw, ah), _)) => (
+            x.clamp(ax, (ax + aw - w).max(ax)),
+            y.clamp(ay, (ay + ah - h).max(ay)),
+        ),
+        None => (x, y),
+    }
+}
+
+/// Startup / sync recovery: a picket whose stored position is
+/// (mostly) off every monitor -- dragged past the far edge,
+/// monitor unplugged, resolution changed -- is pulled back
+/// fully onto the nearest work area instead of staying lost.
+/// A picket at least half visible (e.g. straddling two
+/// monitors on purpose) is left exactly where it is.
+pub fn recover_position(x: f32, y: f32, w: f32, h: f32,
+                        areas: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    if areas.is_empty() || w <= 0.0 || h <= 0.0 { return (x, y); }
+    let visible: f32 = areas.iter().map(|a| {
+        let ix = ((x + w).min(a.0 + a.2) - x.max(a.0)).max(0.0);
+        let iy = ((y + h).min(a.1 + a.3) - y.max(a.1)).max(0.0);
+        ix * iy
+    }).sum();
+    if visible >= 0.5 * w * h { return (x, y); }
+    clamp_to_work_areas(x, y, w, h, areas)
+}
+
+/// Push a rect out of any overlap with `others` along the
+/// smallest penetration axis, then clamp on-screen.
+pub fn resolve_overlap(x: f32, y: f32, w: f32, h: f32,
+                       areas: &[(f32, f32, f32, f32)],
+                       others: &[(f32, f32, f32, f32)]) -> (f32, f32) {
+    let (mut x, mut y) = (x, y);
+    for _ in 0..8 {
+        let mut moved = false;
+        for (ox, oy, ow, oh) in others {
+            let pen_x = (x + w).min(ox + ow) - x.max(*ox);
+            let pen_y = (y + h).min(oy + oh) - y.max(*oy);
+            if pen_x > 0.0 && pen_y > 0.0 {
+                moved = true;
+                if pen_x < pen_y {
+                    x = if x + w / 2.0 < ox + ow / 2.0 { ox - w } else { ox + ow };
+                } else {
+                    y = if y + h / 2.0 < oy + oh / 2.0 { oy - h } else { oy + oh };
+                }
+            }
+        }
+        let (cx, cy) = clamp_to_work_areas(x, y, w, h, areas);
+        x = cx; y = cy;
+        if !moved { break; }
+    }
+    (x, y)
+}
+
+/// Hover-leave collapse decision: never while a resize drag
+/// is active, however long the pointer has been outside.
+pub fn hover_should_collapse(resizing: bool, since_seen: std::time::Duration) -> bool {
+    !resizing && since_seen > std::time::Duration::from_millis(350)
+}
+
+/// Is this grab point on a resize edge/corner (mirrors the
+/// WM_NCHITTEST zones)? A rolled picket is 34 px tall with a
+/// 30 px titlebar, so classifying grabs by titlebar alone
+/// mistook bottom-edge drags for titlebar drags and the
+/// resize was thrown away on release.
+pub fn resize_grab(x: f32, y: f32, w: f32, h: f32) -> bool {
+    let (e, c) = (8.0, 16.0);
+    (x < c && y < c) || (x > w - c && y < c)
+        || (x < c && y > h - c) || (x > w - c && y > h - c)
+        || y < e || y > h - e || x < e || x > w - e
+}
+
+/// Grid cell origin: view inset, scroll shifts rows only.
+pub fn grid_cell(view: (f32, f32), col: usize, row: usize,
+                 cell_w: f32, cell_h: f32, offset: f32)
+    -> (f32, f32, f32, f32) {
+    (view.0 + col as f32 * cell_w,
+     view.1 + row as f32 * cell_h - offset, cell_w, cell_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn snap_edges_and_neighbors() {
+        assert_eq!(snap_pos(8.0, 5.0, 300.0, 34.0, 2560.0, 1440.0, &[]), (0.0, 0.0));
+        assert_eq!(snap_pos(2255.0, 1400.0, 300.0, 34.0, 2560.0, 1440.0, &[]),
+                   (2260.0, 1406.0));
+        assert_eq!(snap_pos(505.0, 100.0, 300.0, 200.0, 2560.0, 1440.0,
+                            &[(200.0, 0.0, 300.0, 200.0)]).0, 500.0);
+        assert_eq!(snap_pos(100.0, 100.0, 300.0, 200.0, 2560.0, 1440.0, &[]),
+                   (100.0, 100.0));
+    }
+
+    #[test]
+    fn snap_reports_sides_for_feedback() {
+        // Corner: left + top bits.
+        let ((x, y), sides) = snap_target(10.0, 8.0, 300.0, 34.0,
+            &[(0.0, 0.0, 2560.0, 1392.0)], &[]);
+        assert_eq!((x, y), (0.0, 0.0));
+        assert_eq!(sides, 1 | 2);
+        // Bottom edge only.
+        let ((_, y), sides) = snap_target(500.0, 1340.0, 300.0, 34.0,
+            &[(0.0, 0.0, 2560.0, 1392.0)], &[]);
+        assert_eq!(y, 1358.0);
+        assert_eq!(sides, 8);
+        // No snap: no sides.
+        let (_, sides) = snap_target(500.0, 500.0, 300.0, 34.0,
+            &[(0.0, 0.0, 2560.0, 1392.0)], &[]);
+        assert_eq!(sides, 0);
+    }
+
+    #[test]
+    fn overlap_pushed_to_adjacent_edge_and_onscreen() {
+        let others = [(0.0, 0.0, 760.0, 34.0)];
+        let areas = [(0.0, 0.0, 2560.0, 1392.0)];
+        let (x, y) = resolve_overlap(700.0, 10.0, 520.0, 34.0, &areas, &others);
+        assert!(y >= 34.0 || x >= 760.0, "still overlapping: {x},{y}");
+        assert_eq!(resolve_overlap(-30.0, 5.0, 300.0, 34.0, &areas, &[]), (0.0, 5.0));
+        assert_eq!(resolve_overlap(100.0, 1400.0, 300.0, 34.0, &areas, &[]),
+                   (100.0, 1358.0));
+        assert_eq!(resolve_overlap(800.0, 100.0, 300.0, 34.0, &areas, &others),
+                   (800.0, 100.0));
+        let two = [(0.0, 0.0, 2560.0, 1392.0), (2560.0, 0.0, 1440.0, 2512.0)];
+        assert_eq!(resolve_overlap(2700.0, 100.0, 300.0, 34.0, &two, &[]),
+                   (2700.0, 100.0));
+        assert_eq!(resolve_overlap(3900.0, 100.0, 300.0, 34.0, &two, &[]),
+                   (3700.0, 100.0));
+    }
+
+    #[test]
+    fn monitor_crossing_and_recovery() {
+        // Main 2560 wide + portrait right; portrait-left layout
+        // has negative coordinates.
+        let right = [(0.0, 0.0, 2560.0, 1392.0),
+                     (2560.0, 0.0, 1440.0, 2512.0)];
+        let left = [(-1440.0, 0.0, 1440.0, 2512.0),
+                    (0.0, 0.0, 2560.0, 1392.0)];
+        // Live drag may straddle the boundary...
+        assert_eq!(clamp_to_virtual(2400.0, 100.0, 520.0, 34.0, &right),
+                   (2400.0, 100.0));
+        assert_eq!(clamp_to_virtual(-200.0, 100.0, 520.0, 34.0, &left),
+                   (-200.0, 100.0));
+        // ...but never leaves the virtual desktop.
+        assert_eq!(clamp_to_virtual(9000.0, 100.0, 520.0, 34.0, &right),
+                   (3480.0, 100.0));
+        assert_eq!(clamp_to_virtual(-9000.0, 100.0, 520.0, 34.0, &left),
+                   (-1440.0, 100.0));
+        // Release clamp: centre decides the monitor.
+        assert_eq!(clamp_to_work_areas(2400.0, 100.0, 520.0, 34.0, &right),
+                   (2560.0, 100.0)); // centre 2660: portrait, seated in
+        assert_eq!(clamp_to_work_areas(2200.0, 100.0, 520.0, 34.0, &right),
+                   (2040.0, 100.0)); // centre 2460: main, pulled in
+        // Recovery: lost pickets come back; visible ones stay.
+        assert_eq!(recover_position(9000.0, 100.0, 520.0, 34.0, &right),
+                   (3480.0, 100.0));
+        assert_eq!(recover_position(-9000.0, 100.0, 520.0, 34.0, &left),
+                   (-1440.0, 100.0));
+        assert_eq!(recover_position(-1200.0, 100.0, 520.0, 34.0, &left),
+                   (-1200.0, 100.0));
+        assert_eq!(recover_position(2400.0, 100.0, 520.0, 34.0, &right),
+                   (2400.0, 100.0)); // straddle, half visible
+        // Far below both: nearest work area (portrait) wins.
+        assert_eq!(recover_position(100.0, 9000.0, 520.0, 34.0, &right),
+                   (2560.0, 2478.0));
+    }
+
+    #[test]
+    fn boundary_resistance_sticks_then_pushes_through() {
+        let right = [(0.0, 0.0, 2560.0, 1392.0),
+                     (2560.0, 0.0, 1440.0, 2512.0)];
+        // Dragging right: right edge sticks at 2560 (x=2040)
+        // even 60 px past, releases after 80 px push.
+        assert_eq!(boundary_resistance(2100.0, 0.0, 520.0, 34.0, &right),
+                   ((2040.0, 0.0), 4));
+        assert_eq!(boundary_resistance(2150.0, 0.0, 520.0, 34.0, &right).0,
+                   (2150.0, 0.0));
+        // Coming back left: left edge sticks at 2560.
+        assert_eq!(boundary_resistance(2500.0, 0.0, 520.0, 34.0, &right),
+                   ((2560.0, 0.0), 1));
+        assert_eq!(boundary_resistance(2450.0, 0.0, 520.0, 34.0, &right).0,
+                   (2450.0, 0.0));
+        // Portrait on the left (negative coords), boundary x=0.
+        let left = [(-1440.0, 0.0, 1440.0, 2512.0),
+                    (0.0, 0.0, 2560.0, 1392.0)];
+        assert_eq!(boundary_resistance(-60.0, 0.0, 520.0, 34.0, &left),
+                   ((0.0, 0.0), 1));
+        assert_eq!(boundary_resistance(-100.0, 0.0, 520.0, 34.0, &left).0,
+                   (-100.0, 0.0));
+        // No interior boundary on a single monitor.
+        assert_eq!(boundary_resistance(2100.0, 0.0, 520.0, 34.0,
+                   &[(0.0, 0.0, 2560.0, 1392.0)]).0, (2100.0, 0.0));
+    }
+
+    #[test]
+    fn rolled_bottom_edge_is_a_resize_grab() {
+        // Rolled picket: 520x34, titlebar 30. Bottom edge and
+        // bottom corners resize; titlebar centre drags.
+        assert!(resize_grab(260.0, 30.0, 520.0, 34.0));
+        assert!(resize_grab(260.0, 33.0, 520.0, 34.0));
+        assert!(resize_grab(4.0, 30.0, 520.0, 34.0));
+        assert!(resize_grab(516.0, 30.0, 520.0, 34.0));
+        assert!(!resize_grab(260.0, 15.0, 520.0, 34.0));
+        // Expanded picket edges.
+        assert!(resize_grab(260.0, 416.0, 520.0, 420.0));
+        assert!(!resize_grab(260.0, 200.0, 520.0, 420.0));
+    }
+
+    #[test]
+    fn resize_drag_never_hover_collapses() {
+        assert!(!hover_should_collapse(true, Duration::from_secs(10)));
+        assert!(!hover_should_collapse(false, Duration::from_millis(100)));
+        assert!(hover_should_collapse(false, Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn grid_columns_inside_view_and_scroll_stable() {
+        let cell_w = 980.0 / 10.0;
+        for col in 0..10 {
+            let c = grid_cell((10.0, 32.0), col, 0, cell_w, 90.0, 0.0);
+            assert!(c.0 >= 10.0 && c.0 + c.2 <= 990.01);
+        }
+        let a = grid_cell((10.0, 32.0), 0, 2, 98.0, 90.0, 0.0);
+        let b = grid_cell((10.0, 32.0), 0, 2, 98.0, 90.0, 137.0);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1 - b.1, 137.0);
+    }
+}

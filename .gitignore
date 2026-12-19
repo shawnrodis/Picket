@@ -1,3 +1,8 @@
 /target
 installer/*.exe
 installer/Picket.exe
+installer/staging/
+window/build/
+window/.dart_tool/
+window/windows/flutter/ephemeral/
+window/.flutter-plugins*

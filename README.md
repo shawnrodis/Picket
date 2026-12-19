@@ -21,7 +21,7 @@ Free and open source (GPL-3.0).
   lands), drag any edge or corner to resize
 - Lock pickets in place, touch scrolling for streamed desktops,
   per-resolution layouts
-- Transparency, tint, and icon size settings
+- Frosted black acrylic, tint, and icon size settings
 - Daily layout backups (last 7 kept), restore from settings
 - Import an existing layout from a backup file (XML)
 - Multi-monitor aware, tray icon
