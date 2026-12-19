@@ -653,6 +653,68 @@ pub fn dpi_scale_at(x: f32, y: f32) -> f32 {
     { let _ = (x, y); 1.0 }
 }
 
+/// PNG of the primary monitor exactly as composited (wallpaper,
+/// pickets, taskbar), for the Capture-all desktop shots.
+pub fn capture_primary_png() -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::*;
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 },
+                                   MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() { return None; }
+        let r = info.rcMonitor;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if w <= 0 || h <= 0 { return None; }
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp.into());
+        // CAPTUREBLT so layered/acrylic windows are included.
+        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), r.left, r.top,
+                        ROP_CODE(0x00CC0020 | 0x40000000)).is_ok();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut got = 0;
+        if ok {
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize =
+                std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            got = GetDIBits(mem, bmp, 0, h as u32,
+                            Some(rgba.as_mut_ptr() as *mut _),
+                            &mut bmi, DIB_RGB_COLORS);
+        }
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if got == 0 { return None; }
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = 255;
+        }
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().ok()?;
+            writer.write_image_data(&rgba).ok()?;
+        }
+        Some(out)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 pub fn screen_size() -> (i32, i32) {
     #[cfg(windows)]
     unsafe {

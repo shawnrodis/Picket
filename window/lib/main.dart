@@ -1133,7 +1133,9 @@ class _PicketPageState extends State<PicketPage>
   bool get _rollupEnabled => asBool(_style['rollup_enabled'], true);
   bool get _locked =>
       asBool(_fence['locked'], false) || asBool(_style['lock_all'], false);
-  bool get _expanded => !_rolled || _hoverExpanded;
+  bool get _expanded =>
+      !_rolled || _hoverExpanded ||
+      asBool(_fence['force_expanded'], false);
   bool get _displayExpanded =>
       _expanded || (_heightAnim?.isAnimating ?? false);
   double get _fullHeight => asDouble(_fence['h'], 300);
@@ -2771,6 +2773,17 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   int _tab = 0;
+  bool _tabRestored = false;
+
+  @override
+  void didUpdateWidget(SettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_tabRestored && widget.state != null) {
+      _tabRestored = true;
+      final tab = asInt(_state['restoreTab'], 0);
+      if (tab > 0 && tab < kSettingsTabs.length) _tab = tab;
+    }
+  }
   final GlobalKey _shotKey = GlobalKey();
   final TextEditingController _portalPath = TextEditingController();
   final TextEditingController _groupTitle = TextEditingController();
@@ -2868,7 +2881,10 @@ class _SettingsPageState extends State<SettingsPage> {
           .replaceAll(RegExp(r'[^a-z0-9]+'), '-');
       await _screenshot(slug);
     }
-    if (mounted) setState(() => _tab = original);
+    // Then the desktop itself and the desktop with pickets open.
+    // The host hides this window and drives those two shots, then
+    // reopens settings on the original tab.
+    _action('captureDesktopAll', <String, dynamic>{'tab': original});
   }
 
   // --- Shared building blocks ------------------------------------------------

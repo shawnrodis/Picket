@@ -76,6 +76,12 @@ struct Host {
     respawn_after: HashMap<String, Instant>,
     pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
     collapse_nonce: u64,
+    // Capture-all desktop shots: temporarily expand every picket
+    // (config untouched) and step the host through hide settings
+    // -> desktop -> pickets open -> restore settings.
+    force_expand: bool,
+    capture_stage: Option<(Instant, u8)>,
+    settings_tab_restore: usize,
 }
 
 fn window_exe() -> PathBuf {
@@ -213,6 +219,9 @@ fn main() {
         respawn_after: HashMap::new(),
         pending_combine: None,
         collapse_nonce: 0,
+        force_expand: false,
+        capture_stage: None,
+        settings_tab_restore: 0,
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -377,6 +386,32 @@ impl Host {
             && self.last_icon_hide.elapsed() > Duration::from_secs(2) {
             self.last_icon_hide = Instant::now();
             win::set_desktop_icons_visible(false);
+        }
+        if let Some((due, stage)) = self.capture_stage {
+            if Instant::now() >= due {
+                let save = |name: &str| {
+                    if let Some(png) = win::capture_primary_png() {
+                        let path = win::downloads_dir().join(name);
+                        let _ = std::fs::write(path, png);
+                    }
+                };
+                match stage {
+                    0 => {
+                        save("picket-desktop.png");
+                        self.force_expand = true;
+                        self.capture_stage = Some((
+                            Instant::now() + Duration::from_millis(900), 1));
+                    }
+                    _ => {
+                        save("picket-desktop-pickets-open.png");
+                        self.force_expand = false;
+                        self.capture_stage = None;
+                        self.show_settings = true;
+                        self.status =
+                            "Screenshots saved to Downloads.".into();
+                    }
+                }
+            }
         }
         self.sync_windows();
         if self.dirty {
@@ -587,6 +622,7 @@ impl Host {
                 "id": fence.id, "title": fence.title,
                 "x": fence.x, "y": fence.y, "w": fence.w, "h": fence.h,
                 "rolled_up": fence.rolled_up,
+                "force_expanded": self.force_expand,
                 "active_tab": fence.active_tab,
                 "sort": sort, "list_view": fence.list_view,
                 "icon_size": fence.icon_size,
@@ -642,6 +678,7 @@ impl Host {
                 "tag": u.tag, "isNewer": u.is_newer, "offer": u.offer,
             })),
             "configDir": model::config_dir().to_string_lossy(),
+            "restoreTab": self.settings_tab_restore,
         }).to_string()
     }
 
@@ -1203,6 +1240,18 @@ impl Host {
                 if url.starts_with("https://") {
                     win::open_path(&PathBuf::from(url));
                 }
+            }
+            "captureDesktopAll" => {
+                // Settings window is about to be hidden (its
+                // process ends), so the host drives the rest:
+                // desktop as-is, then pickets open, then settings
+                // back on the same tab.
+                self.settings_tab_restore =
+                    v["tab"].as_u64().unwrap_or(0) as usize;
+                self.force_expand = false;
+                self.show_settings = false;
+                self.capture_stage = Some((
+                    Instant::now() + Duration::from_millis(600), 0));
             }
             "screenshot" => {
                 let b64 = v["pngBase64"].as_str().unwrap_or("");
