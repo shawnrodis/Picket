@@ -967,7 +967,7 @@ class DiagSession {
   DiagSession(this.picketName);
 
   final String Function() picketName;
-  bool enabled = false; // off by default
+  bool enabled = true;
   String? _kind;
   DateTime? _start;
   final List<FrameTiming> _frames = <FrameTiming>[];
@@ -2492,7 +2492,7 @@ class _PicketPageState extends State<PicketPage>
     final tabs = asList(_fence['tabs']);
     final portal = _portal;
     final fade = asBool(style['fade_until_mouseover'], false);
-    _diag.enabled = asBool(style['diagnostics_enabled'], false);
+    _diag.enabled = asBool(style['diagnostics_enabled'], true);
 
     final content = Column(
       children: <Widget>[
@@ -3675,7 +3675,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
         const SizedBox(height: 16),
-        _cfgCheck('diagnostics_enabled', 'Enable diagnostics log', false),
+        _cfgCheck('diagnostics_enabled', 'Enable diagnostics log', true),
         const SizedBox(height: 10),
         Wrap(
           spacing: 10,
