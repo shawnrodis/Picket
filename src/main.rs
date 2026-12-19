@@ -994,7 +994,18 @@ impl Host {
                 let b64 = v["pngBase64"].as_str().unwrap_or("");
                 match base64_decode(b64) {
                     Some(bytes) if bytes.starts_with(b"\x89PNG") => {
-                        let path = win::downloads_dir().join("picket-settings.png");
+                        // Stable name per section when capturing all:
+                        // picket-settings-<section>.png in Downloads.
+                        let name = v["name"].as_str().unwrap_or("")
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                            .collect::<String>();
+                        let file = if name.is_empty() {
+                            "picket-settings.png".to_string()
+                        } else {
+                            format!("picket-settings-{name}.png")
+                        };
+                        let path = win::downloads_dir().join(file);
                         match std::fs::write(&path, bytes) {
                             Ok(()) => self.status =
                                 "Screenshot saved to Downloads.".into(),

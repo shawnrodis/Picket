@@ -251,6 +251,15 @@ class PreviewPainter extends CustomPainter {
       ellipsis: '…',
     )..layout(maxWidth: r.width - 12);
     tp.paint(canvas, Offset(r.center.dx - tp.width / 2, r.top + 12 - tp.height / 2));
+    // Titlebar strip.
+    canvas.drawRRect(
+      RRect.fromRectAndCorners(
+        Rect.fromLTWH(r.left, r.top, r.width, 24),
+        topLeft: const Radius.circular(8),
+        topRight: const Radius.circular(8),
+      ),
+      Paint()..color = Colors.white.withValues(alpha: 0.06),
+    );
     if (rolled) return;
     for (var i = 0; i < 8; i++) {
       final x = r.left + 18 + (i % 4) * 34.0;
@@ -279,16 +288,29 @@ class PreviewPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // The egui preview was drawn on a ~470x124 canvas; scale to fit.
-    final sx = size.width / 470;
-    final sy = size.height / 124;
-    canvas.save();
-    canvas.scale(sx, sy);
-    const rect = Rect.fromLTWH(0, 0, 470, 124);
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(rect, const Radius.circular(10)),
-      Paint()..color = const Color.fromRGBO(18, 16, 34, 1),
+    // Designed on a 470x124 canvas. Scale uniformly (never stretch:
+    // non-uniform sx/sy squashed icons and text) and centre, with
+    // the backdrop filling the full box behind it.
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()
+        ..shader = ui.Gradient.linear(
+          Offset.zero,
+          Offset(size.width, size.height),
+          const <Color>[
+            Color.fromRGBO(24, 20, 46, 1),
+            Color.fromRGBO(12, 12, 22, 1),
+          ],
+        ),
     );
+    final scale = math.min(size.width / 470, size.height / 124);
+    canvas.save();
+    canvas.translate(
+      (size.width - 470 * scale) / 2,
+      (size.height - 124 * scale) / 2,
+    );
+    canvas.scale(scale);
+    const rect = Rect.fromLTWH(0, 0, 470, 124);
     // Wallpaper glow.
     canvas.drawCircle(
       Offset(rect.center.dx + 120, rect.center.dy),
@@ -1847,7 +1869,7 @@ class _SettingsPageState extends State<SettingsPage> {
     super.dispose();
   }
 
-  Future<void> _screenshot() async {
+  Future<void> _screenshot([String? name]) async {
     try {
       final boundary =
           _shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
@@ -1857,10 +1879,31 @@ class _SettingsPageState extends State<SettingsPage> {
       if (bytes == null) return;
       _action('screenshot', <String, dynamic>{
         'pngBase64': base64Encode(bytes.buffer.asUint8List()),
+        if (name != null) 'name': name,
       });
     } catch (_) {
       // Capture failure is non-fatal; host status stays as-is.
     }
+  }
+
+  /// Capture every settings section to Downloads with stable names
+  /// (picket-settings-welcome.png, -personalization.png, ...),
+  /// then return to the section the user was on.
+  Future<void> _screenshotAll() async {
+    final original = _tab;
+    for (var i = 0; i < kSettingsTabs.length; i++) {
+      if (!mounted) return;
+      setState(() => _tab = i);
+      await WidgetsBinding.instance.endOfFrame;
+      // Let the section lay out and paint before capturing.
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await WidgetsBinding.instance.endOfFrame;
+      final slug = kSettingsTabs[i].title
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '-');
+      await _screenshot(slug);
+    }
+    if (mounted) setState(() => _tab = original);
   }
 
   // --- Shared building blocks ------------------------------------------------
@@ -2696,6 +2739,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 icon: Icons.system_update_outlined),
             _button('Reinstall / patch', () => _action('reinstall'),
                 icon: Icons.build_outlined),
+            _button('Screenshot', () => unawaited(_screenshot()),
+                icon: Icons.photo_camera_outlined),
+            _button('Capture all sections',
+                () => unawaited(_screenshotAll()),
+                icon: Icons.photo_library_outlined),
           ],
         ),
       ]),
