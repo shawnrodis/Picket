@@ -250,6 +250,66 @@ mod imp {
         icon_from_location(&file, index)
     }
 
+    /// The Recycle Bin's native full/empty artwork. Explorer
+    /// reads the per-user DefaultIcon "full"/"empty" values
+    /// (Desktop icon settings writes them), falling back to the
+    /// CLSID registration; mirror that so a customized bin icon
+    /// shows here too. Then the shell stock icon
+    /// (SIID_RECYCLERFULL / SIID_RECYCLER), then the imageres
+    /// resources those defaults point at (-54 full, -55 empty).
+    unsafe fn recycle_bin_icon(full: bool) -> Option<(usize, usize, Vec<u8>)> {
+        let value = if full { "full" } else { "empty" };
+        for (root, sub) in [
+            (windows::Win32::System::Registry::HKEY_CURRENT_USER,
+             r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon"),
+            (windows::Win32::System::Registry::HKEY_CLASSES_ROOT,
+             r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon"),
+        ] {
+            if let Some(loc) = reg_string(root, sub, value) {
+                let (file, index) = super::parse_icon_location(&loc);
+                if let Some(icon) = icon_from_location(&file, index) {
+                    return Some(icon);
+                }
+            }
+        }
+        let mut info = SHSTOCKICONINFO {
+            cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+            ..Default::default()
+        };
+        let id = if full { SIID_RECYCLERFULL } else { SIID_RECYCLER };
+        if SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON,
+                              &mut info).is_ok()
+            && !info.hIcon.is_invalid() {
+            if let Some(icon) = hicon_rgba(info.hIcon) {
+                return Some(icon);
+            }
+        }
+        icon_from_location(r"C:\Windows\System32\imageres.dll",
+                           if full { -54 } else { -55 })
+    }
+
+    unsafe fn reg_string(
+        root: windows::Win32::System::Registry::HKEY,
+        sub: &str, value: &str,
+    ) -> Option<String> {
+        use windows::Win32::System::Registry::{
+            RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        };
+        let sub_w = wide(sub);
+        let val_w = wide(value);
+        let mut buf = vec![0u16; 1024];
+        let mut bytes = (buf.len() * 2) as u32;
+        let rc = RegGetValueW(root, PCWSTR(sub_w.as_ptr()),
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None,
+            Some(buf.as_mut_ptr() as *mut _), Some(&mut bytes));
+        if rc.is_err() { return None; }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]);
+        let s = s.trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
     unsafe fn shell_icon(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
         let w = wide(&p.to_string_lossy());
         let mut info = SHFILEINFOW::default();
@@ -266,9 +326,14 @@ mod imp {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         if p.to_string_lossy().starts_with("shell:RecycleBinFolder") {
-            return shell_icon(p).or_else(|| {
-                icon_from_location(r"C:\Windows\System32\shell32.dll", 31)
-            });
+            // The #full/#empty suffix is our own cache key, not a
+            // shell path: SHGetFileInfoW on it cannot return the
+            // matching variant (it failed and fell back to the
+            // empty-bin icon either way, so a full bin never
+            // showed the paper inside). Resolve the variant the
+            // way Explorer does instead.
+            let full = p.to_string_lossy().contains("#full");
+            return recycle_bin_icon(full);
         }
         match ext.as_str() {
             "lnk" => lnk_icon(p).or_else(|| shell_icon(p)),
@@ -1038,6 +1103,22 @@ pub fn desktop_menu_items(enabled: bool) -> Vec<(i32, String)> {
     ].iter().map(|(id, label)| (*id, label.to_string())).collect()
 }
 
+/// Split a registry icon location ("path,index") into file and
+/// index. The index may be a negative resource id
+/// (imageres.dll,-54 is the full Recycle Bin). A bare .ico path
+/// with no index means index 0. Only a trailing comma segment
+/// that parses as an integer counts, so commas inside a path
+/// survive.
+pub fn parse_icon_location(s: &str) -> (String, i32) {
+    let s = s.trim().trim_matches('"').trim();
+    if let Some((file, index)) = s.rsplit_once(',') {
+        if let Ok(index) = index.trim().parse::<i32>() {
+            return (file.trim().trim_matches('"').trim().to_string(), index);
+        }
+    }
+    (s.to_string(), 0)
+}
+
 /// Is this window class chain (child -> root) the desktop?
 /// Only when the ROOT window is Progman/WorkerW. A File
 /// Explorer folder (CabinetWClass root) contains a
@@ -1053,7 +1134,25 @@ pub fn class_chain_is_desktop(chain: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::class_chain_is_desktop;
+    use super::{class_chain_is_desktop, parse_icon_location};
+    #[test]
+    fn icon_locations_parse() {
+        // The native full/empty Recycle Bin resources.
+        assert_eq!(
+            parse_icon_location(r"%SystemRoot%\System32\imageres.dll,-54"),
+            (r"%SystemRoot%\System32\imageres.dll".to_string(), -54));
+        assert_eq!(
+            parse_icon_location(r"C:\Windows\System32\imageres.dll,-55"),
+            (r"C:\Windows\System32\imageres.dll".to_string(), -55));
+        // Custom .ico, with and without an explicit index.
+        assert_eq!(parse_icon_location(r"C:\Icons\bin-full.ico,0"),
+                   (r"C:\Icons\bin-full.ico".to_string(), 0));
+        assert_eq!(parse_icon_location(r"C:\Icons\bin-full.ico"),
+                   (r"C:\Icons\bin-full.ico".to_string(), 0));
+        // A comma inside the path is not an index separator.
+        assert_eq!(parse_icon_location(r"C:\My, Icons\bin.ico,2"),
+                   (r"C:\My, Icons\bin.ico".to_string(), 2));
+    }
     #[test]
     fn desktop_chains_match() {
         assert!(class_chain_is_desktop(

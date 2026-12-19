@@ -1090,12 +1090,15 @@ impl Host {
                 (c, b)
             }
         };
-        // Cache the two shell icon variants under separate keys;
-        // the shell returns whichever matches the bin's state.
+        // Cache the two shell icon variants under separate keys.
+        // -v2: the first build resolved both keys to the
+        // empty-bin artwork and cached that PNG on disk under
+        // the old key, so the key must change or the stale
+        // empty icon would keep being served for a full bin.
         let key = if count > 0 {
-            "shell:RecycleBinFolder#full"
+            "shell:RecycleBinFolder#full-v2"
         } else {
-            "shell:RecycleBinFolder#empty"
+            "shell:RecycleBinFolder#empty-v2"
         };
         let icon = self.icon_png(&PathBuf::from(key));
         let (px, py, _pw, ph) = win::primary_work_area();

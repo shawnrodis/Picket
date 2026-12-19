@@ -31,6 +31,7 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.1.0 patched again 2026-12-19** — the Recycle Bin's native full graphic (paper inside) actually shows now, alongside the count badge: the full/empty artwork is resolved the way Explorer resolves it (the DefaultIcon full/empty values, then the shell stock icons), instead of a shell path that silently fell back to the empty-bin icon for both states; the icon cache key changed so the stale empty PNG cached by the earlier build is not served for a full bin.
 - **v1.1.0 patched again 2026-12-19** — the Recycle Bin shows when it has stuff in it: the shell's full/empty icon variant plus an item-count badge (hidden when empty), queried at most every 5 seconds and refreshed right after Empty, so idle CPU stays where it was.
 - **v1.1.0 patched again 2026-12-19** — new-user defaults now match my full setup from my exported backup: fully opaque black bars and title bars, 72px title bars, 56px icons on the three starter bars, Homestead widgets on, and rules routing documents/images/media/downloads to Files & Documents (personal icon paths not included; existing installs keep their settings).
 - **v1.1.0 patched again 2026-12-19** — the title-bar lock icon is a neutral color now instead of the purple accent, so it sits well on any wallpaper; locked vs unlocked reads from fill and opacity (solid white lock vs dim open outline), not hue.
