@@ -942,6 +942,14 @@ impl Host {
 
     fn settings_action(&mut self, v: &Value) {
         match v["name"].as_str().unwrap_or("") {
+            "openDiagnostics" => {
+                let path = model::config_dir().join("diagnostics.log");
+                if !path.exists() {
+                    let _ = std::fs::create_dir_all(model::config_dir());
+                    let _ = std::fs::write(&path, "No diagnostics yet.\n");
+                }
+                win::open_path(&path);
+            }
             "importLatest" => {
                 let notes = import::apply_import(&mut self.cfg,
                     import::import_latest_backup());

@@ -913,6 +913,112 @@ class _ItemsPainter extends CustomPainter {
       maxOffset != old.maxOffset;
 }
 
+
+// ---------------------------------------------------------------------------
+// Diagnostics log: frame build/raster times per interaction, so
+// smoothness claims come with numbers. Lightweight: timings are
+// collected in memory only while an interaction runs, aggregated,
+// and appended as one line to diagnostics.log in the config dir
+// (Settings > About can open/copy it). Idle pickets log nothing.
+// ---------------------------------------------------------------------------
+
+String diagnosticsLogPath() {
+  final appData = Platform.environment['APPDATA'];
+  if (appData != null && appData.isNotEmpty) {
+    return '$appData\\Picket\\diagnostics.log';
+  }
+  return '${Directory.systemTemp.path}\\picket-diagnostics.log';
+}
+
+final List<String> _diagPending = <String>[];
+Timer? _diagFlushTimer;
+
+void diagLog(String line) {
+  _diagPending.add(line);
+  _diagFlushTimer ??= Timer(const Duration(milliseconds: 500), () {
+    _diagFlushTimer = null;
+    final lines = List<String>.of(_diagPending);
+    _diagPending.clear();
+    unawaited(() async {
+      try {
+        final file = File(diagnosticsLogPath());
+        await file.parent.create(recursive: true);
+        if (await file.exists() && await file.length() > 1000000) {
+          await file.writeAsString(''); // rotate: keep it shareable
+        }
+        await file.writeAsString('${lines.join('\n')}\n',
+            mode: FileMode.append);
+      } catch (_) {}
+    }());
+  });
+}
+
+class DiagSession {
+  DiagSession(this.picketName);
+
+  final String Function() picketName;
+  String? _kind;
+  DateTime? _start;
+  final List<FrameTiming> _frames = <FrameTiming>[];
+
+  bool get active => _kind != null;
+
+  void begin(String kind) {
+    if (_kind == kind) return;
+    end();
+    _kind = kind;
+    _start = DateTime.now();
+    _frames.clear();
+  }
+
+  void addTimings(List<FrameTiming> timings) {
+    if (_kind == null) return;
+    _frames.addAll(timings);
+    if (_frames.length > 4000) {
+      _frames.removeRange(0, _frames.length - 4000);
+    }
+  }
+
+  void event(String kind, [String detail = '']) {
+    diagLog('${DateTime.now().toIso8601String()} '
+        'picket="${picketName()}" event=$kind'
+        '${detail.isEmpty ? '' : ' $detail'}');
+  }
+
+  static String _stats(List<double> values) {
+    if (values.isEmpty) return 'avg=0 p95=0 max=0';
+    final sorted = List<double>.of(values)..sort();
+    final avg = values.reduce((a, b) => a + b) / values.length;
+    final p95 = sorted[((sorted.length - 1) * 0.95).round()];
+    String f(double v) => v.toStringAsFixed(2);
+    return 'avg=${f(avg)} p95=${f(p95)} max=${f(sorted.last)}';
+  }
+
+  void end() {
+    final kind = _kind;
+    final start = _start;
+    if (kind == null || start == null) return;
+    _kind = null;
+    _start = null;
+    final durMs = DateTime.now().difference(start).inMilliseconds;
+    final frames = List<FrameTiming>.of(_frames);
+    _frames.clear();
+    double ms(Duration d) => d.inMicroseconds / 1000;
+    final build = frames.map((t) => ms(t.buildDuration)).toList();
+    final raster = frames.map((t) => ms(t.rasterDuration)).toList();
+    final total = frames.map((t) => ms(t.totalSpan)).toList();
+    final dropped = total.where((t) => t > 9).length;
+    final jank = total.where((t) => t > 16.7).length;
+    final fps = durMs > 0 ? frames.length * 1000 / durMs : 0;
+    diagLog('${start.toIso8601String()} picket="${picketName()}" '
+        'kind=$kind dur=${durMs}ms frames=${frames.length} '
+        'fps=${fps.toStringAsFixed(0)} '
+        'buildMs[${_stats(build)}] rasterMs[${_stats(raster)}] '
+        'totalMs[${_stats(total)}] '
+        'dropped(>9ms)=$dropped jank(>16.7ms)=$jank');
+  }
+}
+
 class PicketPage extends StatefulWidget {
   const PicketPage({super.key, required this.host, required this.state});
 
@@ -969,6 +1075,8 @@ class _PicketPageState extends State<PicketPage>
   // monitor's max refresh — 165 Hz on the main display, no 60 fps
   // cap anywhere in the runner or Dart side.
   WheelChase? _chase;
+  late final DiagSession _diag =
+      DiagSession(() => asString(_fence['title'], 'Picket'));
   Ticker? _chaseTicker;
   String _precachedIcons = '';
   Duration? _lastChaseTick;
@@ -1020,6 +1128,7 @@ class _PicketPageState extends State<PicketPage>
   void initState() {
     super.initState();
     _chaseTicker = createTicker(_chaseTick);
+    SchedulerBinding.instance.addTimingsCallback(_diag.addTimings);
     _heightAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
@@ -1049,6 +1158,8 @@ class _PicketPageState extends State<PicketPage>
     _collapseTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
+    SchedulerBinding.instance.removeTimingsCallback(_diag.addTimings);
+    _diag.end();
     _chaseTicker?.dispose();
     _heightAnim?.dispose();
     _selected.dispose();
@@ -1103,8 +1214,13 @@ class _PicketPageState extends State<PicketPage>
           });
         }
       case 'snap':
-        if (mounted) setState(() => _snapSides = asInt(args['sides'], 0));
+        final sides = asInt(args['sides'], 0);
+        if (sides != _snapSides) {
+          _diag.event('snap', 'sides=$sides');
+        }
+        if (mounted) setState(() => _snapSides = sides);
       case 'settle':
+        _diag.event('snap-settle', 'sides=${asInt(args['sides'], 0)}');
         if (!mounted) return null;
         setState(() {
           // Drag glow ends at release; only the settle flash
@@ -1226,6 +1342,7 @@ class _PicketPageState extends State<PicketPage>
       });
     }
     _revealAnimating = true;
+    _diag.begin(expand ? 'expand' : 'collapse');
     _heightTween = Tween<double>(
       begin: expand ? kTitlebarHeight : _fullHeight,
       end: expand ? _fullHeight : kTitlebarHeight,
@@ -1244,6 +1361,7 @@ class _PicketPageState extends State<PicketPage>
       return;
     }
     _revealAnimating = false;
+    _diag.end();
     if (_expanded) {
       nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
       _knownH = _fullHeight;
@@ -1278,6 +1396,7 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _onHoverEnter() {
+    _diag.event('hover-enter');
     _collapseTimer?.cancel();
     if (!_hover) setState(() => _hover = true);
     if (_rolled && _rollupEnabled && !_hoverExpanded) {
@@ -1287,6 +1406,7 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _onHoverExit() {
+    _diag.event('hover-exit');
     if (_hover) setState(() => _hover = false);
     _scheduleCollapse();
   }
@@ -1677,6 +1797,8 @@ class _PicketPageState extends State<PicketPage>
     }
     _ptrIndex = _indexAt(e.localPosition, items);
     if (_ptrIndex >= 0) {
+      _diag.event(
+          'click', 'item="${asString(items[_ptrIndex]['name'])}"');
       _itemTapDown(asString(items[_ptrIndex]['path']));
     }
   }
@@ -1698,6 +1820,7 @@ class _PicketPageState extends State<PicketPage>
         if (delta.distance > 12) {
           if (delta.dy.abs() >= delta.dx.abs()) {
             _ptrScrolling = true;
+            _diag.begin('touch-scroll');
           } else if (_ptrIndex >= 0) {
             _ptrDraggingIcon = true;
           }
@@ -1719,6 +1842,8 @@ class _PicketPageState extends State<PicketPage>
   void _onItemsUp(PointerUpEvent e, List<Json> items) {
     if (e.pointer != _ptrId) return;
     if (_ptrDraggingIcon && _ptrIndex >= 0) {
+      _diag.event('drag-icon-end',
+          'item="${asString(items[_ptrIndex]['name'])}"');
       final fenceX = _knownX ?? asDouble(_fence['x'], 0);
       final fenceY = _knownY ?? asDouble(_fence['y'], 0);
       _send(<String, dynamic>{
@@ -1728,6 +1853,7 @@ class _PicketPageState extends State<PicketPage>
         'cursorY': fenceY + e.position.dy,
       });
     } else if (_ptrScrolling) {
+      _diag.end();
       // Fling: finger velocity carries into the spring.
       final vel =
           _velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0;
@@ -1758,6 +1884,7 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _startChase() {
+    _diag.begin('scroll');
     if (_chaseTicker != null && !_chaseTicker!.isActive) {
       _lastChaseTick = null;
       unawaited(_chaseTicker!.start());
@@ -1765,6 +1892,7 @@ class _PicketPageState extends State<PicketPage>
   }
 
   void _stopChase() {
+    if (_diag.active && !_ptrScrolling) _diag.end();
     _chase = null;
     _lastChaseTick = null;
     _chaseTicker?.stop();
@@ -2601,6 +2729,16 @@ class _SettingsPageState extends State<SettingsPage> {
   /// Capture every settings section to Downloads with stable names
   /// (picket-settings-welcome.png, -personalization.png, ...),
   /// then return to the section the user was on.
+  Future<void> _copyDiagnostics() async {
+    try {
+      final text = await File(diagnosticsLogPath()).readAsString();
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {
+      await Clipboard.setData(
+          const ClipboardData(text: 'No diagnostics log yet.'));
+    }
+  }
+
   Future<void> _screenshotAll() async {
     final original = _tab;
     for (var i = 0; i < kSettingsTabs.length; i++) {
@@ -3456,6 +3594,12 @@ class _SettingsPageState extends State<SettingsPage> {
             _button('Capture all sections',
                 () => unawaited(_screenshotAll()),
                 icon: Icons.photo_library_outlined),
+            _button('Open diagnostics log',
+                () => _action('openDiagnostics'),
+                icon: Icons.article_outlined),
+            _button('Copy diagnostics log',
+                () => unawaited(_copyDiagnostics()),
+                icon: Icons.copy_outlined),
           ],
         ),
       ]),
