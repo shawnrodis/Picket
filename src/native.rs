@@ -108,6 +108,58 @@ pub fn snap_target(x: f32, y: f32, w: f32, h: f32,
     ((nx, ny), sx | sy)
 }
 
+
+/// Magnetic resistance at interior monitor boundaries: a
+/// picket dragged toward the next monitor sticks to the
+/// current screen's edge (top-right corner included, via the
+/// y snap) and only slides across once pushed ~80 px past
+/// the boundary. Symmetric coming back. Outer virtual edges
+/// are clamp_to_virtual's job, not this.
+pub fn boundary_resistance(x: f32, y: f32, w: f32, h: f32,
+                           areas: &[(f32, f32, f32, f32)])
+    -> ((f32, f32), u8) {
+    const NEAR: f32 = 28.0;  // approach snap, matches snap_target
+    const PUSH: f32 = 80.0;  // push-through distance past boundary
+    let (mut nx, mut ny, mut sides) = (x, y, 0u8);
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    for a in areas {
+        for b in areas {
+            // Vertical boundary: a's right edge, b beyond it,
+            // with vertical overlap the picket centre is in.
+            let bx = a.0 + a.2;
+            if (b.0 - bx).abs() <= 1.0 {
+                let (oy0, oy1) = (a.1.max(b.1),
+                                  (a.1 + a.3).min(b.1 + b.3));
+                if cy >= oy0 && cy <= oy1 {
+                    if cx < bx && x >= bx - w - NEAR
+                        && x <= bx - w + PUSH {
+                        nx = bx - w; sides |= 4;
+                    } else if cx > bx && x >= bx - PUSH
+                        && x <= bx + NEAR {
+                        nx = bx; sides |= 1;
+                    }
+                }
+            }
+            // Horizontal boundary: a's bottom, b below it.
+            let by = a.1 + a.3;
+            if (b.1 - by).abs() <= 1.0 {
+                let (ox0, ox1) = (a.0.max(b.0),
+                                  (a.0 + a.2).min(b.0 + b.2));
+                if cx >= ox0 && cx <= ox1 {
+                    if cy < by && y >= by - h - NEAR
+                        && y <= by - h + PUSH {
+                        ny = by - h; sides |= 8;
+                    } else if cy > by && y >= by - PUSH
+                        && y <= by + NEAR {
+                        ny = by; sides |= 2;
+                    }
+                }
+            }
+        }
+    }
+    ((nx, ny), sides)
+}
+
 /// Bounding box of all monitor work areas (virtual desktop).
 /// Coordinates may be negative (monitor left of / above the
 /// primary, e.g. a portrait secondary).
@@ -324,6 +376,33 @@ mod tests {
         // Far below both: nearest work area (portrait) wins.
         assert_eq!(recover_position(100.0, 9000.0, 520.0, 34.0, &right),
                    (2560.0, 2478.0));
+    }
+
+    #[test]
+    fn boundary_resistance_sticks_then_pushes_through() {
+        let right = [(0.0, 0.0, 2560.0, 1392.0),
+                     (2560.0, 0.0, 1440.0, 2512.0)];
+        // Dragging right: right edge sticks at 2560 (x=2040)
+        // even 60 px past, releases after 80 px push.
+        assert_eq!(boundary_resistance(2100.0, 0.0, 520.0, 34.0, &right),
+                   ((2040.0, 0.0), 4));
+        assert_eq!(boundary_resistance(2150.0, 0.0, 520.0, 34.0, &right).0,
+                   (2150.0, 0.0));
+        // Coming back left: left edge sticks at 2560.
+        assert_eq!(boundary_resistance(2500.0, 0.0, 520.0, 34.0, &right),
+                   ((2560.0, 0.0), 1));
+        assert_eq!(boundary_resistance(2450.0, 0.0, 520.0, 34.0, &right).0,
+                   (2450.0, 0.0));
+        // Portrait on the left (negative coords), boundary x=0.
+        let left = [(-1440.0, 0.0, 1440.0, 2512.0),
+                    (0.0, 0.0, 2560.0, 1392.0)];
+        assert_eq!(boundary_resistance(-60.0, 0.0, 520.0, 34.0, &left),
+                   ((0.0, 0.0), 1));
+        assert_eq!(boundary_resistance(-100.0, 0.0, 520.0, 34.0, &left).0,
+                   (-100.0, 0.0));
+        // No interior boundary on a single monitor.
+        assert_eq!(boundary_resistance(2100.0, 0.0, 520.0, 34.0,
+                   &[(0.0, 0.0, 2560.0, 1392.0)]).0, (2100.0, 0.0));
     }
 
     #[test]
@@ -1387,6 +1466,11 @@ mod imp {
                     let ((sx, sy), s) = snap_target(nx, ny, ww, hh,
                         &w.areas, &others);
                     nx = sx; ny = sy; sides = s;
+                    // Stick at monitor boundaries; push
+                    // through with continued drag.
+                    let ((bx, by), bs) = boundary_resistance(
+                        nx, ny, ww, hh, &w.areas);
+                    nx = bx; ny = by; sides |= bs;
                 }
                 let (cx, cy) = clamp_to_virtual(nx, ny, ww, hh, &w.areas);
                 if cx != nx { sides |= if cx > nx { 1 } else { 4 }; }
