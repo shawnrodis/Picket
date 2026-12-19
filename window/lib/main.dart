@@ -12,6 +12,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 typedef Json = Map<String, dynamic>;
@@ -471,7 +472,8 @@ class PicketPage extends StatefulWidget {
   State<PicketPage> createState() => _PicketPageState();
 }
 
-class _PicketPageState extends State<PicketPage> {
+class _PicketPageState extends State<PicketPage>
+    with SingleTickerProviderStateMixin {
   final ScrollController _scroll = ScrollController();
   final FocusNode _focus = FocusNode();
   final TextEditingController _filter = TextEditingController();
@@ -483,8 +485,22 @@ class _PicketPageState extends State<PicketPage> {
   Timer? _filterTimer;
   Timer? _settleTimer;
 
-  String? _selectedPath;
+  // Selection is a notifier so selecting an icon rebuilds only the
+  // two affected cells, not the whole grid.
+  final ValueNotifier<String?> _selected = ValueNotifier<String?>(null);
+  String? get _selectedPath => _selected.value;
+  set _selectedPath(String? v) => _selected.value = v;
+
+  // Wheel target-chase (the egui version's feel): wheel ticks move a
+  // target, displayed offset chases it with a 55 ms exponential time
+  // constant. The Ticker is driven by the engine's vsync (DWM), so
+  // frames pace at the monitor's max refresh — 165 Hz on the main
+  // display, no 60 fps cap anywhere in the runner or Dart side.
+  // Restarting animateTo per tick was the stutter, worst on
+  // high-res wheels.
   double? _wheelTarget;
+  Ticker? _chaseTicker;
+  Duration? _lastChaseTick;
   double _gridWidth = 0;
 
   int _snapSides = 0;
@@ -523,6 +539,7 @@ class _PicketPageState extends State<PicketPage> {
   @override
   void initState() {
     super.initState();
+    _chaseTicker = createTicker(_chaseTick);
     kWindowChannel.setMethodCallHandler(_onNativeCall);
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncFromState());
   }
@@ -542,6 +559,8 @@ class _PicketPageState extends State<PicketPage> {
     _collapseTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
+    _chaseTicker?.dispose();
+    _selected.dispose();
     _scroll.dispose();
     _focus.dispose();
     _filter.dispose();
@@ -958,17 +977,25 @@ class _PicketPageState extends State<PicketPage> {
               : const Color.fromRGBO(190, 190, 205, 1),
         );
     if (iconPath.isEmpty) return fallback();
+    // Decode at display size x DPR, not native icon size, and keep
+    // the old frame while a new icon loads: no decode jank mid-scroll.
+    final dpr = ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+    final decode = math.max(1, (size * dpr).round());
     return Image.file(
       File(iconPath),
       width: size,
       height: size,
       fit: BoxFit.contain,
+      cacheWidth: decode,
+      cacheHeight: decode,
+      filterQuality: FilterQuality.medium,
+      gaplessPlayback: true,
       errorBuilder: (BuildContext c, Object e, StackTrace? s) => fallback(),
     );
   }
 
   void _select(String path) {
-    setState(() => _selectedPath = path);
+    _selectedPath = path; // notifier: only affected cells rebuild
     _focus.requestFocus();
   }
 
@@ -1022,7 +1049,14 @@ class _PicketPageState extends State<PicketPage> {
 
   Widget _itemCell(Json item) {
     final path = asString(item['path']);
-    final selected = path == _selectedPath;
+    return ValueListenableBuilder<String?>(
+      valueListenable: _selected,
+      builder: (BuildContext c, String? sel, Widget? _) =>
+          RepaintBoundary(child: _itemCellBody(item, path, sel == path)),
+    );
+  }
+
+  Widget _itemCellBody(Json item, String path, bool selected) {
     final cell = Container(
       margin: const EdgeInsets.all(2),
       padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
@@ -1070,7 +1104,14 @@ class _PicketPageState extends State<PicketPage> {
 
   Widget _itemRow(Json item) {
     final path = asString(item['path']);
-    final selected = path == _selectedPath;
+    return ValueListenableBuilder<String?>(
+      valueListenable: _selected,
+      builder: (BuildContext c, String? sel, Widget? _) =>
+          RepaintBoundary(child: _itemRowBody(item, path, sel == path)),
+    );
+  }
+
+  Widget _itemRowBody(Json item, String path, bool selected) {
     final iconSize = (_iconSize * 0.6).clamp(18, 36).toDouble();
     final row = Container(
       height: _rowHeight,
@@ -1107,11 +1148,50 @@ class _PicketPageState extends State<PicketPage> {
     );
   }
 
+  void _chaseTick(Duration elapsed) {
+    if (!_scroll.hasClients || _wheelTarget == null) {
+      _stopChase();
+      return;
+    }
+    final position = _scroll.position;
+    final target = _wheelTarget!
+        .clamp(position.minScrollExtent, position.maxScrollExtent)
+        .toDouble();
+    _wheelTarget = target;
+    final last = _lastChaseTick;
+    _lastChaseTick = elapsed;
+    // First tick after (re)start: assume one 165 Hz frame.
+    final dt = last == null
+        ? 1 / 165
+        : ((elapsed - last).inMicroseconds / 1e6).clamp(1 / 480, 0.05);
+    final diff = target - position.pixels;
+    if (diff.abs() < 0.5) {
+      position.jumpTo(target);
+      _stopChase();
+      return;
+    }
+    final alpha = 1 - math.exp(-dt / 0.055);
+    position.jumpTo(position.pixels + diff * alpha);
+  }
+
+  void _startChase() {
+    if (_chaseTicker != null && !_chaseTicker!.isActive) {
+      _lastChaseTick = null;
+      unawaited(_chaseTicker!.start());
+    }
+  }
+
+  void _stopChase() {
+    _wheelTarget = null;
+    _lastChaseTick = null;
+    _chaseTicker?.stop();
+  }
+
   void _onPointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent || !_scroll.hasClients) return;
-    // Claim the wheel event so the Scrollable does not also scroll; we
-    // animate toward an accumulated target for smooth wheel scrolling.
-    // Touch drag / fling still goes through the Scrollable's own physics.
+    // Claim the wheel event so the Scrollable does not also scroll.
+    // High-res wheels send many small deltas: accumulate them into
+    // the target as-is, never round or restart an animation.
     GestureBinding.instance.pointerSignalResolver.register(event, (e) {
       if (e is! PointerScrollEvent || !_scroll.hasClients) return;
       final position = _scroll.position;
@@ -1119,15 +1199,7 @@ class _PicketPageState extends State<PicketPage> {
       _wheelTarget = (base + e.scrollDelta.dy)
           .clamp(position.minScrollExtent, position.maxScrollExtent)
           .toDouble();
-      unawaited(
-        _scroll
-            .animateTo(
-              _wheelTarget!,
-              duration: const Duration(milliseconds: 180),
-              curve: Curves.easeOutCubic,
-            )
-            .whenComplete(() => _wheelTarget = null),
-      );
+      _startChase();
     });
   }
 
@@ -1146,12 +1218,8 @@ class _PicketPageState extends State<PicketPage> {
     target = (target - _cellHeight)
         .clamp(position.minScrollExtent, position.maxScrollExtent)
         .toDouble();
-    _wheelTarget = null;
-    unawaited(_scroll.animateTo(
-      target,
-      duration: const Duration(milliseconds: 160),
-      curve: Curves.easeOutCubic,
-    ));
+    _wheelTarget = target;
+    _startChase();
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
@@ -1225,9 +1293,11 @@ class _PicketPageState extends State<PicketPage> {
     } else if (listView) {
       scrollable = ListView.builder(
         controller: _scroll,
-        physics: const BouncingScrollPhysics(
+        physics: const ClampingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics(),
         ),
+        cacheExtent: 800,
+        addAutomaticKeepAlives: false,
         padding: const EdgeInsets.all(6),
         itemCount: items.length,
         itemExtent: _rowHeight,
@@ -1239,9 +1309,11 @@ class _PicketPageState extends State<PicketPage> {
           _gridWidth = constraints.maxWidth - 12;
           return GridView.builder(
             controller: _scroll,
-            physics: const BouncingScrollPhysics(
+            physics: const ClampingScrollPhysics(
               parent: AlwaysScrollableScrollPhysics(),
             ),
+            cacheExtent: 800,
+            addAutomaticKeepAlives: false,
             padding: const EdgeInsets.all(6),
             gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
               maxCrossAxisExtent: _cellWidth,
@@ -1258,6 +1330,12 @@ class _PicketPageState extends State<PicketPage> {
     if (items.isEmpty) return scrollable;
     return Listener(
       onPointerSignal: _onPointerSignal,
+      onPointerDown: (PointerDownEvent e) {
+        if (e.kind == PointerDeviceKind.touch ||
+            e.kind == PointerDeviceKind.mouse) {
+          _stopChase();
+        }
+      },
       child: Scrollbar(
         controller: _scroll,
         thumbVisibility: !hideScrollbars || _hover,
