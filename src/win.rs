@@ -631,6 +631,28 @@ pub fn primary_work_area() -> (f32, f32, f32, f32) {
     (0.0, 0.0, 1920.0, 1080.0)
 }
 
+/// Display scale (1.0 = 96 dpi) of the monitor containing a
+/// physical-pixel point. Titlebar height is 34 logical px, so a
+/// rolled picket is 34 * scale physical px tall (68 at 200%).
+pub fn dpi_scale_at(x: f32, y: f32) -> f32 {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        let mon = MonitorFromPoint(
+            POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok()
+            && dx > 0 {
+            return dx as f32 / 96.0;
+        }
+        1.0
+    }
+    #[cfg(not(windows))]
+    { let _ = (x, y); 1.0 }
+}
+
 pub fn screen_size() -> (i32, i32) {
     #[cfg(windows)]
     unsafe {

@@ -294,6 +294,23 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn rolled_neighbours_do_not_push_down() {
+        // Parsec 200% case: Programs/Files rolled across the top
+        // (68px titlebars), Folders dropped at the top-right
+        // corner. With visible heights it stays at y=0; reserving
+        // expanded heights (857) seated it at y=857 instead.
+        let areas = [(0.0, 0.0, 2560.0, 1344.0)];
+        let others = [(0.0, 0.0, 1024.0, 68.0), (1024.0, 0.0, 768.0, 68.0)];
+        let (x, y, w, h) =
+            resolve_overlap_fit(1792.0, 0.0, 768.0, 68.0, &areas, &others);
+        assert_eq!((x, y, w, h), (1792.0, 0.0, 768.0, 68.0));
+        // Expanded neighbours still block: no overlap, ever.
+        let others = [(0.0, 0.0, 1024.0, 857.0), (1024.0, 0.0, 900.0, 857.0)];
+        let (x, y, w, h) =
+            resolve_overlap_fit(1792.0, 0.0, 768.0, 68.0, &areas, &others);
+        assert!(y >= 857.0 || x + w <= 1024.0, "seated {x},{y} {w}x{h}");
+    }
+    #[test]
     fn snap_edges_and_neighbors() {
         assert_eq!(snap_pos(8.0, 5.0, 300.0, 34.0, 2560.0, 1440.0, &[]), (0.0, 0.0));
         assert_eq!(snap_pos(2255.0, 1400.0, 300.0, 34.0, 2560.0, 1440.0, &[]),

@@ -19,7 +19,7 @@ typedef Json = Map<String, dynamic>;
 
 const Color kAccent = Color.fromRGBO(124, 92, 255, 1);
 const MethodChannel kWindowChannel = MethodChannel('picket/window');
-const double kTitlebarHeight = 34;
+const double kTitlebarHeight = 34; // logical px (widget height)
 
 // ---------------------------------------------------------------------------
 // JSON helpers (host state is untyped; never trust a field's presence/type)
@@ -1077,6 +1077,8 @@ class _PicketPageState extends State<PicketPage>
   Timer? _collapseTimer;
   Timer? _filterTimer;
   Timer? _settleTimer;
+  Timer? _diagEndTimer;
+  bool _revealSawAnimating = false;
 
   // Selection is a notifier so selecting an icon rebuilds only the
   // two affected cells, not the whole grid.
@@ -1135,7 +1137,15 @@ class _PicketPageState extends State<PicketPage>
   bool get _displayExpanded =>
       _expanded || (_heightAnim?.isAnimating ?? false);
   double get _fullHeight => asDouble(_fence['h'], 300);
-  double get _targetHeight => _expanded ? _fullHeight : kTitlebarHeight;
+  // Window geometry is physical px; the titlebar widget is
+  // kTitlebarHeight logical px, so a rolled window must be
+  // kTitlebarHeight * dpr physical px tall. Passing 34 physical
+  // at 200% DPI gave a 17-logical-px window and clipped/sunk
+  // title text.
+  double get _dpr =>
+      ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+  double get _titlebarPhysical => kTitlebarHeight * _dpr;
+  double get _targetHeight => _expanded ? _fullHeight : _titlebarPhysical;
 
   void _send(Json event) => widget.host.send(event);
 
@@ -1179,6 +1189,7 @@ class _PicketPageState extends State<PicketPage>
   @override
   void dispose() {
     _collapseTimer?.cancel();
+    _diagEndTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
     SchedulerBinding.instance.removeTimingsCallback(_diag.addTimings);
@@ -1361,14 +1372,16 @@ class _PicketPageState extends State<PicketPage>
         'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': _fullHeight,
       });
       nativeCall('setRevealHeight', <String, dynamic>{
-        'h': kTitlebarHeight,
+        'h': _titlebarPhysical,
       });
     }
     _revealAnimating = true;
+    _revealSawAnimating = false;
+    _diagEndTimer?.cancel();
     _diag.begin(expand ? 'expand' : 'collapse');
     _heightTween = Tween<double>(
-      begin: expand ? kTitlebarHeight : _fullHeight,
-      end: expand ? _fullHeight : kTitlebarHeight,
+      begin: expand ? _titlebarPhysical : _fullHeight,
+      end: expand ? _fullHeight : _titlebarPhysical,
     ).animate(
       CurvedAnimation(parent: _heightAnim!, curve: Curves.easeOutCubic),
     );
@@ -1378,23 +1391,31 @@ class _PicketPageState extends State<PicketPage>
   void _heightAnimTick() {
     final h = _heightTween?.value;
     if (h == null) return;
-    final done = !(_heightAnim?.isAnimating ?? false);
+    if (_heightAnim?.isAnimating ?? false) _revealSawAnimating = true;
+    // forward(from: 0) notifies listeners synchronously before the
+    // ticker starts; treating that first tick as "done" ended the
+    // diag session instantly (frames=0 dur=0 in the log).
+    final done = _revealSawAnimating &&
+        !(_heightAnim?.isAnimating ?? false);
     if (!done) {
       nativeCall('setRevealHeight', <String, dynamic>{'h': h});
       return;
     }
     _revealAnimating = false;
-    _diag.end();
+    // Frame timings are delivered after the frame; give the last
+    // ones a moment to land before closing the session.
+    _diagEndTimer?.cancel();
+    _diagEndTimer = Timer(const Duration(milliseconds: 150), _diag.end);
     if (_expanded) {
       nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
       _knownH = _fullHeight;
     } else {
-      _knownH = kTitlebarHeight;
+      _knownH = _titlebarPhysical;
       nativeCall('setGeometry', <String, dynamic>{
         'x': _knownX ?? asDouble(_fence['x'], 0),
         'y': _knownY ?? asDouble(_fence['y'], 0),
         'w': _knownW ?? asDouble(_fence['w'], 400),
-        'h': kTitlebarHeight,
+        'h': _titlebarPhysical,
       });
       nativeCall('setRevealHeight', <String, dynamic>{'h': 0});
     }

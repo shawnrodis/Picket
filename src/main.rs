@@ -22,7 +22,22 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const TITLEBAR_H: f32 = 34.0;
+const TITLEBAR_H: f32 = 34.0; // logical px; physical = * dpi scale
+
+/// Height a picket actually occupies on screen right now.
+/// Rolled pickets are just their titlebar; reserving the full
+/// expanded height for them made the overlap enforcer shove
+/// neighbours hundreds of px down (Folders seated y=857 after a
+/// top-corner snap at y=0) while the runner's live snap, which
+/// sees real window rects, had seated it at the top. Both sides
+/// now agree on the visible footprint.
+fn visible_h(f: &Fence) -> f32 {
+    if f.rolled_up {
+        TITLEBAR_H * win::dpi_scale_at(f.x + f.w / 2.0, f.y + 1.0)
+    } else {
+        f.h
+    }
+}
 
 struct ChildWin {
     proc: std::process::Child,
@@ -862,11 +877,15 @@ impl Host {
                 .filter(|(page, ..)| *page == f.page)
                 .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
                 .collect();
-            let (rx, ry) = geom::recover_position(f.x, f.y, f.w, f.h, &areas);
+            let vh = visible_h(f);
+            let (rx, ry) = geom::recover_position(f.x, f.y, f.w, vh, &areas);
             let (nx, ny, nw, nh) =
-                geom::resolve_overlap_fit(rx, ry, f.w, f.h, &areas, &others);
-            f.x = nx; f.y = ny; f.w = nw; f.h = nh;
-            placed.push((f.page, f.x, f.y, f.w, f.h));
+                geom::resolve_overlap_fit(rx, ry, f.w, vh, &areas, &others);
+            f.x = nx; f.y = ny; f.w = nw;
+            // nh is the visible height; a rolled picket keeps its
+            // stored expanded height for when it opens.
+            if !f.rolled_up { f.h = nh; }
+            placed.push((f.page, f.x, f.y, f.w, nh));
         }
     }
 
@@ -876,7 +895,12 @@ impl Host {
         if fence.locked || self.cfg.lock_all { return; }
         let w = w.max(220.0);
         let h = model::expanded_height(h);
-        let vh = h; // reserved footprint, expand-safe
+        // Visible footprint: a rolled picket dragged by its
+        // titlebar seats as a titlebar, not as its full expanded
+        // height (see visible_h).
+        let vh = if fence.rolled_up {
+            TITLEBAR_H * win::dpi_scale_at(x + w / 2.0, y + 1.0)
+        } else { h };
         // Dropped onto another picket's titlebar: combine as tabs.
         let (cx, cy) = (x + w / 2.0, y + TITLEBAR_H / 2.0);
         let combine_dst = self.cfg.fences.iter()
@@ -906,12 +930,16 @@ impl Host {
         let areas = win::work_areas();
         let others: Vec<(f32, f32, f32, f32)> = self.cfg.fences.iter()
             .filter(|o| o.id != id && o.page == fence.page)
-            .map(|o| (o.x, o.y, o.w, o.h))
+            .map(|o| (o.x, o.y, o.w, visible_h(o)))
             .collect();
         let (rx, ry) = geom::recover_position(x, y, w, vh, &areas);
         let (nx, ny, nw, nh) =
             geom::resolve_overlap_fit(rx, ry, w, vh, &areas, &others);
-        self.with_fence(id, |f| { f.x = nx; f.y = ny; f.w = nw; f.h = nh; });
+        // Stored height stays the expanded height; nh is only the
+        // visible (possibly titlebar-only) seated height, unless
+        // an expanded picket had to shrink to fit.
+        let stored_h = if fence.rolled_up { h } else { nh };
+        self.with_fence(id, |f| { f.x = nx; f.y = ny; f.w = nw; f.h = stored_h; });
         self.diag_log(format!(
             "geometry {} drop=({x:.0},{y:.0},{w:.0}x{h:.0}) seated=({nx:.0},{ny:.0},{nw:.0}x{nh:.0}) areas={areas:?} others={others:?}",
             fence.title));
