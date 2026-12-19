@@ -749,7 +749,7 @@ void FlutterWindow::SendGeometry() {
       std::make_unique<flutter::EncodableValue>(std::move(arguments)));
 }
 
-void FlutterWindow::SendSnap(int sides) {
+void FlutterWindow::SendSnap(int sides, const RECT& rect) {
   snapped_sides_ = sides;
   last_sent_snap_ = sides;
   if (!channel_) {
@@ -758,18 +758,40 @@ void FlutterWindow::SendSnap(int sides) {
   flutter::EncodableMap arguments;
   arguments[flutter::EncodableValue(std::string("sides"))] =
       flutter::EncodableValue(static_cast<int32_t>(sides));
+  arguments[flutter::EncodableValue(std::string("x"))] =
+      flutter::EncodableValue(static_cast<double>(rect.left));
+  arguments[flutter::EncodableValue(std::string("y"))] =
+      flutter::EncodableValue(static_cast<double>(rect.top));
+  arguments[flutter::EncodableValue(std::string("w"))] =
+      flutter::EncodableValue(static_cast<double>(RectWidth(rect)));
+  arguments[flutter::EncodableValue(std::string("h"))] =
+      flutter::EncodableValue(static_cast<double>(RectHeight(rect)));
+  arguments[flutter::EncodableValue(std::string("dpi"))] =
+      flutter::EncodableValue(static_cast<int32_t>(
+          GetHandle() ? ::GetDpiForWindow(GetHandle()) : 0));
   channel_->InvokeMethod(
       "snap",
       std::make_unique<flutter::EncodableValue>(std::move(arguments)));
 }
 
-void FlutterWindow::SendSettle(int sides) {
+void FlutterWindow::SendSettle(int sides, const RECT& rect) {
   if (!channel_) {
     return;
   }
   flutter::EncodableMap arguments;
   arguments[flutter::EncodableValue(std::string("sides"))] =
       flutter::EncodableValue(static_cast<int32_t>(sides));
+  arguments[flutter::EncodableValue(std::string("x"))] =
+      flutter::EncodableValue(static_cast<double>(rect.left));
+  arguments[flutter::EncodableValue(std::string("y"))] =
+      flutter::EncodableValue(static_cast<double>(rect.top));
+  arguments[flutter::EncodableValue(std::string("w"))] =
+      flutter::EncodableValue(static_cast<double>(RectWidth(rect)));
+  arguments[flutter::EncodableValue(std::string("h"))] =
+      flutter::EncodableValue(static_cast<double>(RectHeight(rect)));
+  arguments[flutter::EncodableValue(std::string("dpi"))] =
+      flutter::EncodableValue(static_cast<int32_t>(
+          GetHandle() ? ::GetDpiForWindow(GetHandle()) : 0));
   channel_->InvokeMethod(
       "settle",
       std::make_unique<flutter::EncodableValue>(std::move(arguments)));
@@ -915,7 +937,7 @@ void FlutterWindow::HandleMoving(RECT* rect) {
   // Glass ghost at the exact snapped size/position while dragging.
   UpdateSnapGhost(*rect, sides != 0);
   if (sides != last_sent_snap_) {
-    SendSnap(sides);
+    SendSnap(sides, *rect);
   } else {
     snapped_sides_ = sides;
   }
@@ -1046,7 +1068,7 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
     const int sides = ComputeSnappedSides(*rect);
     UpdateSnapGhost(*rect, sides != 0);
     if (sides != last_sent_snap_) {
-      SendSnap(sides);
+      SendSnap(sides, *rect);
     } else {
       snapped_sides_ = sides;
     }
@@ -1139,12 +1161,12 @@ void FlutterWindow::HandleExitSizeMove() {
 
       const int sides = ComputeSnappedSides(rect);
       if (sides != last_sent_snap_) {
-        SendSnap(sides);
+        SendSnap(sides, rect);
       } else {
         snapped_sides_ = sides;
       }
       if (sides != 0) {
-        SendSettle(sides);
+        SendSettle(sides, rect);
       }
     }
   }

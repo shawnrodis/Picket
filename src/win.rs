@@ -17,6 +17,25 @@ pub fn open_path(p: &Path) {
     let _ = p;
 }
 
+/// Per-monitor DPI awareness, matching the Flutter runner's
+/// manifest. Without this the host is DPI-unaware: Windows
+/// virtualizes its work areas/screen size at display scaling
+/// above 100% (Parsec/N100 sessions, the 175% portrait monitor)
+/// while picket windows report physical pixels, so overlap
+/// resolution seated snapped pickets in scaled coordinates --
+/// right-corner snaps landed behind the left picket.
+pub fn init_dpi() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetProcessDpiAwarenessContext(
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Taskbar jump list (right-click the taskbar button): Settings,
 /// Show/hide pickets, Quit. Tasks relaunch the host with a flag;
 /// the single-instance path forwards it to the running host.

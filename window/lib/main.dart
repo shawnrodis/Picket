@@ -1220,11 +1220,11 @@ class _PicketPageState extends State<PicketPage>
       case 'snap':
         final sides = asInt(args['sides'], 0);
         if (sides != _snapSides) {
-          _diag.event('snap', 'sides=$sides');
+          _diag.event('snap', 'sides=$sides rect=${args['x']},${args['y']} ${args['w']}x${args['h']} dpi=${args['dpi']}');
         }
         if (mounted) setState(() => _snapSides = sides);
       case 'settle':
-        _diag.event('snap-settle', 'sides=${asInt(args['sides'], 0)}');
+        _diag.event('snap-settle', 'sides=${asInt(args['sides'], 0)} rect=${args['x']},${args['y']} ${args['w']}x${args['h']} dpi=${args['dpi']}');
         if (!mounted) return null;
         setState(() {
           // Drag glow ends at release; only the settle flash

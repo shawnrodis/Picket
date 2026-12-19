@@ -73,6 +73,7 @@ fn window_exe() -> PathBuf {
 }
 
 fn main() {
+    win::init_dpi();
     // Jump-list / taskbar commands: --settings, --toggle, --quit.
     let command = std::env::args().skip(1).find_map(|a| match a.as_str() {
         "--settings" => Some("showSettings"),
@@ -820,6 +821,18 @@ impl Host {
         }
     }
 
+    fn diag_log(&self, line: String) {
+        if !self.cfg.diagnostics_enabled {
+            return;
+        }
+        use std::io::Write;
+        let path = model::config_dir().join("diagnostics.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
     /// Re-seat every picket so none overlap (per page), fully on
     /// a work area. Run after anything that can move pickets in
     /// bulk: resolution change, tab detach/merge, import.
@@ -881,6 +894,9 @@ impl Host {
         let (nx, ny, nw, nh) =
             geom::resolve_overlap_fit(rx, ry, w, vh, &areas, &others);
         self.with_fence(id, |f| { f.x = nx; f.y = ny; f.w = nw; f.h = nh; });
+        self.diag_log(format!(
+            "geometry {} drop=({x:.0},{y:.0},{w:.0}x{h:.0}) seated=({nx:.0},{ny:.0},{nw:.0}x{nh:.0}) areas={areas:?} others={others:?}",
+            fence.title));
     }
 
     fn drop_item(&mut self, src_id: u64, target: Option<u64>, path: PathBuf) {

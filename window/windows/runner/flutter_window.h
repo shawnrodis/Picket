@@ -47,8 +47,8 @@ class FlutterWindow : public Win32Window {
 
   // Native -> Dart channel events.
   void SendGeometry();
-  void SendSnap(int sides);
-  void SendSettle(int sides);
+  void SendSnap(int sides, const RECT& rect);
+  void SendSettle(int sides, const RECT& rect);
 
   // Drag/resize behaviour (picket mode unless noted).
   void HandleMoving(RECT* rect);
