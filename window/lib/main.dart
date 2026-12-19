@@ -1186,7 +1186,7 @@ class _PicketPageState extends State<PicketPage>
     SchedulerBinding.instance.addTimingsCallback(_diag.addTimings);
     _heightAnim = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 175),
     )..addListener(_heightAnimTick);
     kWindowChannel.setMethodCallHandler(_onNativeCall);
     WidgetsBinding.instance.addPostFrameCallback((_) {
