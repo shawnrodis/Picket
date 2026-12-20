@@ -2798,34 +2798,51 @@ class _PicketPageState extends State<PicketPage>
             final cam = asJson(camRaw);
             final fpsMode = asString(cam['fps_mode'], 'low');
             final template = asString(cam['template']);
-            Widget chip(String label, bool selected, VoidCallback onTap) =>
-                Padding(padding: const EdgeInsets.only(right: 6),
-                  child: ChoiceChip(
-                    label: Text(label, style: const TextStyle(fontSize: 11)),
-                    selected: selected,
-                    selectedColor: const Color(0xFF6366F1),
-                    onSelected: (_) { if (!selected) onTap(); },
-                  ));
+            // Segmented control matching Homestead: fixed label
+            // column, equal segments in one track, one height.
+            Widget segRow(String label, List<List<String>> opts,
+                String current, String key) => Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Row(children: <Widget>[
+                    SizedBox(width: 72, child: line(label, size: 12)),
+                    Expanded(child: Container(
+                      padding: const EdgeInsets.all(2),
+                      decoration: BoxDecoration(
+                          color: const Color(0xFF2A3245),
+                          borderRadius: BorderRadius.circular(8)),
+                      child: Row(children: <Widget>[
+                        for (final o in opts)
+                          Expanded(child: GestureDetector(
+                            onTap: () { if (current != o[0]) {
+                              _send(<String, dynamic>{'type': 'setCameraSetting',
+                                'id': asString(cam['id']), key: o[0]}); } },
+                            child: Container(
+                              height: 24, alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                  color: current == o[0]
+                                      ? const Color(0xFF6366F1)
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(6)),
+                              child: Text(o[1], style: TextStyle(
+                                  fontSize: 12,
+                                  color: current == o[0]
+                                      ? Colors.white : Colors.white70)),
+                            ),
+                          )),
+                      ]),
+                    )),
+                  ]),
+                );
             return Column(crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                line('📷 ${asString(cam['name'])}'),
+                line('📷 ${asString(cam['name'])}', bold: true, size: 14),
                 if (template == 'tapo1' || template == 'tapo2')
-                  Row(children: <Widget>[
-                    for (final q in const <List<String>>[
-                        ['tapo1', 'Stream 1 · HD'], ['tapo2', 'Stream 2 · SD']])
-                      chip(q[1], template == q[0], () => _send(<String, dynamic>{
-                        'type': 'setCameraSetting', 'id': asString(cam['id']),
-                        'template': q[0]})),
-                  ]),
-                Row(children: <Widget>[
-                  line('Frame rate', size: 12),
-                  const SizedBox(width: 8),
-                  for (final m in const <List<String>>[
-                      ['low', '12 fps'], ['native', 'Native']])
-                    chip(m[1], fpsMode == m[0], () => _send(<String, dynamic>{
-                      'type': 'setCameraSetting', 'id': asString(cam['id']),
-                      'fps_mode': m[0]})),
-                ]),
+                  segRow('Quality', const <List<String>>[
+                      ['tapo1', 'Stream 1 · HD'], ['tapo2', 'Stream 2 · SD']],
+                      template, 'template'),
+                segRow('Frame rate', const <List<String>>[
+                    ['low', '12 fps'], ['native', 'Native']],
+                    fpsMode, 'fps_mode'),
                 _CameraPreview(name: asString(cam['name']),
                     fpsMode: fpsMode,
                     initialPng: asString(cam['frame_png']),
@@ -3448,9 +3465,9 @@ class _CameraPreviewState extends State<_CameraPreview> {
     return Align(
       alignment: Alignment.center,
       child: FractionallySizedBox(
-        widthFactor: 0.84,
+        widthFactor: 1.0,
         child: Container(
-      margin: const EdgeInsets.only(top: 8, bottom: 8),
+      margin: const EdgeInsets.only(top: 6, bottom: 2),
       decoration: BoxDecoration(color: const Color(0xFF0B0E14),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: Colors.white.withValues(alpha: 0.09))),

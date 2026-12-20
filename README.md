@@ -31,6 +31,8 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.1.0 patched again 2026-12-19** — Homestead widget camera panel cleanup matching Homestead: compact header, quality/frame-rate as aligned segmented controls instead of mismatched chips, tighter spacing, preview full card width contain-fit (never cropped).
+
 - **v1.1.0 patched again 2026-12-19** — folder shortcuts route to Folders now: the Folders rule only matched real directories, so shortcuts to folders (Startup) and shell locations (This PC) fell through to ProgramShortcuts and landed in Programs. Shortcut targets are resolved through the shell (folder target, `::{CLSID}`/`shell:` target, or a folder PIDL), program shortcuts exclude folder shortcuts, each desktop icon is assigned to exactly one picket (rule target wins over stale manual membership, so Startup no longer shows in both Programs and Folders; a deliberate drag elsewhere is still kept), existing duplicates/misroutes self-heal on the next desktop rescan after updating (no Audit press needed), and "Apply rules now" re-sorts icons already filed in the wrong picket.
 - **v1.1.0 patched again 2026-12-19** — the Homestead widget's camera preview is slightly smaller and centred so it doesn't dominate the card, with a bit more breathing room around the weather/thermostat cards; unchanged frames are no longer re-decoded.
 
