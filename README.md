@@ -1,6 +1,6 @@
 # Picket
 
-<img src="assets/icon4.png" width="96" alt="Picket icon">
+<img src="assets/icon5.png" width="96" alt="Picket icon">
 
 Desktop icon groups for Windows, with smooth scrolling. I used a
 desktop grouping app for years and my only real complaint was the
@@ -40,6 +40,10 @@ Free and open source (GPL-3.0).
 - **v1.1.0** - Pin/keep-open toggle, Homestead mini camera
   preview (12 fps / Native), Homestead-style widget cards and
   gauges, smoother text rendering.
+- **Patched 2026-12-21:** app icon is now backgroundless
+  (artwork only, transparent, no tile) everywhere - exe,
+  installer, shortcuts, tray, settings sidebar/About;
+  icon files renamed icon4 -> icon5 to bust caches.
 - **Patched 2026-12-21:** new app icon everywhere (exe,
   installer, shortcuts, tray, settings sidebar/About);
   corners fixed to transparent (no grey fill), icon files

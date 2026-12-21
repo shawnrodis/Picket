@@ -2289,7 +2289,7 @@ fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver
     let _ = menu.append(&MenuItem::with_id("toggle", "Hide / show pickets", true, None));
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit Picket", true, None));
-    let rgba = include_bytes!("../assets/icon4-32.rgba").to_vec();
+    let rgba = include_bytes!("../assets/icon5-32.rgba").to_vec();
     let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok();
     let tray = icon.and_then(|icon| tray_icon::TrayIconBuilder::new()
         .with_menu(Box::new(menu)).with_tooltip("Picket").with_icon(icon).build().ok());
