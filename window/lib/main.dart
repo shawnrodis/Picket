@@ -1859,6 +1859,61 @@ class _PicketPageState extends State<PicketPage>
     }
   }
 
+  /// Right-click on one icon: a menu for that icon only.
+  /// (Right-click on empty picket area / titlebar keeps the
+  /// picket menu.)
+  Future<void> _showIconMenu(Json item) async {
+    if (_menuOpen) return;
+    _menuOpen = true;
+    final path = asString(item['path']);
+    _diag.event('icon-menu-open', 'item="${asString(item['name'])}"');
+    final size = MediaQuery.sizeOf(context);
+    String? choice;
+    try {
+      choice = await showMenu<String>(
+        context: context,
+        position: RelativeRect.fromRect(
+          Rect.fromLTWH(_menuAnchor.dx, _menuAnchor.dy, 0, 0),
+          Offset.zero & size,
+        ),
+        color: const Color.fromRGBO(30, 30, 38, 1),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: const BorderSide(color: Color.fromRGBO(124, 92, 255, 0.35)),
+        ),
+        items: <PopupMenuEntry<String>>[
+          _menuItem('open', 'Open', icon: Icons.open_in_new),
+          _menuItem('openLocation', 'Open file location',
+              icon: Icons.folder_open_outlined),
+        ],
+      );
+    } finally {
+      _menuOpen = false;
+      _diag.event(
+          'icon-menu-close', choice == null ? 'dismissed' : 'choice');
+      // Same settle as the picket menu: let the exit animation
+      // finish before any collapse can clip it.
+      _menuSettling = true;
+      Timer(const Duration(milliseconds: 320), () {
+        _menuSettling = false;
+        if (!mounted) return;
+        setState(() {});
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            nativeCall('forceRedraw', const <String, dynamic>{});
+          }
+        });
+        if (!_hover) _scheduleCollapse();
+      });
+    }
+    if (!mounted || choice == null || path.isEmpty) return;
+    if (choice == 'open') {
+      _open(path);
+    } else if (choice == 'openLocation') {
+      _send(<String, dynamic>{'type': 'openLocation', 'path': path});
+    }
+  }
+
   Future<bool> _confirmDialog(String message) async {
     _menuOpen = true;
     try {
@@ -2085,9 +2140,14 @@ class _PicketPageState extends State<PicketPage>
   void _onItemsDown(PointerDownEvent e, List<Json> items) {
     if (e.buttons == 2) {
       final i = _indexAt(e.localPosition, items);
-      if (i >= 0) _select(asString(items[i]['path']));
       _menuAnchor = e.position;
-      unawaited(_showMenu());
+      if (i >= 0) {
+        // Icon hit: menu scoped to that icon only.
+        _select(asString(items[i]['path']));
+        unawaited(_showIconMenu(items[i]));
+      } else {
+        unawaited(_showMenu());
+      }
       return;
     }
     if (e.buttons != 1) return;

@@ -1540,6 +1540,14 @@ impl Host {
                 self.portal_filter.insert(id,
                     v["filter"].as_str().unwrap_or("").to_string());
             }
+            "openLocation" => {
+                let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                if !path.as_os_str().is_empty() {
+                    self.diag_log(format!(
+                        "open file location path={}", path.display()));
+                    win::open_file_location(&path);
+                }
+            }
             "open" => {
                 let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
                 let is_portal = self.cfg.fences.iter()

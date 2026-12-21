@@ -17,6 +17,46 @@ pub fn open_path(p: &Path) {
     let _ = p;
 }
 
+/// Explorer argument that opens the containing folder with the
+/// item selected ("Open file location").
+pub fn select_arg(p: &Path) -> String {
+    format!("/select,\"{}\"", p.to_string_lossy())
+}
+
+/// Open Explorer at the item's location, item selected. For a
+/// shortcut, its target's location (what Explorer's own "Open
+/// file location" does); shell-folder shortcuts and plain
+/// files/folders select themselves.
+pub fn open_file_location(p: &Path) {
+    let is_lnk = p.extension()
+        .map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false);
+    let target = if is_lnk {
+        lnk_info(p).map(|i| i.target)
+            .filter(|t| !t.is_empty()
+                && !is_shell_folder_target(t, ""))
+            .map(std::path::PathBuf::from)
+            .filter(|t| t.exists())
+    } else { None };
+    let show = target.as_deref().unwrap_or(p);
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain([0]).collect()
+        };
+        let verb = wide("open");
+        let exe = wide("explorer.exe");
+        let arg = wide(&select_arg(show));
+        let _ = ShellExecuteW(None, PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()), PCWSTR(arg.as_ptr()), None,
+            SW_SHOWNORMAL);
+    }
+    #[cfg(not(windows))]
+    let _ = show;
+}
+
 /// Per-monitor DPI awareness, matching the Flutter runner's
 /// manifest. Without this the host is DPI-unaware: Windows
 /// virtualizes its work areas/screen size at display scaling
@@ -1338,7 +1378,14 @@ pub fn class_chain_is_desktop(chain: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{class_chain_is_desktop, is_shell_folder_target,
-                parse_icon_location};
+                parse_icon_location, select_arg};
+
+    #[test]
+    fn select_arg_quotes_path() {
+        assert_eq!(
+            select_arg(std::path::Path::new(r"C:\Program Files\Thing\thing.exe")),
+            r#"/select,"C:\Program Files\Thing\thing.exe""#);
+    }
     #[test]
     fn shell_folder_targets() {
         // This PC and friends: CLSID parsing names, shell: paths,
