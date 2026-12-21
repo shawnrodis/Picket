@@ -494,31 +494,31 @@ class PreviewPainter extends CustomPainter {
         canvas.drawLine(const Offset(230, 8), const Offset(230, 116), guide);
         canvas.drawLine(const Offset(40, 116), const Offset(420, 116), guide);
       case 'About':
-        // Logo mark, no mini-picket.
+        // App icon mark: white pickets on charcoal, green ground.
         const logo = Rect.fromLTWH(185, 12, 100, 100);
         canvas.drawRRect(
           RRect.fromRectAndRadius(logo, const Radius.circular(20)),
-          Paint()
-            ..shader = ui.Gradient.linear(
-              logo.topLeft,
-              logo.bottomRight,
-              const <Color>[
-                Color.fromRGBO(38, 28, 74, 1),
-                Color.fromRGBO(12, 12, 20, 1),
-              ],
-            ),
+          Paint()..color = const Color.fromRGBO(35, 38, 36, 1),
         );
-        for (var row = 0; row < 3; row++) {
-          for (var i = 0; i < 4; i++) {
-            canvas.drawRRect(
-              RRect.fromRectAndRadius(
-                Rect.fromLTWH(203 + i * 18.0, 30 + row * 26.0, 12, 12),
-                const Radius.circular(3),
-              ),
-              Paint()..color = kPreviewIconColors[(row + i) % 4],
-            );
-          }
+        for (var i = 0; i < 3; i++) {
+          final x = 208.0 + i * 24.0;
+          final picket = Path()
+            ..moveTo(x, 38)
+            ..lineTo(x + 7, 28)
+            ..lineTo(x + 14, 38)
+            ..lineTo(x + 14, 92)
+            ..lineTo(x, 92)
+            ..close();
+          canvas.drawPath(picket, Paint()..color = Colors.white);
         }
+        canvas.drawRect(
+          const Rect.fromLTWH(200, 52, 70, 6),
+          Paint()..color = Colors.white.withValues(alpha: 0.85),
+        );
+        canvas.drawOval(
+          const Rect.fromLTWH(198, 84, 74, 14),
+          Paint()..color = const Color.fromRGBO(110, 220, 40, 1),
+        );
         _label(canvas, const Offset(110, 62), 'Picket');
         _label(canvas, const Offset(365, 62), 'v1.0.0');
       default: // Welcome: desktop with pickets + draw-to-create.
@@ -546,85 +546,22 @@ class PreviewPainter extends CustomPainter {
       oldDelegate.variant != variant;
 }
 
-/// Picket-slats logo mark: three rounded slats with colored icon squares,
-/// drawn (no image asset ships with the Flutter window).
-class SlatsPainter extends CustomPainter {
-  const SlatsPainter();
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final bg = RRect.fromRectAndRadius(
-      Offset.zero & size,
-      Radius.circular(w * 0.2),
-    );
-    canvas.drawRRect(
-      bg,
-      Paint()
-        ..shader = ui.Gradient.linear(
-          Offset.zero,
-          Offset(w, h),
-          const <Color>[Color.fromRGBO(38, 28, 74, 1), Color.fromRGBO(12, 12, 20, 1)],
-        ),
-    );
-    canvas.drawRRect(
-      bg.deflate(1),
-      Paint()
-        ..color = kAccent.withValues(alpha: 0.8)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = math.max(1.0, w * 0.02),
-    );
-    // Three horizontal slats, each holding a row of icon squares.
-    for (var row = 0; row < 3; row++) {
-      final top = h * (0.16 + row * 0.27);
-      final slat = RRect.fromRectAndRadius(
-        Rect.fromLTWH(w * 0.12, top, w * 0.76, h * 0.19),
-        Radius.circular(h * 0.06),
-      );
-      canvas.drawRRect(
-        slat,
-        Paint()..color = const Color.fromRGBO(10, 10, 16, 0.78),
-      );
-      canvas.drawRRect(
-        slat.deflate(0.5),
-        Paint()
-          ..color = kAccent.withValues(alpha: 0.55)
-          ..style = PaintingStyle.stroke,
-      );
-      for (var i = 0; i < 4; i++) {
-        final sq = h * 0.11;
-        canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            Rect.fromLTWH(
-              w * 0.18 + i * w * 0.17,
-              top + (h * 0.19 - sq) / 2,
-              sq,
-              sq,
-            ),
-            Radius.circular(sq * 0.28),
-          ),
-          Paint()..color = kPreviewIconColors[(row + i) % 4],
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(SlatsPainter oldDelegate) => false;
-}
-
-class SlatsIcon extends StatelessWidget {
-  const SlatsIcon({super.key, required this.size});
+/// App icon (assets/icon3.png), shown in the settings sidebar and About.
+class PicketIcon extends StatelessWidget {
+  const PicketIcon({super.key, required this.size});
 
   final double size;
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: size,
-      height: size,
-      child: const CustomPaint(painter: SlatsPainter()),
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(size * 0.2),
+      child: Image.asset(
+        'assets/icon3.png',
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+      ),
     );
   }
 }
@@ -4709,7 +4646,7 @@ class _SettingsPageState extends State<SettingsPage> {
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: <Widget>[
-            const SlatsIcon(size: 72),
+            const PicketIcon(size: 72),
             const SizedBox(width: 18),
             Expanded(
               child: Column(
@@ -4889,7 +4826,7 @@ class _SettingsPageState extends State<SettingsPage> {
             padding: const EdgeInsets.fromLTRB(8, 8, 8, 14),
             child: Row(
               children: <Widget>[
-                const SlatsIcon(size: 30),
+                const PicketIcon(size: 30),
                 const SizedBox(width: 10),
                 Text(
                   'Picket',
