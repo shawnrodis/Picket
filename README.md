@@ -1,6 +1,6 @@
 # Picket
 
-<img src="assets/icon5.png" width="96" alt="Picket icon">
+<img src="assets/icon-readme.png" width="96" alt="Picket icon">
 
 Desktop icon groups for Windows, with smooth scrolling. I used a
 desktop grouping app for years and my only real complaint was the
