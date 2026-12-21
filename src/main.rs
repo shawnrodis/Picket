@@ -181,6 +181,10 @@ struct Host {
     last_screen: String,
     win_d_was_down: bool,
     icon_cache: HashMap<PathBuf, String>,
+    /// Icons re-extract on initial load (empty cache) and every
+    /// 10 minutes after, so an app update that changes its icon
+    /// shows up without restarting Picket.
+    last_icon_refresh: Instant,
     respawn_after: HashMap<String, Instant>,
     pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
     collapse_nonce: u64,
@@ -212,6 +216,19 @@ struct Host {
     /// at most every 5s, invalidated right after Empty.
     recycle_cache: Option<(Instant, u64, u64)>,
     portal_cache: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
+}
+
+/// Disk-cache filename for an extracted icon. Includes the
+/// pixel content so changed artwork gets a new path (every
+/// cache layer keyed by path then misses and re-reads).
+fn icon_file_name(stamp: &str, rgba: &[u8]) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(stamp.as_bytes());
+    hasher.update(rgba);
+    let hash = hasher.finalize();
+    format!("{}.png",
+        hash.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>())
 }
 
 fn window_exe() -> PathBuf {
@@ -404,6 +421,7 @@ fn main() {
         last_screen: String::new(),
         win_d_was_down: false,
         icon_cache: HashMap::new(),
+        last_icon_refresh: Instant::now(),
         respawn_after: HashMap::new(),
         pending_combine: None,
         collapse_nonce: 0,
@@ -748,6 +766,18 @@ impl Host {
         if self.last_update_check.elapsed() > Duration::from_secs(600) {
             self.start_update_check();
         }
+        // Same cadence: drop cached icons so they re-extract.
+        // An app update can change its icon while its shortcut
+        // (path/mtime/size) stays identical; without this the
+        // old artwork stuck for the whole session. Content-
+        // hashed filenames make a changed icon a new path, so
+        // the windows re-decode instead of serving their cache.
+        if self.last_icon_refresh.elapsed() > Duration::from_secs(600) {
+            self.last_icon_refresh = Instant::now();
+            self.icon_cache.clear();
+            self.state_dirty = true;
+            self.diag_log("icon refresh: re-extracting cached icons".into());
+        }
         if self.last_scan.elapsed() > Duration::from_secs(2) {
             self.last_scan = Instant::now();
             let items = model::desktop_items();
@@ -1047,10 +1077,13 @@ impl Host {
         if let Some(p) = self.icon_cache.get(path) { return p.clone(); }
         let mut out = String::new();
         if let Some((w, h, rgba)) = win::file_icon_rgba(path) {
-            use sha2::Digest;
-            // Key on path + mtime + size so a retargeted shortcut
-            // re-extracts. icons-v2: v1 cached generic document
-            // icons for .lnk files before COM init was added.
+            // Key on path + mtime + size + the extracted pixels:
+            // a retargeted shortcut re-extracts, and so does an
+            // app whose icon changed under an unchanged shortcut
+            // (the pixels differ, so the filename differs and no
+            // cache layer can serve the old artwork). icons-v2:
+            // v1 cached generic document icons for .lnk files
+            // before COM init was added.
             let meta = std::fs::metadata(path).ok();
             let stamp = meta.as_ref().map(|m| {
                 let secs = m.modified().ok()
@@ -1058,9 +1091,7 @@ impl Host {
                     .map(|d| d.as_secs()).unwrap_or(0);
                 format!("{}|{}|{}", path.to_string_lossy(), secs, m.len())
             }).unwrap_or_else(|| path.to_string_lossy().to_string());
-            let hash = sha2::Sha256::digest(stamp.as_bytes());
-            let name = format!("{}.png",
-                hash.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>());
+            let name = icon_file_name(&stamp, &rgba);
             let dir = model::config_dir().join("icons-v2");
             let _ = std::fs::create_dir_all(&dir);
             let file = dir.join(name);
@@ -2299,6 +2330,22 @@ mod scale_tests {
             2880.0, 1800.0, 2560.0, 1440.0);
         assert!((x - 1044.0).abs() < 0.5 && (w - 756.0).abs() < 0.5
             && (h - 368.0).abs() < 0.5);
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::icon_file_name;
+
+    #[test]
+    fn changed_artwork_gets_new_filename() {
+        let stamp = "C:\\Apps\\Thing.lnk|1700000000|1234";
+        let a = icon_file_name(stamp, &[1, 2, 3, 255]);
+        // Same shortcut stamp, new pixels (app updated its icon).
+        let b = icon_file_name(stamp, &[9, 2, 3, 255]);
+        assert_ne!(a, b);
+        // Unchanged artwork keeps its name (cache still hits).
+        assert_eq!(a, icon_file_name(stamp, &[1, 2, 3, 255]));
     }
 }
 
