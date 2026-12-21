@@ -17,4 +17,4 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
-    - assets/icon3.png
+    - assets/icon4.png

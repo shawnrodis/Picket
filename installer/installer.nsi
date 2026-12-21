@@ -13,8 +13,8 @@ ShowInstDetails show
 
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\assets\icon3.ico"
-!define MUI_UNICON "..\assets\icon3.ico"
+!define MUI_ICON "..\assets\icon4.ico"
+!define MUI_UNICON "..\assets\icon4.ico"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES

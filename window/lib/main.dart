@@ -546,7 +546,7 @@ class PreviewPainter extends CustomPainter {
       oldDelegate.variant != variant;
 }
 
-/// App icon (assets/icon3.png), shown in the settings sidebar and About.
+/// App icon (assets/icon4.png), shown in the settings sidebar and About.
 class PicketIcon extends StatelessWidget {
   const PicketIcon({super.key, required this.size});
 
@@ -557,7 +557,7 @@ class PicketIcon extends StatelessWidget {
     return ClipRRect(
       borderRadius: BorderRadius.circular(size * 0.2),
       child: Image.asset(
-        'assets/icon3.png',
+        'assets/icon4.png',
         width: size,
         height: size,
         fit: BoxFit.cover,
