@@ -92,7 +92,7 @@ pub fn recycle_path(p: &Path) -> bool {
         let mut op = SHFILEOPSTRUCTW {
             wFunc: FO_DELETE,
             pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION) as u16,
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION).0 as u16,
             ..Default::default()
         };
         SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool()
