@@ -1885,6 +1885,12 @@ class _PicketPageState extends State<PicketPage>
           _menuItem('open', 'Open', icon: Icons.open_in_new),
           _menuItem('openLocation', 'Open file location',
               icon: Icons.folder_open_outlined),
+          const PopupMenuDivider(),
+          _menuItem('renameItem', 'Rename', icon: Icons.edit_outlined),
+          _menuItem('deleteItem', 'Delete', icon: Icons.delete_outline),
+          const PopupMenuDivider(),
+          _menuItem('properties', 'Properties',
+              icon: Icons.info_outline),
         ],
       );
     } finally {
@@ -1907,14 +1913,72 @@ class _PicketPageState extends State<PicketPage>
       });
     }
     if (!mounted || choice == null || path.isEmpty) return;
-    if (choice == 'open') {
-      _open(path);
-    } else if (choice == 'openLocation') {
-      _send(<String, dynamic>{'type': 'openLocation', 'path': path});
+    switch (choice) {
+      case 'open':
+        _open(path);
+      case 'openLocation':
+        _send(<String, dynamic>{'type': 'openLocation', 'path': path});
+      case 'properties':
+        _send(<String, dynamic>{'type': 'properties', 'path': path});
+      case 'renameItem':
+        await _renameItemDialog(item);
+      case 'deleteItem':
+        final ok = await _confirmDialog(
+            'Move "${asString(item['name'])}" to the Recycle Bin?',
+            confirmLabel: 'Delete');
+        if (ok && mounted) {
+          _send(<String, dynamic>{'type': 'deleteItem', 'path': path});
+        }
     }
   }
 
-  Future<bool> _confirmDialog(String message) async {
+  Future<void> _renameItemDialog(Json item) async {
+    final controller =
+        TextEditingController(text: asString(item['name']));
+    _menuOpen = true;
+    try {
+      final name = await showDialog<String>(
+        context: context,
+        builder: (BuildContext context) {
+          return AlertDialog(
+            backgroundColor: const Color.fromRGBO(30, 30, 38, 1),
+            title: const Text('Rename'),
+            content: TextField(
+              controller: controller,
+              autofocus: true,
+              decoration: const InputDecoration(labelText: 'Name'),
+              onSubmitted: (String v) => Navigator.of(context).pop(v),
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: kAccent),
+                onPressed: () => Navigator.of(context).pop(controller.text),
+                child: const Text('Rename'),
+              ),
+            ],
+          );
+        },
+      );
+      if (name != null && name.trim().isNotEmpty) {
+        _send(<String, dynamic>{
+          'type': 'renameItem',
+          'path': asString(item['path']),
+          'name': name.trim(),
+        });
+      }
+    } finally {
+      _menuOpen = false;
+      controller.dispose();
+      if (!_hover) _scheduleCollapse();
+    }
+  }
+
+  Future<bool> _confirmDialog(String message,
+      {String confirmLabel = 'Create tab'}) async {
     _menuOpen = true;
     try {
       final ok = await showDialog<bool>(
@@ -1930,7 +1994,7 @@ class _PicketPageState extends State<PicketPage>
             FilledButton(
               style: FilledButton.styleFrom(backgroundColor: kAccent),
               onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('Create tab'),
+              child: Text(confirmLabel),
             ),
           ],
         ),

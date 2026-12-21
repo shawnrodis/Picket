@@ -57,6 +57,50 @@ pub fn open_file_location(p: &Path) {
     let _ = show;
 }
 
+/// Windows Properties dialog for the item.
+pub fn properties_path(p: &Path) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain([0]).collect()
+        };
+        let verb = wide("properties");
+        let file = wide(&p.to_string_lossy());
+        let _ = ShellExecuteW(None, PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
+    }
+    #[cfg(not(windows))]
+    let _ = p;
+}
+
+/// Move the item to the Recycle Bin (undoable, like Explorer
+/// Delete). Caller confirms first; no shell prompt.
+pub fn recycle_path(p: &Path) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{
+            SHFileOperationW, FO_DELETE, FOF_ALLOWUNDO,
+            FOF_NOCONFIRMATION, SHFILEOPSTRUCTW,
+        };
+        // pFrom is a double-null-terminated list.
+        let from: Vec<u16> = p.to_string_lossy().encode_utf16()
+            .chain([0, 0]).collect();
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION) as u16,
+            ..Default::default()
+        };
+        SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool()
+    }
+    #[cfg(not(windows))]
+    { let _ = p; false }
+}
+
 /// Per-monitor DPI awareness, matching the Flutter runner's
 /// manifest. Without this the host is DPI-unaware: Windows
 /// virtualizes its work areas/screen size at display scaling

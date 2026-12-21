@@ -231,6 +231,27 @@ fn icon_file_name(stamp: &str, rgba: &[u8]) -> String {
         hash.iter().take(12).map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+/// New path for an item rename. The dialog edits the display
+/// name (no .lnk), so a name typed without an extension keeps
+/// the original one; path separators are rejected.
+fn renamed_path(path: &PathBuf, name: &str) -> Option<PathBuf> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['/', '\\'])
+        || name == "." || name == ".." {
+        return None;
+    }
+    let parent = path.parent()?;
+    let typed_ext = std::path::Path::new(name).extension()
+        .map(|e| e.to_string_lossy().to_string());
+    let orig_ext = path.extension()
+        .map(|e| e.to_string_lossy().to_string());
+    let file_name = match (typed_ext, orig_ext) {
+        (None, Some(ext)) => format!("{name}.{ext}"),
+        _ => name.to_string(),
+    };
+    Some(parent.join(file_name))
+}
+
 fn window_exe() -> PathBuf {
     if let Ok(p) = std::env::var("PICKET_WINDOW_EXE") {
         return PathBuf::from(p);
@@ -1540,6 +1561,59 @@ impl Host {
                 self.portal_filter.insert(id,
                     v["filter"].as_str().unwrap_or("").to_string());
             }
+            "properties" => {
+                let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                if !path.as_os_str().is_empty() {
+                    win::properties_path(&path);
+                }
+            }
+            "deleteItem" => {
+                // Dart confirmed; move to Recycle Bin, never
+                // permanent. Assignments rescan-heal after.
+                let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                if !path.as_os_str().is_empty() {
+                    let ok = win::recycle_path(&path);
+                    self.diag_log(format!(
+                        "delete to recycle bin path={} ok={ok}",
+                        path.display()));
+                    self.icon_cache.remove(&path);
+                    self.desktop_items = model::desktop_items();
+                    self.state_dirty = true;
+                }
+            }
+            "renameItem" => {
+                let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                let name = v["name"].as_str().unwrap_or("").trim();
+                if let Some(new_path) = renamed_path(&path, name) {
+                    if new_path != path && !new_path.exists()
+                        && std::fs::rename(&path, &new_path).is_ok() {
+                        self.diag_log(format!(
+                            "rename item {} -> {}",
+                            path.display(), new_path.display()));
+                        // Keep manual assignments/exclusions
+                        // pointing at the renamed item.
+                        for f in &mut self.cfg.fences {
+                            for tab in &mut f.tabs {
+                                if let FenceKind::Group { items } =
+                                    &mut tab.kind {
+                                    for it in items.iter_mut() {
+                                        if *it == path {
+                                            *it = new_path.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            for it in f.excluded.iter_mut() {
+                                if *it == path { *it = new_path.clone(); }
+                            }
+                        }
+                        self.icon_cache.remove(&path);
+                        self.dirty = true;
+                        self.desktop_items = model::desktop_items();
+                        self.state_dirty = true;
+                    }
+                }
+            }
             "openLocation" => {
                 let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
                 if !path.as_os_str().is_empty() {
@@ -2354,6 +2428,17 @@ mod icon_tests {
         assert_ne!(a, b);
         // Unchanged artwork keeps its name (cache still hits).
         assert_eq!(a, icon_file_name(stamp, &[1, 2, 3, 255]));
+    }
+
+    #[test]
+    fn rename_keeps_extension() {
+        use super::renamed_path;
+        use std::path::PathBuf;
+        let lnk = PathBuf::from("Desktop/Thing.lnk");
+        assert_eq!(renamed_path(&lnk, "Other"),
+            Some(PathBuf::from("Desktop/Other.lnk")));
+        assert_eq!(renamed_path(&lnk, "a/b"), None);
+        assert_eq!(renamed_path(&lnk, "  "), None);
     }
 }
 
