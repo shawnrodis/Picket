@@ -1414,9 +1414,8 @@ class _PicketPageState extends State<PicketPage>
         _hoverExpanded || _menuOpen || _menuSettling || _resizing;
     if (_lastRaised != raised) {
       _lastRaised = raised;
-      _diag.event(raised ? 'z-raise-request' : 'z-lower-request',
-          'hoverExpanded=$_hoverExpanded menu=$_menuOpen '
-          'settling=$_menuSettling resizing=$_resizing');
+      // Native logs the actual z-raise/z-lower; logging here
+      // too would start the diag flush timer on first build.
       nativeCall('setRaised', <String, dynamic>{'raised': raised});
     }
   }
