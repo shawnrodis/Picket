@@ -194,6 +194,7 @@ struct Host {
     // -> desktop -> pickets open -> restore settings.
     force_expand: bool,
     capture_stage: Option<(Instant, u8)>,
+    capture_minimized: Vec<isize>,
     settings_tab_restore: usize,
     homestead: Option<Value>,
     homestead_rx: std::sync::mpsc::Receiver<Option<Value>>,
@@ -449,6 +450,7 @@ fn main() {
         seq: Sequencer::default(),
         force_expand: false,
         capture_stage: None,
+        capture_minimized: Vec::new(),
         settings_tab_restore: 0,
         homestead: None,
         homestead_rx,
@@ -938,6 +940,10 @@ impl Host {
                         save("picket-desktop-pickets-open.png");
                         self.force_expand = false;
                         self.capture_stage = None;
+                        // Bring back everything minimized for the
+                        // desktop shots.
+                        win::restore_windows(&self.capture_minimized);
+                        self.capture_minimized.clear();
                         self.show_settings = true;
                         self.status =
                             "Screenshots saved to Downloads.".into();
@@ -2077,6 +2083,17 @@ impl Host {
                     v["tab"].as_u64().unwrap_or(0) as usize;
                 self.force_expand = false;
                 self.show_settings = false;
+                // Clear the desktop first: minimize every other
+                // app's windows (Explorer Downloads etc. landed
+                // in the shots), restored after the last shot.
+                // Picket's own windows (host + children) stay.
+                let mut keep = vec![std::process::id()];
+                keep.extend(self.children.values().map(|c| c.proc.id()));
+                self.capture_minimized =
+                    win::minimize_other_windows(&keep);
+                self.diag_log(format!(
+                    "capture: minimized {} window(s) for desktop shots",
+                    self.capture_minimized.len()));
                 self.capture_stage = Some((
                     Instant::now() + Duration::from_millis(600), 0));
             }

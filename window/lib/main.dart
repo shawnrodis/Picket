@@ -229,7 +229,8 @@ const List<Color> kPreviewIconColors = <Color>[
 ];
 
 class PreviewPainter extends CustomPainter {
-  const PreviewPainter(this.variant);
+  const PreviewPainter(this.variant, {this.version = ''});
+  final String version;
 
   /// Tab title; Rollup/Tabs/Pages/Hide/Peek get their own composition.
   final String variant;
@@ -343,12 +344,15 @@ class PreviewPainter extends CustomPainter {
     );
     canvas.scale(scale);
     const rect = Rect.fromLTWH(0, 0, 470, 124);
-    // Wallpaper glow.
-    canvas.drawCircle(
-      Offset(rect.center.dx + 120, rect.center.dy),
-      70,
-      Paint()..color = kAccent.withValues(alpha: 40 / 255),
-    );
+    // Wallpaper glow (not on About: the circle sat right over the
+    // icon and version label).
+    if (variant != 'About') {
+      canvas.drawCircle(
+        Offset(rect.center.dx + 120, rect.center.dy),
+        70,
+        Paint()..color = kAccent.withValues(alpha: 40 / 255),
+      );
+    }
     switch (variant) {
       case 'Rollup':
         _fence(canvas, const Rect.fromLTWH(30, 14, 170, 26),
@@ -520,7 +524,8 @@ class PreviewPainter extends CustomPainter {
           Paint()..color = const Color.fromRGBO(110, 220, 40, 1),
         );
         _label(canvas, const Offset(110, 62), 'Picket');
-        _label(canvas, const Offset(365, 62), 'v1.0.0');
+        _label(canvas, const Offset(365, 62),
+            version.isEmpty ? 'v1.1.0' : 'v$version');
       default: // Welcome: desktop with pickets + draw-to-create.
         _fence(canvas, const Rect.fromLTWH(24, 16, 180, 92), 'Programs', false);
         _fence(canvas, const Rect.fromLTWH(224, 16, 180, 26), 'Folders', true);
@@ -543,7 +548,8 @@ class PreviewPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(PreviewPainter oldDelegate) =>
-      oldDelegate.variant != variant;
+      oldDelegate.variant != variant ||
+      oldDelegate.version != version;
 }
 
 /// App icon (assets/icon5.png), shown in the settings sidebar and About.
@@ -4762,7 +4768,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _aboutTab() {
-    final version = asString(_state['version'], '1.0.0');
+    final version = asString(_state['version'], '1.1.0');
     return <Widget>[
       _card(null, <Widget>[
         Row(
@@ -5072,7 +5078,9 @@ class _SettingsPageState extends State<SettingsPage> {
                       child: SizedBox(
                         height: 124,
                         width: double.infinity,
-                        child: CustomPaint(painter: PreviewPainter(tab.title)),
+                        child: CustomPaint(
+                            painter: PreviewPainter(tab.title,
+                                version: version)),
                       ),
                     ),
                     const SizedBox(height: 16),

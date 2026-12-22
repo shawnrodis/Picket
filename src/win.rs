@@ -1010,6 +1010,92 @@ pub fn dpi_scale_at(x: f32, y: f32) -> f32 {
     { let _ = (x, y); 1.0 }
 }
 
+/// Minimize every visible top-level window that is not ours (or
+/// the shell's), returning their HWNDs so `restore_windows` can
+/// bring them back. Capture-all desktop shots use this so an
+/// open Explorer/app window does not land in the picture.
+/// Already-minimized windows are left alone (and not returned,
+/// so restore never un-minimizes something the user had down).
+pub fn minimize_other_windows(keep_pids: &[u32]) -> Vec<isize> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        struct Ctx<'a> {
+            keep: &'a [u32],
+            minimized: Vec<isize>,
+        }
+        unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            // Shell surfaces (desktop, taskbar, tray overflow)
+            // are part of the desktop shot, never minimized.
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut class);
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            if matches!(class.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow"
+                | "Windows.UI.Core.CoreWindow") {
+                return BOOL(1);
+            }
+            // No title + tool window = helper/popup, not an app
+            // window worth minimizing (our own pickets are
+            // tool windows too, but their pids are kept anyway).
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOOLWINDOW.0 != 0
+                && GetWindowTextLengthW(hwnd) == 0 {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if ctx.keep.contains(&pid) {
+                return BOOL(1);
+            }
+            // Only windows with a real on-screen rect.
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err()
+                || r.right - r.left < 40 || r.bottom - r.top < 40 {
+                return BOOL(1);
+            }
+            if ShowWindow(hwnd, SW_MINIMIZE).as_bool() || IsIconic(hwnd).as_bool() {
+                ctx.minimized.push(hwnd.0 as isize);
+            }
+            BOOL(1)
+        }
+        let mut ctx = Ctx { keep: keep_pids, minimized: Vec::new() };
+        let _ = EnumWindows(Some(visit),
+            LPARAM(&mut ctx as *mut Ctx as isize));
+        ctx.minimized
+    }
+    #[cfg(not(windows))]
+    { let _ = keep_pids; Vec::new() }
+}
+
+/// Undo `minimize_other_windows`: restore each window that is
+/// still minimized (skip any the user already brought back).
+pub fn restore_windows(hwnds: &[isize]) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindow, ShowWindow, SW_RESTORE,
+        };
+        for &h in hwnds {
+            let hwnd = HWND(h as *mut _);
+            if IsWindow(Some(hwnd)).as_bool()
+                && IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnds;
+}
+
 /// PNG of the primary monitor exactly as composited (wallpaper,
 /// pickets, taskbar), for the Capture-all desktop shots.
 pub fn capture_primary_png() -> Option<Vec<u8>> {
