@@ -22,6 +22,12 @@
 
 namespace {
 FlutterWindow* g_zorder_self = nullptr;
+void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG,
+                                DWORD, DWORD) {
+  if (g_zorder_self != nullptr) {
+    g_zorder_self->EnforceBottomFromForeground();
+  }
+}
 
 // Snap sides, as sent to Dart in "snap"/"settle" events.
 constexpr int kSideLeft = 1;
@@ -684,17 +690,6 @@ void FlutterWindow::SendZOrder(const char* event, const char* reason) {
 // (seen over Utility Closet via Parsec). This runs on a timer and
 // on deactivation: if any visible normal window below us overlaps
 // us, we are wrongly above it -- drop to the bottom and log it.
-namespace {
-// One window per process, so a file-scope pointer is enough for
-// the foreground WinEvent callback.
-void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG,
-                                DWORD, DWORD) {
-  if (g_zorder_self != nullptr) {
-    g_zorder_self->EnforceBottomFromForeground();
-  }
-}
-}  // namespace
-
 void FlutterWindow::EnforceBottom(const char* reason) {
   HWND hwnd = GetHandle();
   if (hwnd == nullptr || mode_ == WindowMode::kSettings || peek_ ||
