@@ -1183,6 +1183,13 @@ class _PicketPageState extends State<PicketPage>
               setState(() => _hoverExpanded = false);
               _syncHeightOnly();
             }
+            // Empty-desktop click also unselects any selected
+            // icon, like clicking blank space in Explorer.
+            if (_selectedPath != null) {
+              _diag.event('deselect-desktop-click',
+                  'path=$_selectedPath');
+              _selectedPath = null;
+            }
           }
           // Host sequencing: another picket wants to open, so
           // collapse now — the 350ms hover grace is cancelled.
