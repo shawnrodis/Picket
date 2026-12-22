@@ -35,6 +35,21 @@ Free and open source (GPL-3.0).
 - Multi-monitor aware, tray icon
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
+## Screenshots
+
+![Desktop with pickets rolled up](docs/screenshots/desktop.png)
+
+![Desktop with pickets expanded](docs/screenshots/desktop-pickets-open.png)
+
+|  |  |
+| --- | --- |
+| ![Welcome](docs/screenshots/picket-settings-welcome.png) | ![Personalization](docs/screenshots/picket-settings-personalization.png) |
+| ![Folder Portals](docs/screenshots/picket-settings-folder-portals.png) | ![Peek](docs/screenshots/picket-settings-peek.png) |
+| ![Hide](docs/screenshots/picket-settings-hide.png) | ![Rollup](docs/screenshots/picket-settings-rollup.png) |
+| ![Tabs](docs/screenshots/picket-settings-tabs.png) | ![Pages](docs/screenshots/picket-settings-pages.png) |
+| ![Rules](docs/screenshots/picket-settings-rules.png) | ![Layout](docs/screenshots/picket-settings-layout.png) |
+| ![About](docs/screenshots/picket-settings-about.png) |  |
+
 ## What's new
 
 - **v1.1.0** - Pin/keep-open toggle, Homestead mini camera
