@@ -5111,7 +5111,7 @@ class _SettingsPageState extends State<SettingsPage> {
                         width: double.infinity,
                         child: CustomPaint(
                             painter: PreviewPainter(tab.title,
-                                version: version)),
+                                version: asString(_state['version']))),
                       ),
                     ),
                     const SizedBox(height: 16),
