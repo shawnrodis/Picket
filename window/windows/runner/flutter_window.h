@@ -30,6 +30,7 @@ class FlutterWindow : public Win32Window {
  public:
   FlutterWindow(const flutter::DartProject& project, WindowMode mode);
   virtual ~FlutterWindow();
+  void EnforceBottomFromForeground() { EnforceBottom("foreground"); }
 
  protected:
   // Win32Window overrides.
@@ -87,6 +88,7 @@ class FlutterWindow : public Win32Window {
   bool peek_ = false;
   // Dart-reported temporary raise (hover expand/menu/drag).
   bool raised_ = false;
+  void* foreground_hook_ = nullptr;
   bool in_size_move_ = false;
   bool synthetic_dpi_ = false;
   // Snap sides (L=1, T=2, R=4, B=8) as of the last snap event / settle.

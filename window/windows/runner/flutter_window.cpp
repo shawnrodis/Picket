@@ -21,6 +21,7 @@
 #include "utils.h"
 
 namespace {
+FlutterWindow* g_zorder_self = nullptr;
 
 // Snap sides, as sent to Dart in "snap"/"settle" events.
 constexpr int kSideLeft = 1;
@@ -551,6 +552,13 @@ bool FlutterWindow::OnCreate() {
   SetupMethodChannel();
   if (mode_ != WindowMode::kSettings) {
     ::SetTimer(GetHandle(), 0x5A4F, 700, nullptr);
+    // Clicking another window should never be needed to get it
+    // above a picket: the moment anything takes the foreground,
+    // an idle picket drops back under it.
+    g_zorder_self = this;
+    foreground_hook_ = ::SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+        ForegroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
   }
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -568,6 +576,11 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (GetHandle() != nullptr) ::KillTimer(GetHandle(), 0x5A4F);
+  if (foreground_hook_ != nullptr) {
+    ::UnhookWinEvent(static_cast<HWINEVENTHOOK>(foreground_hook_));
+    foreground_hook_ = nullptr;
+  }
+  if (g_zorder_self == this) g_zorder_self = nullptr;
   if (snap_ghost_ != nullptr) {
     ::DestroyWindow(snap_ghost_);
     snap_ghost_ = nullptr;
@@ -671,6 +684,17 @@ void FlutterWindow::SendZOrder(const char* event, const char* reason) {
 // (seen over Utility Closet via Parsec). This runs on a timer and
 // on deactivation: if any visible normal window below us overlaps
 // us, we are wrongly above it -- drop to the bottom and log it.
+namespace {
+// One window per process, so a file-scope pointer is enough for
+// the foreground WinEvent callback.
+void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG,
+                                DWORD, DWORD) {
+  if (g_zorder_self != nullptr) {
+    g_zorder_self->EnforceBottomFromForeground();
+  }
+}
+}  // namespace
+
 void FlutterWindow::EnforceBottom(const char* reason) {
   HWND hwnd = GetHandle();
   if (hwnd == nullptr || mode_ == WindowMode::kSettings || peek_ ||
