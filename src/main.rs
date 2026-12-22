@@ -923,25 +923,46 @@ impl Host {
         if let Some((due, stage)) = self.capture_stage {
             if Instant::now() >= due {
                 self.state_dirty = true;
+                let diag_on = self.cfg.diagnostics_enabled;
                 let save = |name: &str| {
-                    if let Some(png) = win::capture_primary_png() {
-                        let path = win::downloads_dir().join(name);
-                        let _ = std::fs::write(path, png);
+                    match win::capture_primary_png() {
+                        Some(png) => {
+                            let path = win::downloads_dir().join(name);
+                            match std::fs::write(&path, &png) {
+                                Ok(()) => diag_write(diag_on, format!(
+                                    "capture: saved {} ({} bytes)",
+                                    path.display(), png.len())),
+                                Err(e) => diag_write(diag_on, format!(
+                                    "capture: FAILED writing {}: {e}",
+                                    path.display())),
+                            }
+                        }
+                        None => diag_write(diag_on, format!(
+                            "capture: FAILED capturing desktop for {name}")),
                     }
                 };
                 match stage {
                     0 => {
+                        self.diag_log(format!(
+                            "capture: desktop rolled/closed shot, {} picket(s)",
+                            self.cfg.fences.len()));
                         save("picket-desktop.png");
                         self.force_expand = true;
                         self.capture_stage = Some((
                             Instant::now() + Duration::from_millis(900), 1));
                     }
                     _ => {
+                        self.diag_log(format!(
+                            "capture: desktop expanded/open shot, {} picket(s)",
+                            self.cfg.fences.len()));
                         save("picket-desktop-pickets-open.png");
                         self.force_expand = false;
                         self.capture_stage = None;
                         // Bring back everything minimized for the
                         // desktop shots.
+                        self.diag_log(format!(
+                            "capture: restoring {} minimized window(s), settings back",
+                            self.capture_minimized.len()));
                         win::restore_windows(&self.capture_minimized);
                         self.capture_minimized.clear();
                         self.show_settings = true;
@@ -2113,10 +2134,21 @@ impl Host {
                             format!("picket-settings-{name}.png")
                         };
                         let path = win::downloads_dir().join(file);
-                        match std::fs::write(&path, bytes) {
-                            Ok(()) => self.status =
-                                "Screenshot saved to Downloads.".into(),
-                            Err(e) => self.status = format!("Screenshot failed: {e}"),
+                        match std::fs::write(&path, &bytes) {
+                            Ok(()) => {
+                                self.diag_log(format!(
+                                    "capture: saved {} ({} bytes)",
+                                    path.display(), bytes.len()));
+                                self.status =
+                                    "Screenshot saved to Downloads.".into();
+                            }
+                            Err(e) => {
+                                self.diag_log(format!(
+                                    "capture: FAILED writing {}: {e}",
+                                    path.display()));
+                                self.status =
+                                    format!("Screenshot failed: {e}");
+                            }
                         }
                     }
                     _ => self.status = "Screenshot failed.".into(),

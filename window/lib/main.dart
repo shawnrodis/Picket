@@ -331,8 +331,8 @@ class PreviewPainter extends CustomPainter {
           Offset.zero,
           Offset(size.width, size.height),
           const <Color>[
-            Color.fromRGBO(24, 20, 46, 1),
-            Color.fromRGBO(12, 12, 22, 1),
+            Color.fromRGBO(16, 13, 30, 1),
+            Color.fromRGBO(5, 5, 9, 1),
           ],
         ),
     );
@@ -3844,11 +3844,11 @@ class _SettingsPageState extends State<SettingsPage> {
   bool get _light => asBool(_config['light_theme'], false);
 
   Color get _bg =>
-      _light ? const Color.fromRGBO(242, 242, 245, 1) : const Color.fromRGBO(30, 30, 36, 1);
+      _light ? const Color.fromRGBO(242, 242, 245, 1) : const Color.fromRGBO(8, 8, 10, 1);
   Color get _sidebarBg =>
-      _light ? const Color.fromRGBO(232, 232, 238, 1) : const Color.fromRGBO(24, 24, 30, 1);
+      _light ? const Color.fromRGBO(232, 232, 238, 1) : const Color.fromRGBO(4, 4, 6, 1);
   Color get _cardBg =>
-      _light ? Colors.white : const Color.fromRGBO(38, 38, 46, 1);
+      _light ? Colors.white : const Color.fromRGBO(22, 22, 28, 1);
   Color get _border => _light
       ? const Color.fromRGBO(0, 0, 0, 0.10)
       : Colors.white.withValues(alpha: 0.08);
@@ -3882,20 +3882,34 @@ class _SettingsPageState extends State<SettingsPage> {
     super.dispose();
   }
 
-  Future<void> _screenshot([String? name]) async {
+  Future<bool> _screenshot([String? name]) async {
     try {
       final boundary =
           _shotKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-      if (boundary == null) return;
+      if (boundary == null) {
+        diagLog('${DateTime.now().toIso8601String()} capture '
+            'section=${name ?? 'current'} FAILED no boundary');
+        return false;
+      }
       final image = await boundary.toImage(pixelRatio: 2);
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (bytes == null) return;
+      if (bytes == null) {
+        diagLog('${DateTime.now().toIso8601String()} capture '
+            'section=${name ?? 'current'} FAILED no png bytes');
+        return false;
+      }
       _action('screenshot', <String, dynamic>{
         'pngBase64': base64Encode(bytes.buffer.asUint8List()),
         if (name != null) 'name': name,
       });
-    } catch (_) {
-      // Capture failure is non-fatal; host status stays as-is.
+      diagLog('${DateTime.now().toIso8601String()} capture '
+          'section=${name ?? 'current'} sent '
+          '${image.width}x${image.height}');
+      return true;
+    } catch (e) {
+      diagLog('${DateTime.now().toIso8601String()} capture '
+          'section=${name ?? 'current'} FAILED $e');
+      return false;
     }
   }
 
@@ -3914,6 +3928,8 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _screenshotAll() async {
     final original = _tab;
+    diagLog('${DateTime.now().toIso8601String()} capture-all start '
+        'tabs=${kSettingsTabs.length} fromTab=$original');
     for (var i = 0; i < kSettingsTabs.length; i++) {
       if (!mounted) return;
       setState(() => _tab = i);
@@ -3924,8 +3940,16 @@ class _SettingsPageState extends State<SettingsPage> {
       final slug = kSettingsTabs[i].title
           .toLowerCase()
           .replaceAll(RegExp(r'[^a-z0-9]+'), '-');
-      await _screenshot(slug);
+      diagLog('${DateTime.now().toIso8601String()} capture-all '
+          'tab=${kSettingsTabs[i].title} slug=$slug');
+      final ok = await _screenshot(slug);
+      if (!ok) {
+        diagLog('${DateTime.now().toIso8601String()} capture-all '
+            'tab=${kSettingsTabs[i].title} FAILED');
+      }
     }
+    diagLog('${DateTime.now().toIso8601String()} capture-all '
+        'tabs done, desktop shots next (rolled, then expanded)');
     // Then the desktop itself and the desktop with pickets open.
     // The host hides this window and drives those two shots, then
     // reopens settings on the original tab.
