@@ -838,6 +838,39 @@ pub fn pump_messages() {
     }
 }
 
+/// True when the session is locked or disconnected (input
+/// desktop is not "Default", or it cannot be opened at all).
+/// Server mode polls this and goes near-idle while nobody is
+/// looking at the desktop.
+pub fn session_locked() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop,
+            UOI_NAME, DESKTOP_CONTROL_FLAGS,
+        };
+        let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(0x0001)) else {
+            return true;
+        };
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            windows::Win32::Foundation::HANDLE(desk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            (buf.len() * 2) as u32,
+            Some(&mut needed),
+        );
+        let _ = CloseDesktop(desk);
+        if ok.is_err() { return true; }
+        let name: String = buf.iter().take_while(|&&c| c != 0)
+            .map(|&c| char::from_u32(c as u32).unwrap_or('?')).collect();
+        name != "Default"
+    }
+    #[cfg(not(windows))]
+    { false }
+}
+
 pub fn key_down(vk: i32) -> bool {
     #[cfg(windows)]
     unsafe {

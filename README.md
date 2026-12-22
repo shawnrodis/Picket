@@ -33,6 +33,7 @@ Free and open source (GPL-3.0).
 - Import from a Picket or Fences backup (auto-picks the newest
   across both folders, or choose a file)
 - Multi-monitor aware, tray icon
+- Server mode (tray toggle, off by default): low-power polling, no animations, widgets paused, near-idle while locked
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## Screenshots

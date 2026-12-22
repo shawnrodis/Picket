@@ -52,6 +52,12 @@ pub struct Config {
     pub start_with_windows: bool,
     #[serde(default = "default_true")]
     pub diagnostics_enabled: bool,
+    /// Server mode (tray toggle, like Homestead): low-power
+    /// behaviour only — slower polling, no animations, widget
+    /// data paused, near-idle while locked/disconnected. The
+    /// underlying prefs are untouched and restored when off.
+    #[serde(default)]
+    pub server_mode: bool,
     /// Homestead widgets: poll the local Homestead app for
     /// weather/car/thermostat/camera/device data. On by
     /// default; harmless when Homestead is not running.
@@ -147,6 +153,7 @@ impl Default for Config {
             win_d_hide: false,
             start_with_windows: true,
             diagnostics_enabled: true,
+            server_mode: false,
             homestead_widgets: true,
             homestead_camera_fps_mode: default_cam_fps_mode(),
             layouts: std::collections::HashMap::new(),

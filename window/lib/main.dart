@@ -1118,6 +1118,8 @@ class _PicketPageState extends State<PicketPage>
 
   bool get _rolled => asBool(_fence['rolled_up'], false);
   bool get _rollupEnabled => asBool(_style['rollup_enabled'], true);
+  // Server mode: no animations, widget data paused (host-side).
+  bool get _serverMode => asBool(_style['server_mode'], false);
   bool get _locked =>
       asBool(_fence['locked'], false) || asBool(_style['lock_all'], false);
   bool get _keepOpen => asBool(_fence['keep_open'], false);
@@ -1371,6 +1373,11 @@ class _PicketPageState extends State<PicketPage>
           _settleOpacity = 1;
         });
         _settleTimer?.cancel();
+        if (_serverMode) {
+          _settleOpacity = 0;
+          _settleSides = 0;
+          return null;
+        }
         // Decay the settle flash over ~400ms.
         _settleTimer = Timer.periodic(const Duration(milliseconds: 40), (t) {
           if (!mounted) {
@@ -1493,6 +1500,26 @@ class _PicketPageState extends State<PicketPage>
   /// surface stretch icons vertically and step through relayouts;
   /// a region clip costs nothing and content never distorts.
   void _animateReveal(bool expand) {
+    if (_serverMode) {
+      // No animation: jump straight to the final geometry and
+      // report done so host sequencing never waits on us.
+      _send(<String, dynamic>{
+        'type': 'animStart', 'kind': expand ? 'expand' : 'collapse'});
+      _knownX ??= asDouble(_fence['x'], 0);
+      _knownY ??= asDouble(_fence['y'], 0);
+      _knownW ??= asDouble(_fence['w'], 400);
+      _knownH = expand ? _fullHeight : _titlebarPhysical;
+      _revealH = null;
+      _revealAnimating = false;
+      nativeCall('setGeometryReveal', <String, dynamic>{
+        'x': _knownX, 'y': _knownY, 'w': _knownW, 'h': _knownH,
+        'reveal': _knownH, 'radius': _cornerRadiusPhysical,
+      });
+      _send(<String, dynamic>{
+        'type': 'animDone', 'kind': expand ? 'expand' : 'collapse'});
+      if (mounted) setState(() {});
+      return;
+    }
     if (!expand && (_menuOpen || _menuSettling || _resizing)) {
       // Never shrink under a menu (or its exit animation):
       // the clipped remnant painted as an empty pill inside
@@ -2445,6 +2472,11 @@ class _PicketPageState extends State<PicketPage>
     GestureBinding.instance.pointerSignalResolver.register(event, (e) {
       if (e is! PointerScrollEvent) return;
       final delta = e.scrollDelta.dy * 1.1;
+      if (_serverMode) {
+        _offset.value =
+            (_offset.value + delta).clamp(0.0, _maxOffset).toDouble();
+        return;
+      }
       final now = DateTime.now().millisecondsSinceEpoch;
       _diag.event('wheel',
           'delta=${delta.toStringAsFixed(1)} gapMs=${_lastWheelMs == 0 ? -1 : now - _lastWheelMs}');
@@ -2852,8 +2884,11 @@ class _PicketPageState extends State<PicketPage>
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: line(
-              'Homestead is not running on this PC.\n'
-              'Start it and this widget fills in.',
+              _serverMode
+                  ? 'Paused in Server mode.\n'
+                      'Turn Server mode off in the tray to resume.'
+                  : 'Homestead is not running on this PC.\n'
+                      'Start it and this widget fills in.',
               size: 14),
         ),
       );
@@ -4493,6 +4528,9 @@ class _SettingsPageState extends State<SettingsPage> {
             'Hide desktop icons (icons live in pickets)', true),
         _cfgCheck('win_d_hide', 'Win+D hides/shows pickets instantly', false),
         _cfgCheck('start_with_windows', 'Start with Windows', true),
+        _cfgCheck('server_mode',
+            'Server mode (low power: slower polling, no animations, '
+            'widgets paused, near-idle while locked)', false),
         const SizedBox(height: 10),
         Wrap(
           spacing: 10,

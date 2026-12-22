@@ -167,6 +167,12 @@ struct Host {
     show_settings: bool,
     quitting: bool,
     tray: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_server_item: Option<tray_icon::menu::CheckMenuItem>,
+    /// Server mode + locked/disconnected: near-idle until the
+    /// session is back. Logged on transitions only.
+    session_idle: bool,
+    last_lock_check: Instant,
     tray_rx: Option<std::sync::mpsc::Receiver<String>>,
     dirty: bool,
     last_scan: Instant,
@@ -389,7 +395,7 @@ fn main() {
     // loopback bridge. Off unless enabled; absent Homestead just
     // means no data, never an error.
     let homestead_on = std::sync::Arc::new(
-        std::sync::atomic::AtomicBool::new(cfg.homestead_widgets));
+        std::sync::atomic::AtomicBool::new(cfg.homestead_widgets && !cfg.server_mode));
     let (homestead_tx, homestead_rx) =
         std::sync::mpsc::channel::<Option<Value>>();
     let homestead_tx_host = homestead_tx.clone();
@@ -411,7 +417,7 @@ fn main() {
             }
         });
     }
-    let (tray, tray_rx) = make_tray();
+    let (tray, tray_rx, _tray_server_item) = make_tray(cfg.server_mode);
     let (menu_tx, menu_rx) = std::sync::mpsc::channel();
     let mut host = Host {
         cfg,
@@ -430,6 +436,10 @@ fn main() {
         show_settings: !tray_boot,
         quitting: false,
         tray,
+        #[cfg(windows)]
+        tray_server_item: _tray_server_item,
+        session_idle: false,
+        last_lock_check: Instant::now() - Duration::from_secs(10),
         tray_rx,
         dirty: false,
         last_scan: Instant::now(),
@@ -477,7 +487,7 @@ fn main() {
         // thread; pump or right-click does nothing.
         win::pump_messages();
         host.tick();
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(host.loop_sleep_ms()));
     }
     host.shutdown();
 }
@@ -573,7 +583,93 @@ impl Host {
         }
     }
 
+    fn loop_sleep_ms(&self) -> u64 {
+        if self.session_idle { 500 }
+        else if self.cfg.server_mode { 200 }
+        else { 50 }
+    }
+
+    /// Toggle Server mode (tray or Settings). Prefs underneath
+    /// are untouched: widget polling/animation/poll rates are
+    /// derived from this flag, so turning it off restores
+    /// exactly the previous behaviour.
+    fn set_server_mode(&mut self, on: bool) {
+        if self.cfg.server_mode == on { return; }
+        self.cfg.server_mode = on;
+        self.dirty = true;
+        self.state_dirty = true;
+        self.homestead_on.store(
+            self.cfg.homestead_widgets && !on,
+            std::sync::atomic::Ordering::Relaxed);
+        if on { self.homestead = None; }
+        self.sync_tray_server_mode();
+        self.diag_log(format!(
+            "server mode {} (polling slowed, animations off, \
+             widgets paused; prefs kept underneath)",
+            if on { "on" } else { "off" }));
+    }
+
+    fn sync_tray_server_mode(&self) {
+        #[cfg(windows)]
+        {
+            if let Some(item) = &self.tray_server_item {
+                item.set_checked(self.cfg.server_mode);
+            }
+            if let Some(tray) = &self.tray {
+                let _ = tray.set_tooltip(Some(if self.cfg.server_mode {
+                    "Picket \u{2014} Server mode"
+                } else { "Picket" }));
+            }
+        }
+    }
+
+    fn handle_tray_events(&mut self) {
+        if let Some(rx) = &self.tray_rx {
+            let mut ids = Vec::new();
+            while let Ok(id) = rx.try_recv() { ids.push(id); }
+            if !ids.is_empty() { self.state_dirty = true; }
+            for id in ids {
+                match id.as_str() {
+                    "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
+                    "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
+                    "server_mode" => {
+                        let on = !self.cfg.server_mode;
+                        self.set_server_mode(on);
+                    }
+                    "settings" => self.open_settings(),
+                    "quit" => self.quitting = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn tick(&mut self) {
+        // Server mode while locked/disconnected: nobody can see
+        // the desktop, so only watch for unlock + tray clicks.
+        // This is the big idle-CPU saver on a 24/7 server: no
+        // state rebuilds, no widget/camera polling, no scans.
+        if self.cfg.server_mode
+            && self.last_lock_check.elapsed() > Duration::from_secs(2) {
+            self.last_lock_check = Instant::now();
+            let locked = win::session_locked();
+            if locked != self.session_idle {
+                self.session_idle = locked;
+                self.diag_log(format!(
+                    "server mode: session {}",
+                    if locked { "locked/disconnected, pausing" }
+                    else { "active, resuming" }));
+                if !locked { self.state_dirty = true; }
+            }
+        }
+        if self.session_idle {
+            self.handle_tray_events();
+            if self.dirty {
+                self.cfg.save();
+                self.dirty = false;
+            }
+            return;
+        }
         let grant_nonce = self.seq.expand_grant_nonce;
         self.seq.tick_timeout();
         if self.seq.expand_grant_nonce != grant_nonce {
@@ -711,20 +807,7 @@ impl Host {
             }
             self.win_d_was_down = d;
         }
-        if let Some(rx) = &self.tray_rx {
-            let mut ids = Vec::new();
-            while let Ok(id) = rx.try_recv() { ids.push(id); }
-            if !ids.is_empty() { self.state_dirty = true; }
-            for id in ids {
-                match id.as_str() {
-                    "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
-                    "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
-                    "settings" => self.open_settings(),
-                    "quit" => self.quitting = true,
-                    _ => {}
-                }
-            }
-        }
+        self.handle_tray_events();
         if let Some(rx) = &self.update_rx {
             if let Ok(u) = rx.try_recv() {
                 self.state_dirty = true;
@@ -788,7 +871,7 @@ impl Host {
             }
         }
         // Tray-resident for days: re-check so patches are seen.
-        if self.last_update_check.elapsed() > Duration::from_secs(600) {
+        if self.last_update_check.elapsed() > Duration::from_secs(if self.cfg.server_mode { 3600 } else { 600 }) {
             self.start_update_check();
         }
         // Same cadence: drop cached icons so they re-extract.
@@ -797,13 +880,13 @@ impl Host {
         // old artwork stuck for the whole session. Content-
         // hashed filenames make a changed icon a new path, so
         // the windows re-decode instead of serving their cache.
-        if self.last_icon_refresh.elapsed() > Duration::from_secs(600) {
+        if self.last_icon_refresh.elapsed() > Duration::from_secs(if self.cfg.server_mode { 3600 } else { 600 }) {
             self.last_icon_refresh = Instant::now();
             self.icon_cache.clear();
             self.state_dirty = true;
             self.diag_log("icon refresh: re-extracting cached icons".into());
         }
-        if self.last_scan.elapsed() > Duration::from_secs(2) {
+        if self.last_scan.elapsed() > Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
             self.last_scan = Instant::now();
             let items = model::desktop_items();
             if items != self.desktop_items {
@@ -840,7 +923,7 @@ impl Host {
         // Resolution/DPI check at 2/s, not every 50ms tick:
         // idle cost, and a Parsec switch still lands in 500ms.
         let (pw, ph) = if self.last_screen_check.elapsed()
-            > Duration::from_millis(500) {
+            > Duration::from_millis(if self.cfg.server_mode { 5000 } else { 500 }) {
             self.last_screen_check = Instant::now();
             win::primary_monitor_size()
         } else { (0.0, 0.0) };
@@ -1127,7 +1210,7 @@ impl Host {
         let urgent = self.dirty || self.state_dirty
             || seq_sig != self.last_seq_sig;
         if !urgent && self.last_state_build.elapsed()
-            < Duration::from_secs(2) {
+            < Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
             return;
         }
         self.state_dirty = false;
@@ -1260,7 +1343,8 @@ impl Host {
                 // build (20/s idle); cache for 1s.
                 let fresh = self.portal_cache.get(&portal_dir)
                     .filter(|(t, _)| t.elapsed()
-                        < Duration::from_secs(1))
+                        < Duration::from_secs(
+                            if self.cfg.server_mode { 30 } else { 1 }))
                     .map(|(_, v)| v.clone());
                 match fresh {
                     Some(v) => v,
@@ -1340,6 +1424,7 @@ impl Host {
                 "snap_enabled": self.cfg.snap_enabled,
                 "diagnostics_enabled": self.cfg.diagnostics_enabled,
                 "homestead_widgets": self.cfg.homestead_widgets,
+                "server_mode": self.cfg.server_mode,
                 "homestead_camera_fps_mode": self.cfg.homestead_camera_fps_mode,
             },
             "collapseNonce": self.collapse_nonce,
@@ -1355,7 +1440,7 @@ impl Host {
                     .find(|f| f.id == dst).map(|f| f.title.clone())),
             "visible": !self.cfg.hidden,
             "peek": self.peeking(),
-            "homestead": self.homestead,
+            "homestead": if self.cfg.server_mode { Value::Null } else { self.homestead.clone().unwrap_or(Value::Null) },
         }).to_string())
     }
 
@@ -1908,9 +1993,11 @@ impl Host {
             "homestead_widgets" => {
                 self.cfg.homestead_widgets = b;
                 self.homestead_on.store(
-                    b, std::sync::atomic::Ordering::Relaxed);
+                    b && !self.cfg.server_mode,
+                    std::sync::atomic::Ordering::Relaxed);
                 if !b { self.homestead = None; }
             }
+            "server_mode" => self.set_server_mode(b),
             "light_theme" => self.cfg.light_theme = b,
             "hide_shortcut_arrows" => {
                 self.cfg.hide_shortcut_arrows = b;
@@ -2310,7 +2397,7 @@ impl Host {
     fn add_homestead_widget(&mut self, x: f32, y: f32) {
         self.cfg.homestead_widgets = true;
         self.homestead_on.store(
-            true, std::sync::atomic::Ordering::Relaxed);
+            !self.cfg.server_mode, std::sync::atomic::Ordering::Relaxed);
         let mut f = Fence::group("Homestead", x, y, 440.0, 560.0);
         f.page = self.cfg.page;
         f.rolled_up = false;
@@ -2375,17 +2462,20 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver<String>>) {
-    use tray_icon::menu::{Menu, MenuItem};
+fn make_tray(server_mode: bool) -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver<String>>, Option<tray_icon::menu::CheckMenuItem>) {
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuItem};
     let menu = Menu::new();
     let _ = menu.append(&MenuItem::with_id("peek", "Peek", true, None));
     let _ = menu.append(&MenuItem::with_id("toggle", "Hide / show pickets", true, None));
+    let server_item = CheckMenuItem::with_id(
+        "server_mode", "Server mode", true, server_mode, None);
+    let _ = menu.append(&server_item);
     let _ = menu.append(&MenuItem::with_id("settings", "Settings", true, None));
     let _ = menu.append(&MenuItem::with_id("quit", "Quit Picket", true, None));
     let rgba = include_bytes!("../assets/icon5-32.rgba").to_vec();
     let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).ok();
     let tray = icon.and_then(|icon| tray_icon::TrayIconBuilder::new()
-        .with_menu(Box::new(menu)).with_tooltip("Picket").with_icon(icon).build().ok());
+        .with_menu(Box::new(menu)).with_tooltip(if server_mode { "Picket \u{2014} Server mode" } else { "Picket" }).with_icon(icon).build().ok());
     let (tx, rx) = std::sync::mpsc::channel();
     let tx_menu = tx.clone();
     std::thread::spawn(move || {
@@ -2405,11 +2495,11 @@ fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver
             }
         }
     });
-    (tray, Some(rx))
+    (tray, Some(rx), Some(server_item))
 }
 #[cfg(not(windows))]
-fn make_tray() -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver<String>>) {
-    (None, None)
+fn make_tray(_server_mode: bool) -> (Option<tray_icon::TrayIcon>, Option<std::sync::mpsc::Receiver<String>>, Option<()>) {
+    (None, None, None)
 }
 #[cfg(not(windows))]
 mod tray_icon {
