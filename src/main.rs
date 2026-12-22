@@ -1354,6 +1354,7 @@ impl Host {
                     || self.status.starts_with("Downloading"),
             })),
             "configDir": model::config_dir().to_string_lossy(),
+            "downloadsDir": win::downloads_dir().to_string_lossy(),
             "restoreTab": self.settings_tab_restore,
         }).to_string()
     }
@@ -2151,7 +2152,12 @@ impl Host {
                             }
                         }
                     }
-                    _ => self.status = "Screenshot failed.".into(),
+                    _ => {
+                        self.diag_log(format!(
+                            "capture: FAILED invalid screenshot payload ({} base64 chars)",
+                            b64.len()));
+                        self.status = "Screenshot failed.".into();
+                    }
                 }
             }
             _ => {}

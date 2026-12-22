@@ -89,6 +89,12 @@ class Host {
     }
   }
 
+  Future<void> flush() async {
+    try {
+      await _socket?.flush();
+    } catch (_) {}
+  }
+
   Future<void> connect(int port, String mode, int id) async {
     try {
       final socket = await Socket.connect(InternetAddress.loopbackIPv4, port);
@@ -889,23 +895,32 @@ String diagnosticsLogPath() {
 final List<String> _diagPending = <String>[];
 Timer? _diagFlushTimer;
 
+/// Write buffered diagnostics now. Capture-all must flush before
+/// asking the host for desktop shots: the host ends this settings
+/// process, which would otherwise lose the last ~500ms of lines
+/// (Layout/About) and make a finished run look truncated.
+Future<void> flushDiagLog() async {
+  _diagFlushTimer?.cancel();
+  _diagFlushTimer = null;
+  if (_diagPending.isEmpty) return;
+  final lines = List<String>.of(_diagPending);
+  _diagPending.clear();
+  try {
+    final file = File(diagnosticsLogPath());
+    await file.parent.create(recursive: true);
+    if (await file.exists() && await file.length() > 1000000) {
+      await file.writeAsString(''); // rotate: keep it shareable
+    }
+    await file.writeAsString('${lines.join('\n')}\n',
+        mode: FileMode.append, flush: true);
+  } catch (_) {}
+}
+
 void diagLog(String line) {
   _diagPending.add(line);
   _diagFlushTimer ??= Timer(const Duration(milliseconds: 500), () {
     _diagFlushTimer = null;
-    final lines = List<String>.of(_diagPending);
-    _diagPending.clear();
-    unawaited(() async {
-      try {
-        final file = File(diagnosticsLogPath());
-        await file.parent.create(recursive: true);
-        if (await file.exists() && await file.length() > 1000000) {
-          await file.writeAsString(''); // rotate: keep it shareable
-        }
-        await file.writeAsString('${lines.join('\n')}\n',
-            mode: FileMode.append);
-      } catch (_) {}
-    }());
+    unawaited(flushDiagLog());
   });
 }
 
@@ -3905,10 +3920,30 @@ class _SettingsPageState extends State<SettingsPage> {
             'section=${name ?? 'current'} FAILED no png bytes');
         return false;
       }
+      final png = bytes.buffer.asUint8List();
+      // Write straight to Downloads instead of shipping megabytes
+      // of base64 PNG over the host socket: with capture-all the
+      // queued socket writes never landed as saved files (only
+      // the host-driven desktop shots did). The host tells us the
+      // real Downloads folder (it may be redirected, e.g. D:).
+      final downloads = asString(_state['downloadsDir']);
+      if (downloads.isNotEmpty) {
+        final fileName = (name == null || name.isEmpty)
+            ? 'picket-settings.png'
+            : 'picket-settings-$name.png';
+        final sep = downloads.endsWith('\\') ? '' : '\\';
+        final path = '$downloads$sep$fileName';
+        await File(path).writeAsBytes(png, flush: true);
+        diagLog('${DateTime.now().toIso8601String()} capture '
+            'section=${name ?? 'current'} saved $path '
+            '(${png.length} bytes) ${image.width}x${image.height}');
+        return true;
+      }
       _action('screenshot', <String, dynamic>{
-        'pngBase64': base64Encode(bytes.buffer.asUint8List()),
+        'pngBase64': base64Encode(png),
         if (name != null) 'name': name,
       });
+      await widget.host.flush();
       diagLog('${DateTime.now().toIso8601String()} capture '
           'section=${name ?? 'current'} sent '
           '${image.width}x${image.height}');
@@ -3937,6 +3972,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final original = _tab;
     diagLog('${DateTime.now().toIso8601String()} capture-all start '
         'tabs=${kSettingsTabs.length} fromTab=$original');
+    var saved = 0;
     for (var i = 0; i < kSettingsTabs.length; i++) {
       if (!mounted) return;
       setState(() => _tab = i);
@@ -3950,13 +3986,16 @@ class _SettingsPageState extends State<SettingsPage> {
       diagLog('${DateTime.now().toIso8601String()} capture-all '
           'tab=${kSettingsTabs[i].title} slug=$slug');
       final ok = await _screenshot(slug);
+      if (ok) saved++;
       if (!ok) {
         diagLog('${DateTime.now().toIso8601String()} capture-all '
             'tab=${kSettingsTabs[i].title} FAILED');
       }
     }
     diagLog('${DateTime.now().toIso8601String()} capture-all '
-        'tabs done, desktop shots next (rolled, then expanded)');
+        'tabs done saved=$saved/${kSettingsTabs.length}, '
+        'desktop shots next (rolled, then expanded)');
+    await flushDiagLog();
     // Then the desktop itself and the desktop with pickets open.
     // The host hides this window and drives those two shots, then
     // reopens settings on the original tab.
