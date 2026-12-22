@@ -52,6 +52,10 @@ class FlutterWindow : public Win32Window {
   void SendSnap(int sides, const RECT& rect);
   void SendSettle(int sides, const RECT& rect);
   void SendDisplayChange(const char* reason);
+  // Z-order: pickets sit at the very bottom unless peek, hover-
+  // expanded, menu open, or being dragged (raised_ from Dart).
+  void EnforceBottom(const char* reason);
+  void SendZOrder(const char* event, const char* reason);
 
   // Drag/resize behaviour (picket mode unless noted).
   void HandleMoving(RECT* rect);
@@ -81,6 +85,8 @@ class FlutterWindow : public Win32Window {
   bool locked_ = false;
   // Peek temporarily raises a picket above other windows.
   bool peek_ = false;
+  // Dart-reported temporary raise (hover expand/menu/drag).
+  bool raised_ = false;
   bool in_size_move_ = false;
   bool synthetic_dpi_ = false;
   // Snap sides (L=1, T=2, R=4, B=8) as of the last snap event / settle.

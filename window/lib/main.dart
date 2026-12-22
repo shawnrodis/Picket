@@ -1101,6 +1101,7 @@ class _PicketPageState extends State<PicketPage>
   double? _knownW;
   double? _knownH;
   bool? _lastPeek;
+  bool? _lastRaised;
   bool? _lastLocked;
   String? _lastPortalDir;
   Offset _menuAnchor = Offset.zero;
@@ -1385,6 +1386,10 @@ class _PicketPageState extends State<PicketPage>
             }
           });
         });
+      case 'zOrder':
+        _diag.event(asString(args['event'], 'z-order'),
+            'reason=${args['reason']} peek=${args['peek']} '
+            'raised=${args['raised']}');
       case 'displayChanged':
         _scheduleDisplayResync(
             asString(args['reason'], 'display'), args);
@@ -1397,6 +1402,23 @@ class _PicketPageState extends State<PicketPage>
         }
     }
     return null;
+  }
+
+  /// Temporary z-raise only while hover-expanded, a menu is
+  /// open/settling, or resizing. At rest (rolled or pinned
+  /// open) the picket belongs at the very bottom, under every
+  /// normal window; native also re-bottoms on a timer if a
+  /// click/activation left it floating over an app window.
+  void _syncZOrder() {
+    final raised =
+        _hoverExpanded || _menuOpen || _menuSettling || _resizing;
+    if (_lastRaised != raised) {
+      _lastRaised = raised;
+      _diag.event(raised ? 'z-raise-request' : 'z-lower-request',
+          'hoverExpanded=$_hoverExpanded menu=$_menuOpen '
+          'settling=$_menuSettling resizing=$_resizing');
+      nativeCall('setRaised', <String, dynamic>{'raised': raised});
+    }
   }
 
   /// Push host state that the native window must mirror: geometry (only
@@ -1427,6 +1449,7 @@ class _PicketPageState extends State<PicketPage>
         }
       }
     }
+    _syncZOrder();
     _syncGeometry();
   }
 
@@ -3217,6 +3240,7 @@ class _PicketPageState extends State<PicketPage>
     final portal = _portal;
     final fade = asBool(style['fade_until_mouseover'], false);
     _diag.enabled = asBool(style['diagnostics_enabled'], true);
+    _syncZOrder();
 
     // Icon grid pre-rendered even while rolled (clipped by the
     // titlebar window/region): opening never pays grid build +

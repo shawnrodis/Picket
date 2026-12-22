@@ -549,6 +549,9 @@ bool FlutterWindow::OnCreate() {
   // Register the channel before the first frame so Dart can set the real
   // geometry immediately on startup.
   SetupMethodChannel();
+  if (mode_ != WindowMode::kSettings) {
+    ::SetTimer(GetHandle(), 0x5A4F, 700, nullptr);
+  }
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -564,6 +567,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (GetHandle() != nullptr) ::KillTimer(GetHandle(), 0x5A4F);
   if (snap_ghost_ != nullptr) {
     ::DestroyWindow(snap_ghost_);
     snap_ghost_ = nullptr;
@@ -643,6 +647,66 @@ void FlutterWindow::ApplyRevealRegion() {
   }
 }
 
+
+void FlutterWindow::SendZOrder(const char* event, const char* reason) {
+  if (!channel_) return;
+  flutter::EncodableMap arguments;
+  arguments[flutter::EncodableValue(std::string("event"))] =
+      flutter::EncodableValue(std::string(event));
+  arguments[flutter::EncodableValue(std::string("reason"))] =
+      flutter::EncodableValue(std::string(reason));
+  arguments[flutter::EncodableValue(std::string("peek"))] =
+      flutter::EncodableValue(peek_);
+  arguments[flutter::EncodableValue(std::string("raised"))] =
+      flutter::EncodableValue(raised_);
+  channel_->InvokeMethod(
+      "zOrder",
+      std::make_unique<flutter::EncodableValue>(std::move(arguments)));
+}
+
+// A picket must never sit above a normal window at rest. Geometry
+// calls already pass HWND_BOTTOM, but a click/activation, a stuck
+// peek, or a window opened/restored around it could leave a rolled
+// titlebar floating over app windows with nothing to send it back
+// (seen over Utility Closet via Parsec). This runs on a timer and
+// on deactivation: if any visible normal window below us overlaps
+// us, we are wrongly above it -- drop to the bottom and log it.
+void FlutterWindow::EnforceBottom(const char* reason) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr || mode_ == WindowMode::kSettings || peek_ ||
+      raised_ || in_size_move_ || !::IsWindowVisible(hwnd)) {
+    return;
+  }
+  const LONG_PTR ex = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  RECT mine{};
+  if (!::GetWindowRect(hwnd, &mine)) return;
+  bool above_normal = false;
+  for (HWND below = ::GetWindow(hwnd, GW_HWNDNEXT); below != nullptr;
+       below = ::GetWindow(below, GW_HWNDNEXT)) {
+    if (!::IsWindowVisible(below) || ::IsIconic(below)) continue;
+    wchar_t cls[64]{};
+    ::GetClassNameW(below, cls, 64);
+    const std::wstring name(cls);
+    if (name == L"PicketWindow" || name == L"PicketRecycleWindow" ||
+        name == L"Progman" || name == L"WorkerW" ||
+        name == L"Shell_TrayWnd" || name == L"Shell_SecondaryTrayWnd") {
+      continue;
+    }
+    RECT other{};
+    RECT overlap{};
+    if (::GetWindowRect(below, &other) &&
+        ::IntersectRect(&overlap, &mine, &other)) {
+      above_normal = true;
+      break;
+    }
+  }
+  if (!above_normal && !(ex & WS_EX_TOPMOST)) return;
+  // HWND_BOTTOM also clears topmost.
+  ::SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  SendZOrder("z-rebottom", reason);
+}
+
 void FlutterWindow::SetupMethodChannel() {
   channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -663,7 +727,10 @@ void FlutterWindow::SetupMethodChannel() {
           result->Success();
           if (!locked_ && hwnd != nullptr) {
             ::ReleaseCapture();
+            ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            EnforceBottom("drag-end");
           }
         } else if (method == "startResize") {
           const std::string edge =
@@ -682,7 +749,10 @@ void FlutterWindow::SetupMethodChannel() {
           result->Success();
           if (hwnd != nullptr) {
             ::ReleaseCapture();
+            ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, hit_test, 0);
+            EnforceBottom("resize-end");
           }
         } else if (method == "setGeometry") {
           if (arguments != nullptr && hwnd != nullptr) {
@@ -696,7 +766,7 @@ void FlutterWindow::SetupMethodChannel() {
                 1, static_cast<int>(std::lround(GetDouble(*arguments, "h", 0))));
             UINT flags = SWP_NOACTIVATE;
             HWND insert_after = nullptr;
-            if (mode_ != WindowMode::kSettings && !peek_) {
+            if (mode_ != WindowMode::kSettings && !peek_ && !raised_) {
               insert_after = HWND_BOTTOM;
             } else {
               flags |= SWP_NOZORDER;
@@ -739,7 +809,7 @@ void FlutterWindow::SetupMethodChannel() {
                       GetDouble(*arguments, "h", 0))));
               UINT flags = SWP_NOACTIVATE;
               HWND insert_after = nullptr;
-              if (mode_ != WindowMode::kSettings && !peek_) {
+              if (mode_ != WindowMode::kSettings && !peek_ && !raised_) {
                 insert_after = HWND_BOTTOM;
               } else {
                 flags |= SWP_NOZORDER;
@@ -821,6 +891,21 @@ void FlutterWindow::SetupMethodChannel() {
             ::SetWindowPos(hwnd, peek_ ? HWND_TOPMOST : HWND_BOTTOM, 0, 0,
                            0, 0,
                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+          }
+          SendZOrder(peek_ ? "z-peek-on" : "z-peek-off", "dart");
+          result->Success();
+        } else if (method == "setRaised") {
+          const bool raised =
+              arguments ? GetBool(*arguments, "raised", false) : false;
+          if (raised != raised_) {
+            raised_ = raised;
+            if (mode_ == WindowMode::kPicket && hwnd != nullptr &&
+                !peek_) {
+              ::SetWindowPos(hwnd, raised_ ? HWND_TOP : HWND_BOTTOM,
+                             0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            SendZOrder(raised_ ? "z-raise" : "z-lower", "dart");
           }
           result->Success();
         } else if (method == "setLocked") {
@@ -1325,10 +1410,22 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
                                       WPARAM const wparam,
                                       LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_TIMER:
+      if (wparam == 0x5A4F) {
+        EnforceBottom("timer");
+        return 0;
+      }
+      break;
+    case WM_ACTIVATE:
+      if (LOWORD(wparam) == WA_INACTIVE) {
+        EnforceBottom("deactivate");
+      }
+      break;
     case WM_WINDOWPOSCHANGING: {
-      // Pickets live at the bottom of the z-order, even while being
-      // dragged, unless peeking. Position and size are never touched.
-      if (mode_ != WindowMode::kSettings && !peek_) {
+      // Pickets live at the bottom of the z-order unless peeking,
+      // hover-expanded/menu (raised_), or mid drag/resize.
+      if (mode_ != WindowMode::kSettings && !peek_ && !raised_ &&
+          !in_size_move_) {
         auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
         if (pos != nullptr) {
           pos->hwndInsertAfter = HWND_BOTTOM;
