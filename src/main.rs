@@ -179,6 +179,7 @@ struct Host {
     portal_nav: HashMap<u64, PathBuf>,
     portal_filter: HashMap<u64, String>,
     last_screen: String,
+    pending_screen: Option<(String, Instant)>,
     win_d_was_down: bool,
     icon_cache: HashMap<PathBuf, String>,
     /// Icons re-extract on initial load (empty cache) and every
@@ -441,6 +442,7 @@ fn main() {
         portal_nav: HashMap::new(),
         portal_filter: HashMap::new(),
         last_screen: String::new(),
+        pending_screen: None,
         win_d_was_down: false,
         icon_cache: HashMap::new(),
         last_icon_refresh: Instant::now(),
@@ -863,7 +865,43 @@ impl Host {
                     self.cfg.layout_screen.clone()
                 };
             }
-            if key != self.last_screen {
+            // Wake/display transients: monitors re-enumerate
+            // over ~1s and the primary can briefly be the
+            // 175% portrait display or a fallback mode.
+            // Scaling geometry/ui_scale to a transient key
+            // (and missing the return) blew the widget up.
+            // Only a key stable for 1.5s is a real change.
+            let mut screen_stable = key == self.last_screen;
+            if key == self.last_screen {
+                if let Some((pending, since)) =
+                    self.pending_screen.take() {
+                    self.diag_log(format!(
+                        "screen transient discarded {pending} after {}ms (back to {key}) ui_scale={:.3}",
+                        since.elapsed().as_millis(),
+                        self.cfg.ui_scale));
+                }
+            } else {
+                match &self.pending_screen {
+                    Some((pending, since)) if *pending == key => {
+                        screen_stable =
+                            since.elapsed() >= Duration::from_millis(1500);
+                        if screen_stable {
+                            self.diag_log(format!(
+                                "screen stable {key} after {}ms, applying",
+                                since.elapsed().as_millis()));
+                            self.pending_screen = None;
+                        }
+                    }
+                    _ => {
+                        self.diag_log(format!(
+                            "screen candidate {} -> {key} ui_scale={:.3}, waiting for stable",
+                            self.last_screen, self.cfg.ui_scale));
+                        self.pending_screen =
+                            Some((key.clone(), Instant::now()));
+                    }
+                }
+            }
+            if screen_stable && key != self.last_screen {
                 if let Some((ow, oh, odpi)) = parse_screen_key(
                     &self.last_screen) {
                     // Proportions are fractions of the screen:
@@ -910,7 +948,7 @@ impl Host {
                 self.last_screen = key.clone();
                 self.dirty = true;
             }
-            if self.cfg.layout_screen != key {
+            if screen_stable && self.cfg.layout_screen != key {
                 self.cfg.layout_screen = key;
                 self.dirty = true;
             }

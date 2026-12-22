@@ -1013,7 +1013,7 @@ class PicketPage extends StatefulWidget {
 }
 
 class _PicketPageState extends State<PicketPage>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   // Scroll state for the custom-painted items surface. The offset
   // is a notifier feeding the painter directly: a scroll frame
   // rebuilds no widgets and lays out nothing.
@@ -1063,6 +1063,8 @@ class _PicketPageState extends State<PicketPage>
   int _expandGrantNonce = 0;
   bool _waitingExpand = false;
   Timer? _hoverIntentTimer;
+  Timer? _displayResyncTimer;
+  String _lastMetricsSig = '';
 
   // Selection is a notifier so selecting an icon rebuilds only the
   // two affected cells, not the whole grid.
@@ -1154,6 +1156,7 @@ class _PicketPageState extends State<PicketPage>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _chaseTicker = createTicker(_chaseTick);
     SchedulerBinding.instance.addTimingsCallback(_diag.addTimings);
     _heightAnim = AnimationController(
@@ -1242,6 +1245,8 @@ class _PicketPageState extends State<PicketPage>
   void dispose() {
     _collapseTimer?.cancel();
     _hoverIntentTimer?.cancel();
+    _displayResyncTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _diagEndTimer?.cancel();
     _filterTimer?.cancel();
     _settleTimer?.cancel();
@@ -1261,6 +1266,52 @@ class _PicketPageState extends State<PicketPage>
     _filter.dispose();
     kWindowChannel.setMethodCallHandler(null);
     super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    final view = ui.PlatformDispatcher.instance.views.first;
+    final sig = 'dpr=${view.devicePixelRatio} '
+        'physical=${view.physicalSize} uiScale=$_uiScale';
+    if (sig != _lastMetricsSig) {
+      _lastMetricsSig = sig;
+      _diag.event('metrics-change', sig);
+      _scheduleDisplayResync('metrics');
+    }
+  }
+
+  // Wake/display/DPI change: Flutter can keep the secondary
+  // monitor's 175% DPR after the window is back on the 100%
+  // primary (log 22:42: uiScale=1.0 dpr=1.75 titlebar=126),
+  // blowing the whole UI up. Reassert host physical geometry
+  // and force a redraw once displays settle; log scale before
+  // and after so the next wake is diagnosable.
+  void _scheduleDisplayResync(String reason,
+      [Map<String, dynamic> args = const <String, dynamic>{}]) {
+    _diag.event('display-resync',
+        'reason=$reason nativeDpi=${args['dpi']} dpr=$_dpr '
+        'uiScale=$_uiScale rect=${args['x']},${args['y']} '
+        '${args['w']}x${args['h']} titlebarPhys=$_titlebarPhysical');
+    _displayResyncTimer?.cancel();
+    _displayResyncTimer =
+        Timer(const Duration(milliseconds: 400), () {
+      if (!mounted) return;
+      _knownX = null;
+      _knownY = null;
+      _knownW = null;
+      _knownH = null;
+      _syncFromState();
+      nativeCall('refreshDpi', const <String, dynamic>{});
+      nativeCall('forceRedraw', const <String, dynamic>{});
+      setState(() {});
+      Timer(const Duration(milliseconds: 300), () {
+        if (!mounted) return;
+        setState(() {});
+        _diag.event('display-resync-done',
+            'reason=$reason dpr=$_dpr uiScale=$_uiScale '
+            'titlebarPhys=$_titlebarPhysical');
+      });
+    });
   }
 
   Future<dynamic> _onNativeCall(MethodCall call) async {
@@ -1334,6 +1385,9 @@ class _PicketPageState extends State<PicketPage>
             }
           });
         });
+      case 'displayChanged':
+        _scheduleDisplayResync(
+            asString(args['reason'], 'display'), args);
       case 'dropped':
         final files = asList(args['files'])
             .map((Object? f) => f.toString())

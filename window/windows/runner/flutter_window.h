@@ -51,6 +51,7 @@ class FlutterWindow : public Win32Window {
   void SendGeometry();
   void SendSnap(int sides, const RECT& rect);
   void SendSettle(int sides, const RECT& rect);
+  void SendDisplayChange(const char* reason);
 
   // Drag/resize behaviour (picket mode unless noted).
   void HandleMoving(RECT* rect);
@@ -81,6 +82,7 @@ class FlutterWindow : public Win32Window {
   // Peek temporarily raises a picket above other windows.
   bool peek_ = false;
   bool in_size_move_ = false;
+  bool synthetic_dpi_ = false;
   // Snap sides (L=1, T=2, R=4, B=8) as of the last snap event / settle.
   int snapped_sides_ = 0;
   int last_sent_snap_ = -1;

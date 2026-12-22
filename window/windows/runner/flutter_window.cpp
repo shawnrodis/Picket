@@ -769,6 +769,39 @@ void FlutterWindow::SetupMethodChannel() {
             }
           }
           result->Success();
+        } else if (method == "refreshDpi") {
+          // Flutter can keep the secondary monitor's DPR
+          // (1.75) after wake while this window is back on
+          // the 100% primary. Re-send WM_DPICHANGED with the
+          // window's real DPI so the engine recomputes its
+          // pixel ratio, then reassert frame/child size.
+          if (hwnd != nullptr) {
+            const UINT dpi = ::GetDpiForWindow(hwnd);
+            RECT rect{};
+            ::GetWindowRect(hwnd, &rect);
+            synthetic_dpi_ = true;
+            ::SendMessageW(hwnd, WM_DPICHANGED,
+                           (static_cast<WPARAM>(dpi) << 16) | dpi,
+                           reinterpret_cast<LPARAM>(&rect));
+            synthetic_dpi_ = false;
+            ::SetWindowPos(hwnd, nullptr, rect.left, rect.top,
+                           RectWidth(rect), RectHeight(rect),
+                           SWP_NOZORDER | SWP_NOACTIVATE |
+                               SWP_FRAMECHANGED);
+            const RECT client = GetClientArea();
+            HWND child = flutter_controller_
+                ? flutter_controller_->view()->GetNativeWindow()
+                : nullptr;
+            if (child != nullptr) {
+              ::MoveWindow(child, client.left, client.top,
+                           RectWidth(client), RectHeight(client),
+                           TRUE);
+            }
+          }
+          if (flutter_controller_) {
+            flutter_controller_->ForceRedraw();
+          }
+          result->Success();
         } else if (method == "forceRedraw") {
           // Clean repaint on demand: clears stale surface
           // remnants (empty pill in the title bar after a
@@ -873,6 +906,30 @@ void FlutterWindow::SendSettle(int sides, const RECT& rect) {
   channel_->InvokeMethod(
       "settle",
       std::make_unique<flutter::EncodableValue>(std::move(arguments)));
+}
+
+void FlutterWindow::SendDisplayChange(const char* reason) {
+  if (!channel_) return;
+  RECT rect{};
+  ::GetWindowRect(GetHandle(), &rect);
+  flutter::EncodableMap arguments;
+  arguments[flutter::EncodableValue(std::string("reason"))] =
+      flutter::EncodableValue(std::string(reason));
+  arguments[flutter::EncodableValue(std::string("dpi"))] =
+      flutter::EncodableValue(static_cast<int32_t>(
+          GetHandle() ? ::GetDpiForWindow(GetHandle()) : 0));
+  arguments[flutter::EncodableValue(std::string("x"))] =
+      flutter::EncodableValue(static_cast<double>(rect.left));
+  arguments[flutter::EncodableValue(std::string("y"))] =
+      flutter::EncodableValue(static_cast<double>(rect.top));
+  arguments[flutter::EncodableValue(std::string("w"))] =
+      flutter::EncodableValue(static_cast<double>(RectWidth(rect)));
+  arguments[flutter::EncodableValue(std::string("h"))] =
+      flutter::EncodableValue(static_cast<double>(RectHeight(rect)));
+  channel_->InvokeMethod(
+      "displayChanged",
+      std::make_unique<flutter::EncodableValue>(std::move(arguments)));
+  if (flutter_controller_) flutter_controller_->ForceRedraw();
 }
 
 int FlutterWindow::ComputeSnappedSides(
@@ -1345,6 +1402,34 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
     case WM_DWMCOMPOSITIONCHANGED:
       if (mode_ == WindowMode::kPicket) {
         ApplyPicketBackdrop();
+      }
+      break;
+
+    case WM_DPICHANGED: {
+      // Per-monitor V2: lparam is the suggested rect. Settings
+      // takes it; picket geometry is host-owned physical px,
+      // so Dart reasserts it instead (applying the suggested
+      // 175% rect, or ignoring the message entirely, left
+      // Flutter at a stale DPR and the UI blown up on wake).
+      // Fall through so the Flutter engine updates its DPR.
+      if (mode_ == WindowMode::kSettings && lparam != 0) {
+        const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
+        ::SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                       RectWidth(*suggested), RectHeight(*suggested),
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+      }
+      if (!synthetic_dpi_) SendDisplayChange("dpi-changed");
+      break;
+    }
+
+    case WM_DISPLAYCHANGE:
+      SendDisplayChange("display-change");
+      break;
+
+    case WM_POWERBROADCAST:
+      if (wparam == PBT_APMRESUMEAUTOMATIC ||
+          wparam == PBT_APMRESUMESUSPEND) {
+        SendDisplayChange("resume");
       }
       break;
 
