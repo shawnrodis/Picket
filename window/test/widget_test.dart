@@ -335,4 +335,31 @@ void main() {
     }
     await tester.pump(const Duration(milliseconds: 600));
   });
+
+  testWidgets('changelog toast shows once and dismisses',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(400, 170);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final host = Host();
+    host.state.value = <String, dynamic>{
+      'type': 'state',
+      'toast': <String, dynamic>{
+        'tag': 'v1.2.0',
+        'text': 'Automatic updates are here.',
+      },
+      'x': 100, 'y': 100, 'w': 400, 'h': 170, 'dpiScale': 1,
+    };
+    await tester.pumpWidget(PicketRoot(mode: 'toast', host: host));
+    await tester.pump();
+    expect(find.text('Picket updated to v1.2.0'), findsOneWidget);
+    expect(find.text('Automatic updates are here.'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pump();
+    expect(
+      host.sentWithoutSocket
+          .any((Json e) => e['type'] == 'dismissToast'),
+      isTrue,
+    );
+  });
 }

@@ -256,7 +256,12 @@ impl Config {
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(config_dir());
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(config_path(), s);
+            // Atomic via tmp+rename: an auto-update restart (or
+            // a crash) mid-save must never truncate the layout.
+            let tmp = config_dir().join("config.json.tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, config_path());
+            }
         }
     }
     /// Daily layout backup, keep most recent 7.

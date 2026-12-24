@@ -155,13 +155,41 @@ struct Host {
     conn_rx: std::sync::mpsc::Receiver<(String, TcpStream)>,
     event_rx: std::sync::mpsc::Receiver<(String, String)>,
     dblclick_rx: std::sync::mpsc::Receiver<win::DesktopEvent>,
-    update_rx: Option<std::sync::mpsc::Receiver<Option<updater::UpdateInfo>>>,
+    update_rx: Option<std::sync::mpsc::Receiver<updater::CheckOutcome>>,
     update: Option<updater::UpdateInfo>,
     // Install chained onto the in-flight fresh check:
     // Some(true) = reinstall (install even if up to date),
-    // Some(false) = update now (only if still offered).
+    // Some(false) = update now (only if still offered). The
+    // automatic path needs neither: an offered update downloads
+    // and stages itself, then restarts at a safe moment.
     pending_install: Option<bool>,
     pending_since: Option<Instant>,
+    /// Background download+verify+stage in flight.
+    download_rx: Option<std::sync::mpsc::Receiver<
+        Result<updater::StagedUpdate, String>>>,
+    download_force: bool,
+    /// Verified installer waiting for a safe restart moment.
+    staged: Option<updater::StagedUpdate>,
+    /// Why the last check ran (launch/periodic/wake/unlock/
+    /// settings/manual), for the once-per-check log line.
+    update_trigger: &'static str,
+    update_failures: u32,
+    next_update_check: Instant,
+    /// Last deferral reason logged, so a long game logs once.
+    defer_logged: Option<&'static str>,
+    /// Earliest retry after a failed helper launch.
+    restart_retry_after: Instant,
+    last_tick_at: Instant,
+    started_at: Instant,
+    /// New build must stay up 20s to prove healthy; repeated
+    /// early deaths roll back to the previous version.
+    health_pending: bool,
+    health_healthy: bool,
+    /// Changelog toast after an auto-update: shown once,
+    /// dismissible, auto-expires. (tag, text)
+    toast: Option<(String, String)>,
+    toast_shown_at: Option<Instant>,
+    next_toast_check: Instant,
     status: String,
     peek_until: Option<Instant>,
     show_settings: bool,
@@ -275,6 +303,7 @@ fn window_exe() -> PathBuf {
 
 fn main() {
     if updater::apply_update_mode() { return; }
+    if updater::apply_rollback_mode() { return; }
     win::init_dpi();
     // Jump-list / taskbar commands: --settings, --toggle, --quit.
     // Boot launch (Start with Windows passes --tray): pickets +
@@ -351,6 +380,7 @@ fn main() {
                 let v: Value = serde_json::from_str(hello.trim()).unwrap_or(Value::Null);
                 let key = match v["hello"].as_str() {
                     Some("settings") => "settings".to_string(),
+                    Some("toast") => "toast".to_string(),
                     Some("recycle") => "recycle".to_string(),
                     Some("show-settings") => "host".to_string(),
                     Some("picket") => format!("picket:{}", v["id"].as_u64().unwrap_or(0)),
@@ -387,6 +417,51 @@ fn main() {
             f.x = nx; f.y = ny; f.w = nw;
             if !f.rolled_up { f.h = nh; }
             placed.push((f.x, f.y, f.w, nh));
+        }
+    }
+    // A staged update deferred past a game/lock/reboot applies
+    // on this fresh opening, before any picket window spawns:
+    // save the exact layout/settings/bin spot, hand off to the
+    // helper, exit. It relaunches us with the same surface
+    // (tray boot stays tray, manual launch reopens Settings),
+    // and every picket restores together on that launch.
+    // Crash-on-first-launch rollback: a build that died before
+    // proving healthy on repeated launches restores the
+    // previous version untouched and suppresses itself.
+    let health = if command == "tray" || command == "showSettings" {
+        updater::health_on_launch()
+    } else {
+        updater::HealthAction::Healthy
+    };
+    if let updater::HealthAction::Rollback { attempts } = health {
+        cfg.save();
+        let relaunch = if tray_boot { "--tray" } else { "--settings" };
+        updater::update_log(format!(
+            "update health FAILED version=v{} attempts={attempts} \
+             (died before proving healthy); rolling back to previous \
+             version, relaunch={relaunch}", updater::VERSION));
+        match updater::launch_rollback(relaunch) {
+            Ok(()) => return,
+            Err(e) => updater::update_log(format!(
+                "update rollback launch FAILED: {e}; continuing startup")),
+        }
+    }
+    if command == "tray" || command == "showSettings" {
+        let (staged, note) = updater::load_staged();
+        if let Some(note) = note { updater::update_log(note); }
+        if let Some(staged) = staged {
+            cfg.save();
+            let relaunch = if tray_boot { "--tray" } else { "--settings" };
+            updater::update_log(format!(
+                "update restart on launch tag={} fences={} bin={:?} \
+                 relaunch={relaunch} (staged earlier, applying untouched)",
+                staged.tag, cfg.fences.len(), cfg.recycle_pos));
+            match updater::launch_install(&staged, relaunch) {
+                Ok(()) => return,
+                Err(e) => updater::update_log(format!(
+                    "update launch-apply failed: {e}; continuing startup, \
+                     will retry at a safe moment")),
+            }
         }
     }
     win::set_start_with_windows(cfg.start_with_windows);
@@ -430,10 +505,29 @@ fn main() {
         conn_rx,
         event_rx,
         dblclick_rx: win::desktop_events(),
+        // Fresh opening check; periodic/wake/unlock checks are
+        // scheduled from its result. Nothing to press.
         update_rx: Some(updater::check_async()),
         update: None,
         pending_install: None,
         pending_since: None,
+        download_rx: None,
+        download_force: false,
+        staged: None,
+        update_trigger: "launch",
+        update_failures: 0,
+        next_update_check: Instant::now()
+            + Duration::from_secs(updater::CHECK_INTERVAL_SECS),
+        defer_logged: None,
+        restart_retry_after: Instant::now(),
+        last_tick_at: Instant::now(),
+        started_at: Instant::now(),
+        health_pending: matches!(health,
+            updater::HealthAction::Pending { .. }),
+        health_healthy: health == updater::HealthAction::Healthy,
+        toast: None,
+        toast_shown_at: None,
+        next_toast_check: Instant::now(),
         status: String::new(),
         peek_until: None,
         show_settings: !tray_boot,
@@ -486,6 +580,11 @@ fn main() {
         recycle_cache: None,
         recycle_place_sig: String::new(),
     };
+    updater::update_log(format!(
+        "{} role={} server_mode={}",
+        updater::status_line(),
+        updater::detect_role(host.cfg.server_mode).label(),
+        host.cfg.server_mode));
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
         // thread; pump or right-click does nothing.
@@ -511,19 +610,36 @@ fn post_camera_setting(tx: std::sync::mpsc::Sender<Option<Value>>, body: Value) 
 
 impl Host {
     fn shutdown(&mut self) {
+        // Kill AND wait: an update helper installs as soon as
+        // this process exits, and a lingering window process
+        // would lock window\ files under the installer.
         for (_, mut c) in self.children.drain() {
             let _ = c.proc.kill();
+            let _ = c.proc.wait();
         }
         win::set_desktop_icons_visible(true);
         if self.dirty { self.cfg.save(); }
     }
 
     /// Start an update check unless one is already in flight
-    /// (that result is fresh enough to chain onto).
-    fn start_update_check(&mut self) {
+    /// (that result is fresh enough to chain onto). Triggers:
+    /// launch (fresh opening), periodic (hourly while running,
+    /// the already-open-apps case), wake, unlock, settings,
+    /// manual. Install never waits for a press.
+    fn start_update_check(&mut self, trigger: &'static str) {
         if self.update_rx.is_none() {
             self.last_update_check = Instant::now();
+            self.update_trigger = trigger;
             self.update_rx = Some(updater::check_async());
+        }
+    }
+
+    /// Bring a check forward (wake/unlock) unless one ran
+    /// recently; the hourly schedule remains the backstop.
+    fn maybe_check_on_resume(&mut self, trigger: &'static str) {
+        if self.update_rx.is_none()
+            && self.last_update_check.elapsed() > Duration::from_secs(600) {
+            self.start_update_check(trigger);
         }
     }
 
@@ -534,8 +650,358 @@ impl Host {
         if !self.show_settings {
             self.show_settings = true;
             self.state_dirty = true;
-            self.start_update_check();
+            self.start_update_check("settings");
         }
+    }
+
+    fn schedule_next_check(&mut self, delay: Duration) {
+        self.next_update_check = Instant::now() + delay;
+    }
+
+    /// Start the background download for an offered (or
+    /// hand-forced reinstall) build, unless it is already
+    /// downloading or already staged.
+    fn start_download(&mut self, info: updater::UpdateInfo, force: bool) {
+        if self.download_rx.is_some() { return; }
+        if self.staged.as_ref()
+            .map(|st| st.fingerprint == info.fingerprint && !force)
+            .unwrap_or(false) {
+            return;
+        }
+        updater::update_log(format!(
+            "update download start tag={} size={} force={force} \
+             (background, no press needed)", info.tag, info.size));
+        self.status = format!("Downloading update {}...", info.tag);
+        self.state_dirty = true;
+        self.download_force = force;
+        self.download_rx = Some(updater::stage_async(info, force));
+    }
+
+    /// Restart into the staged update when safe. `force_now`
+    /// is only the hand-pressed Update now fallback; the
+    /// automatic path defers past fullscreen apps and drags
+    /// and applies at the next idle moment (or next launch).
+    fn attempt_staged_restart(&mut self, force_now: bool) {
+        let Some(staged) = self.staged.clone() else { return };
+        if !force_now && Instant::now() < self.restart_retry_after {
+            return;
+        }
+        let blocker = updater::restart_blocker(
+            win::fullscreen_app_active(),
+            updater::in_trimedx_shift_now(),
+            win::key_down(win::VK_LBUTTON),
+            self.menu_open,
+            self.capture_stage.is_some());
+        if let Some(reason) = blocker {
+            if !force_now {
+                if self.defer_logged != Some(reason) {
+                    self.defer_logged = Some(reason);
+                    updater::update_log(format!(
+                        "update restart deferred tag={} reason={reason}; \
+                         will restart when idle or on next launch",
+                        staged.tag));
+                    updater::write_status(
+                        updater::detect_role(self.cfg.server_mode),
+                        "staged", &staged.tag, 0);
+                    self.status = format!(
+                        "Update {} ready - restarting when idle.",
+                        staged.tag);
+                    self.state_dirty = true;
+                }
+                // Re-check the blocker every couple of seconds,
+                // not every 50ms tick.
+                self.restart_retry_after =
+                    Instant::now() + Duration::from_secs(2);
+                return;
+            }
+        }
+        self.defer_logged = None;
+        // Preserve pickets/layout/settings/bin spot exactly:
+        // config is the whole state, saved unconditionally
+        // before the helper is spawned. Shutdown then kills
+        // the window processes; relaunch respawns every
+        // picket together, Fences-style, never staggered.
+        self.cfg.save();
+        self.dirty = false;
+        let relaunch = if self.show_settings {
+            "--settings"
+        } else { "--tray" };
+        updater::update_log(format!(
+            "update restart tag={} fences={} bin={:?} settings_open={} \
+             server_mode={} relaunch={relaunch}{}",
+            staged.tag, self.cfg.fences.len(), self.cfg.recycle_pos,
+            self.show_settings, self.cfg.server_mode,
+            if force_now { " (Update now pressed)" } else { "" }));
+        match updater::launch_install(&staged, relaunch) {
+            Ok(()) => {
+                self.status = "Restarting to finish update...".into();
+                self.quitting = true;
+            }
+            Err(e) => {
+                updater::update_log(format!(
+                    "update restart launch FAILED tag={}: {e}; \
+                     retrying in 300s, staged update kept", staged.tag));
+                self.status = format!("Update restart failed: {e}");
+                self.state_dirty = true;
+                self.restart_retry_after =
+                    Instant::now() + Duration::from_secs(300);
+            }
+        }
+    }
+
+    /// Automatic-update state machine, run every tick —
+    /// including server-mode locked/disconnected, so a headless
+    /// server updates behind the lock with nothing special to
+    /// press and no UAC (per-user silent installer).
+    fn update_tick(&mut self) {
+        // --- check result ---
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.update_rx = None;
+                    self.state_dirty = true;
+                    let pending = self.pending_install.take();
+                    self.pending_since = None;
+                    let manual = self.status.starts_with("Checking")
+                        || pending.is_some();
+                    match outcome {
+                        updater::CheckOutcome::Info {
+                            info, not_modified } => {
+                            self.update_failures = 0;
+                            let delay = updater::next_check_delay(
+                                0, None, updater::jitter_secs());
+                            self.schedule_next_check(delay);
+                            let role = updater::detect_role(
+                                self.cfg.server_mode);
+                            updater::write_status(
+                                role,
+                                if info.suppressed_rollback {
+                                    "rolled-back-suppressed"
+                                } else if info.offer {
+                                    "update-offered"
+                                } else { "up-to-date" },
+                                &info.tag, delay.as_secs());
+                            let downgrade = updater::is_newer(
+                                updater::VERSION, &info.tag);
+                            updater::update_log(format!(
+                                "update check trigger={} result={} tag={} \
+                                 current=v{} not_modified={not_modified} \
+                                 next_check_in={}s",
+                                self.update_trigger,
+                                if downgrade { "older-release-refused" }
+                                else if info.offer { "update-offered" }
+                                else { "up-to-date" },
+                                info.tag, updater::VERSION,
+                                delay.as_secs()));
+                            if downgrade {
+                                if manual {
+                                    self.status = format!(
+                                        "Latest release {} is older than \
+                                         v{} - not installing.",
+                                        info.tag, updater::VERSION);
+                                }
+                            } else if pending == Some(true) {
+                                // Hand-pressed Reinstall / patch:
+                                // bypasses rollout staging.
+                                self.start_download(info.clone(), true);
+                            } else if info.offer {
+                                // Staged rollout: server first,
+                                // main PC ~1h later. A hand press
+                                // (pending Some(false)) bypasses.
+                                let wait = if pending == Some(false) {
+                                    0
+                                } else {
+                                    updater::rollout_wait_secs(
+                                        role,
+                                        updater::rollout_first_seen(
+                                            &info.fingerprint,
+                                            info.asset_updated_epoch),
+                                        updater::now_epoch(), false)
+                                };
+                                if wait > 0 {
+                                    updater::update_log(format!(
+                                        "update rollout deferred tag={} \
+                                         role=main wait={wait}s \
+                                         (server takes it first; \
+                                         Update now bypasses)",
+                                        info.tag));
+                                    self.status = format!(
+                                        "Update {} available - \
+                                         installing automatically \
+                                         within the hour.", info.tag);
+                                    // Wake up when rollout opens,
+                                    // not a full hour later.
+                                    self.schedule_next_check(
+                                        Duration::from_secs(
+                                            wait.min(delay.as_secs())));
+                                } else {
+                                    // The automatic path: download
+                                    // and stage untouched, restart
+                                    // when safe.
+                                    self.start_download(
+                                        info.clone(), false);
+                                }
+                            } else if info.suppressed_rollback {
+                                if manual {
+                                    self.status = format!(
+                                        "{} was rolled back after \
+                                         crashing; waiting for a newer \
+                                         build (Reinstall overrides).",
+                                        info.tag);
+                                }
+                            } else if manual {
+                                self.status = "You're up to date.".into();
+                            }
+                            self.update = Some(info);
+                        }
+                        updater::CheckOutcome::Failed {
+                            reason, retry_after } => {
+                            self.update_failures += 1;
+                            let delay = updater::next_check_delay(
+                                self.update_failures, retry_after,
+                                updater::jitter_secs());
+                            self.schedule_next_check(delay);
+                            updater::write_status(
+                                updater::detect_role(
+                                    self.cfg.server_mode),
+                                "check-failed", "", delay.as_secs());
+                            updater::update_log(format!(
+                                "update check trigger={} result=failed \
+                                 reason={reason} failures={} \
+                                 retry_in={}s",
+                                self.update_trigger,
+                                self.update_failures, delay.as_secs()));
+                            if manual {
+                                self.status =
+                                    "Update check failed - will retry \
+                                     automatically.".into();
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if self.last_update_check.elapsed()
+                        > Duration::from_secs(25) {
+                        // Check thread wedged past its own 15s
+                        // timeout: drop it and back off rather
+                        // than orphaning the schedule.
+                        self.update_rx = None;
+                        self.pending_install = None;
+                        self.pending_since = None;
+                        self.update_failures += 1;
+                        let delay = updater::next_check_delay(
+                            self.update_failures, None,
+                            updater::jitter_secs());
+                        self.schedule_next_check(delay);
+                        updater::update_log(format!(
+                            "update check trigger={} result=timeout \
+                             failures={} retry_in={}s",
+                            self.update_trigger, self.update_failures,
+                            delay.as_secs()));
+                        if self.status.starts_with("Checking") {
+                            self.status = "Update check timed out - \
+                                will retry automatically.".into();
+                        }
+                        self.state_dirty = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                }
+            }
+        }
+        // --- download result ---
+        if let Some(rx) = &self.download_rx {
+            match rx.try_recv() {
+                Ok(Ok(staged)) => {
+                    self.download_rx = None;
+                    self.state_dirty = true;
+                    updater::update_log(format!(
+                        "update download verified+staged tag={} size={} \
+                         digest={} force={}",
+                        staged.tag, staged.size,
+                        if staged.digest.is_empty() {
+                            "none-provided".to_string()
+                        } else {
+                            staged.digest.chars().take(19).collect()
+                        },
+                        staged.force));
+                    self.status = format!(
+                        "Update {} ready - restarting when idle.",
+                        staged.tag);
+                    self.staged = Some(staged);
+                    self.defer_logged = None;
+                    self.restart_retry_after = Instant::now();
+                }
+                Ok(Err(e)) => {
+                    self.download_rx = None;
+                    self.state_dirty = true;
+                    self.update_failures += 1;
+                    let delay = updater::next_check_delay(
+                        self.update_failures, None,
+                        updater::jitter_secs());
+                    self.schedule_next_check(delay);
+                    updater::update_log(format!(
+                        "update download FAILED reason={e} failures={} \
+                         retry_in={}s (next check re-downloads)",
+                        self.update_failures, delay.as_secs()));
+                    self.status =
+                        "Update download failed - will retry \
+                         automatically.".into();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.download_rx = None;
+                }
+            }
+        }
+        // --- health proof + changelog toast (once) ---
+        if self.health_pending
+            && self.started_at.elapsed() > Duration::from_secs(20) {
+            self.health_pending = false;
+            self.health_healthy = true;
+            updater::mark_healthy();
+            updater::update_log(format!(
+                "update health ok version=v{} uptime=20s",
+                updater::VERSION));
+        }
+        if self.toast.is_none() && self.toast_shown_at.is_none()
+            && !self.session_idle
+            && Instant::now() >= self.next_toast_check {
+            self.next_toast_check =
+                Instant::now() + Duration::from_secs(2);
+            if let Some((tag, text)) = updater::load_pending_toast() {
+                if updater::toast_should_show(&tag, self.health_healthy)
+                    && !win::fullscreen_app_active() {
+                    // Shown once: clear the pending record as it
+                    // appears; kept in About as last changelog.
+                    updater::clear_pending_toast();
+                    updater::record_last_changelog(&tag, &text);
+                    updater::update_log(format!(
+                        "update toast shown tag={tag} (dismissible, \
+                         auto-expires 90s)"));
+                    self.toast = Some((tag, text));
+                    self.toast_shown_at = Some(Instant::now());
+                    self.state_dirty = true;
+                }
+            }
+        }
+        if self.toast.is_some()
+            && self.toast_shown_at
+                .map(|t| t.elapsed() > Duration::from_secs(90))
+                .unwrap_or(false) {
+            self.toast = None;
+            self.state_dirty = true;
+            updater::update_log(
+                "update toast expired undismissed".into());
+        }
+        // --- periodic check while running (already-open apps) ---
+        if self.update_rx.is_none() && self.download_rx.is_none()
+            && Instant::now() >= self.next_update_check {
+            self.start_update_check("periodic");
+        }
+        // --- restart when safe ---
+        self.attempt_staged_restart(false);
     }
 
     /// Show a native menu on its own thread; result lands in
@@ -649,6 +1115,16 @@ impl Host {
     }
 
     fn tick(&mut self) {
+        // Wake detection: the loop sleeps at most 500ms, so a
+        // multi-minute gap between ticks means the machine
+        // slept (or the process was frozen). Bring the update
+        // check forward — network usually returns with wake,
+        // and the failure backoff covers it when it lags.
+        let tick_gap = self.last_tick_at.elapsed();
+        self.last_tick_at = Instant::now();
+        if tick_gap > Duration::from_secs(90) {
+            self.maybe_check_on_resume("wake");
+        }
         // Server mode while locked/disconnected: nobody can see
         // the desktop, so only watch for unlock + tray clicks.
         // This is the big idle-CPU saver on a 24/7 server: no
@@ -663,9 +1139,19 @@ impl Host {
                     "server mode: session {}",
                     if locked { "locked/disconnected, pausing" }
                     else { "active, resuming" }));
-                if !locked { self.state_dirty = true; }
+                if !locked {
+                    self.state_dirty = true;
+                    // Unlock / RDP reconnect: check now rather
+                    // than waiting out the hourly schedule.
+                    self.maybe_check_on_resume("unlock");
+                }
             }
         }
+        // Automatic updates run even while locked/disconnected
+        // in server mode: check, background download, staged
+        // restart behind the lock, pickets restore together on
+        // unlock. Nothing special to press on the server.
+        self.update_tick();
         if self.session_idle {
             self.handle_tray_events();
             if self.dirty {
@@ -812,72 +1298,6 @@ impl Host {
             self.win_d_was_down = d;
         }
         self.handle_tray_events();
-        if let Some(rx) = &self.update_rx {
-            if let Ok(u) = rx.try_recv() {
-                self.state_dirty = true;
-                let pending = self.pending_install.take();
-                self.pending_since = None;
-                match (&u, pending) {
-                    // Never install an older release over this build.
-                    (Some(info), Some(_))
-                        if updater::is_newer(updater::VERSION, &info.tag) =>
-                    {
-                        self.status = format!(
-                            "Latest release {} is older than v{} — not installing.",
-                            info.tag, updater::VERSION);
-                    }
-                    (Some(info), Some(force)) if force || info.offer => {
-                        let info = info.clone();
-                        self.status = "Downloading...".into();
-                        match updater::download_and_install(&info) {
-                            Ok(()) => self.quitting = true,
-                            Err(e) => self.status = e,
-                        }
-                    }
-                    (Some(_), Some(_)) =>
-                        self.status = "You're up to date.".into(),
-                    (None, Some(_)) =>
-                        self.status =
-                            "Update check failed — try again.".into(),
-                    _ => {
-                        // Clear the "Checking..." status with the
-                        // result — it used to hang forever after a
-                        // manual check.
-                        if self.status.starts_with("Checking") {
-                            self.status = match &u {
-                                Some(info) if info.offer =>
-                                    format!("Update available: {}", info.tag),
-                                Some(_) => "You're up to date.".into(),
-                                None =>
-                                    "Update check failed — try again.".into(),
-                            };
-                        }
-                    }
-                }
-                self.update = u;
-                self.update_rx = None;
-            } else if self.status.starts_with("Checking")
-                && self.pending_since
-                    .map(|t| t.elapsed() > Duration::from_secs(25))
-                    .unwrap_or_else(|| self.last_update_check.elapsed()
-                        > Duration::from_secs(25)) {
-                // Timed out from when the user asked, not from when
-                // an earlier background check happened to start:
-                // chaining onto a stale in-flight check used to
-                // orphan the pending install instantly and the
-                // banner button looked dead.
-                self.state_dirty = true;
-                self.diag_log("update check timed out".into());
-                self.status = "Update check timed out — try again.".into();
-                self.update_rx = None;
-                self.pending_install = None;
-                self.pending_since = None;
-            }
-        }
-        // Tray-resident for days: re-check so patches are seen.
-        if self.last_update_check.elapsed() > Duration::from_secs(if self.cfg.server_mode { 3600 } else { 600 }) {
-            self.start_update_check();
-        }
         // Same cadence: drop cached icons so they re-extract.
         // An app update can change its icon while its shortcut
         // (path/mtime/size) stays identical; without this the
@@ -1125,6 +1545,8 @@ impl Host {
         }
         let (mode, id) = if key == "settings" {
             ("settings", "0".to_string())
+        } else if key == "toast" {
+            ("toast", "0".to_string())
         } else if key == "recycle" {
             ("recycle", "0".to_string())
         } else {
@@ -1185,6 +1607,7 @@ impl Host {
         }
         let mut desired: Vec<String> = Vec::new();
         if self.show_settings { desired.push("settings".into()); }
+        if self.toast.is_some() { desired.push("toast".into()); }
         if !self.cfg.hidden {
             // Desktop icons are hidden as a layer, which would
             // take the Recycle Bin with them; it stays loose as
@@ -1228,6 +1651,8 @@ impl Host {
         for key in desired {
             let state = if key == "settings" {
                 self.settings_state()
+            } else if key == "toast" {
+                self.toast_state()
             } else if key == "recycle" {
                 self.recycle_state()
             } else {
@@ -1501,6 +1926,21 @@ impl Host {
         }).to_string())
     }
 
+    fn toast_state(&self) -> String {
+        // Bottom-right of the primary work area, above taskbar.
+        let (wx, wy, ww, wh) = win::primary_work_area();
+        let dpi = win::dpi_scale_at(wx + ww - 20.0, wy + wh - 20.0);
+        let (w, h) = (400.0 * dpi, 170.0 * dpi);
+        let (tag, text) = self.toast.clone().unwrap_or_default();
+        json!({
+            "type": "state",
+            "toast": { "tag": tag, "text": text },
+            "x": wx + ww - w - 16.0, "y": wy + wh - h - 16.0,
+            "w": w, "h": h,
+            "dpiScale": dpi,
+        }).to_string()
+    }
+
     fn settings_state(&mut self) -> String {
         // Backup folders were scanned on every state build.
         let fresh = self.backups_cache.as_ref()
@@ -1528,11 +1968,34 @@ impl Host {
             "hasBackup": has_backup,
             "backups": backups,
             "update": self.update.as_ref().map(|u| json!({
-                "tag": u.tag, "isNewer": u.is_newer, "offer": u.offer,
+                "tag": self.staged.as_ref()
+                    .map(|st| st.tag.clone())
+                    .unwrap_or_else(|| u.tag.clone()),
+                "isNewer": u.is_newer,
+                // Banner stays through download/stage/defer; it
+                // is informational now, install is automatic.
+                "offer": u.offer || self.staged.is_some()
+                    || self.download_rx.is_some(),
+                "phase": if self.staged.is_some() {
+                        if self.defer_logged.is_some() {
+                            "deferred"
+                        } else { "staged" }
+                    } else if self.download_rx.is_some() {
+                        "downloading"
+                    } else if u.offer { "available" }
+                    else { "none" },
                 "busy": self.pending_install.is_some()
+                    || self.download_rx.is_some()
                     || self.status.starts_with("Checking")
                     || self.status.starts_with("Downloading"),
             })),
+            "fleet": {
+                "role": updater::detect_role(
+                    self.cfg.server_mode).label(),
+                "status": updater::status_line(),
+            },
+            "lastChangelog": updater::last_changelog()
+                .map(|(tag, text)| json!({"tag": tag, "text": text})),
             "configDir": model::config_dir().to_string_lossy(),
             "downloadsDir": win::downloads_dir().to_string_lossy(),
             "restoreTab": self.settings_tab_restore,
@@ -1544,6 +2007,15 @@ impl Host {
         let ty = v["type"].as_str().unwrap_or("");
         if key == "settings" {
             self.handle_settings_event(v);
+            return;
+        }
+        if key == "toast" {
+            if ty == "dismissToast" {
+                self.toast = None;
+                self.state_dirty = true;
+                updater::update_log(
+                    "update toast dismissed".into());
+            }
             return;
         }
         if key == "recycle" {
@@ -2235,41 +2707,40 @@ impl Host {
                 self.status = "Rules applied.".into();
             }
             "checkUpdate" => {
-                self.start_update_check();
+                // Manual fallback; automatic checks run anyway.
+                self.start_update_check("manual");
                 self.status = "Checking...".into();
             }
-            // Banner "Update now": the banner only exists because
-            // a check already offered this exact asset, so install
-            // that offer directly (digest-verified on download,
-            // downgrade refused). Re-checking first made the
-            // button look dead whenever the fresh check chained
-            // onto a stale in-flight one or failed silently with
-            // its status below the fold. "Reinstall / patch" has
-            // no cached offer to trust, so it fresh-checks and
-            // chains the install onto the result.
+            // Banner "Update now" fallback: never required (the
+            // automatic path downloads, stages, and restarts on
+            // its own), but pressing it acts immediately — a
+            // staged update restarts now even if deferred, an
+            // offered one starts downloading now.
             "updateNow" => {
                 self.diag_log(format!(
-                    "updateNow clicked cached_offer={}",
+                    "updateNow clicked staged={} cached_offer={}",
+                    self.staged.is_some(),
                     self.update.as_ref().map(|u| u.offer).unwrap_or(false)));
-                match self.update.clone() {
-                    Some(info) if info.offer
-                        && !updater::is_newer(updater::VERSION, &info.tag) =>
-                    {
-                        self.status = "Downloading...".into();
-                        match updater::download_and_install(&info) {
-                            Ok(()) => self.quitting = true,
-                            Err(e) => {
-                                self.diag_log(format!(
-                                    "updateNow install failed: {e}"));
-                                self.status = e;
-                            }
+                if self.staged.is_some() {
+                    self.attempt_staged_restart(true);
+                } else if self.download_rx.is_some() {
+                    self.status =
+                        "Downloading update - it will restart \
+                         itself when ready.".into();
+                } else {
+                    match self.update.clone() {
+                        Some(info) if info.offer
+                            && !updater::is_newer(
+                                updater::VERSION, &info.tag) => {
+                            self.start_download(info, false);
                         }
-                    }
-                    _ => {
-                        self.pending_install = Some(false);
-                        self.pending_since = Some(Instant::now());
-                        self.start_update_check();
-                        self.status = "Checking for latest build...".into();
+                        _ => {
+                            self.pending_install = Some(false);
+                            self.pending_since = Some(Instant::now());
+                            self.start_update_check("manual");
+                            self.status =
+                                "Checking for latest build...".into();
+                        }
                     }
                 }
             }
@@ -2277,7 +2748,7 @@ impl Host {
                 self.diag_log("reinstall clicked".into());
                 self.pending_install = Some(true);
                 self.pending_since = Some(Instant::now());
-                self.start_update_check();
+                self.start_update_check("manual");
                 self.status = "Checking for latest build...".into();
             }
             "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),

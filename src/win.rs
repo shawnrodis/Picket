@@ -885,6 +885,73 @@ pub const VK_LWIN: i32 = 0x5B;
 pub const VK_RWIN: i32 = 0x5C;
 pub const VK_CONTROL: i32 = 0x11;
 
+/// True when a fullscreen app (game, presentation) owns the
+/// screen, so an automatic-update restart must wait. Two
+/// signals: SHQueryUserNotificationState reporting a D3D
+/// fullscreen / presentation session, or the foreground window
+/// covering its whole monitor (borderless fullscreen). The
+/// desktop shell and our own windows never count; a merely
+/// maximized window leaves the taskbar uncovered and does not
+/// count either. Locked/disconnected does not count — a
+/// headless server must still update behind the lock.
+pub fn fullscreen_app_active() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHQueryUserNotificationState(state: *mut i32) -> i32;
+        }
+        let mut state = 0i32;
+        if SHQueryUserNotificationState(&mut state) >= 0
+            && matches!(state, 3 | 4) {
+            // 3 = QUNS_RUNNING_D3D_FULL_SCREEN,
+            // 4 = QUNS_PRESENTATION_MODE.
+            return true;
+        }
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowRect,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        };
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() { return false; }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(fg, &mut class);
+        let class = String::from_utf16_lossy(
+            &class[..n.max(0) as usize]);
+        if matches!(class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() { return false; }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut info).as_bool() {
+            return false;
+        }
+        let m = info.rcMonitor;
+        r.left <= m.left && r.top <= m.top
+            && r.right >= m.right && r.bottom >= m.bottom
+    }
+    #[cfg(not(windows))]
+    { false }
+}
+
 pub fn cursor_pos() -> (f32, f32) {
     #[cfg(windows)]
     unsafe {

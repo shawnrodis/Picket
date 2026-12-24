@@ -578,7 +578,8 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project,
     // Other picket processes find each other by this class name.
     window_class_name_ =
         mode_ == WindowMode::kRecycle ? L"PicketRecycleWindow"
-                                      : L"PicketWindow";
+        : (mode_ == WindowMode::kToast ? L"PicketToastWindow"
+                                       : L"PicketWindow");
     window_style_ = WS_POPUP | WS_CLIPCHILDREN;
     // No taskbar button, no Alt-Tab entry.
     window_ex_style_ = WS_EX_TOOLWINDOW;
@@ -621,7 +622,7 @@ bool FlutterWindow::OnCreate() {
                                 nullptr);
   ::ChangeWindowMessageFilterEx(GetHandle(), 0x0049, MSGFLT_ALLOW, nullptr);
 
-  if (mode_ == WindowMode::kPicket) {
+  if (mode_ == WindowMode::kPicket || mode_ == WindowMode::kToast) {
     ApplyPicketBackdrop();
   } else if (mode_ == WindowMode::kRecycle) {
     // Transparent desktop-icon window: extend the DWM frame so

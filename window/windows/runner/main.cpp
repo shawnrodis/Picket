@@ -56,6 +56,9 @@ WindowMode ParseMode(const std::vector<std::string>& arguments) {
     if (value == "recycle") {
       return WindowMode::kRecycle;
     }
+    if (value == "toast") {
+      return WindowMode::kToast;
+    }
   }
   return WindowMode::kSettings;
 }
@@ -97,12 +100,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance,
       mode == WindowMode::kPicket
           ? Win32Window::Size(520, 34)
           : (mode == WindowMode::kRecycle ? Win32Window::Size(84, 104)
-                                          : Win32Window::Size(980, 680));
+             : (mode == WindowMode::kToast ? Win32Window::Size(400, 170)
+                                           : Win32Window::Size(980, 680)));
   const std::wstring title = mode == WindowMode::kPicket
                                  ? L"Picket"
                                  : (mode == WindowMode::kRecycle
                                         ? L"Recycle Bin"
-                                        : L"Picket Settings");
+                                        : (mode == WindowMode::kToast
+                                               ? L"Picket"
+                                               : L"Picket Settings"));
   if (!window.Create(title, origin, size)) {
     return EXIT_FAILURE;
   }

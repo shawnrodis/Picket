@@ -19,6 +19,8 @@ enum class WindowMode {
   kSettings,
   // Loose Recycle Bin desktop icon (frameless, transparent).
   kRecycle,
+  // Changelog toast after an auto-update (frameless, raised).
+  kToast,
 };
 
 // A window that does nothing but host a Flutter view, plus the thin Win32

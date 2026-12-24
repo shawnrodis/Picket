@@ -1,4 +1,4 @@
-// Picket v1.1.0 — Flutter UI for picket windows and the settings window.
+// Picket v1.2.0 — Flutter UI for picket windows and the settings window.
 // The Rust host owns all state; this process is a thin view. It connects to
 // the host over loopback TCP (newline-delimited JSON) and talks to the
 // native Windows runner over the 'picket/window' method channel for window
@@ -228,7 +228,9 @@ class PicketRoot extends StatelessWidget {
               ? SettingsPage(host: host, state: state)
               : (mode == 'recycle'
                   ? RecyclePage(host: host, state: state)
-                  : PicketPage(host: host, state: state)),
+                  : (mode == 'toast'
+                      ? ToastPage(host: host, state: state)
+                      : PicketPage(host: host, state: state))),
         );
       },
     );
@@ -543,7 +545,7 @@ class PreviewPainter extends CustomPainter {
         );
         _label(canvas, const Offset(110, 62), 'Picket');
         _label(canvas, const Offset(365, 62),
-            version.isEmpty ? 'v1.1.0' : 'v$version');
+            version.isEmpty ? 'v1.2.0' : 'v$version');
       default: // Welcome: desktop with pickets + draw-to-create.
         _fence(canvas, const Rect.fromLTWH(24, 16, 180, 92), 'Programs', false);
         _fence(canvas, const Rect.fromLTWH(224, 16, 180, 26), 'Folders', true);
@@ -3828,6 +3830,99 @@ List<Rect> binWorkAreas(Object? raw) {
   return out;
 }
 
+
+/// Changelog toast after an automatic update: small, bottom-
+/// right, dismissible, shown once (host clears the pending
+/// record as it appears and auto-expires it after 90s).
+class ToastPage extends StatefulWidget {
+  const ToastPage({super.key, required this.host, required this.state});
+
+  final Host host;
+  final Json? state;
+
+  @override
+  State<ToastPage> createState() => _ToastPageState();
+}
+
+class _ToastPageState extends State<ToastPage> {
+  bool _placed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    final toast = asJson(state?['toast']);
+    final tag = asString(toast['tag']);
+    final text = asString(toast['text'], 'Picket was updated.');
+    if (state != null && !_placed) {
+      _placed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        nativeCall('setGeometry', <String, dynamic>{
+          'x': asDouble(state['x'], 100),
+          'y': asDouble(state['y'], 100),
+          'w': asDouble(state['w'], 400),
+          'h': asDouble(state['h'], 170),
+        });
+        // Stay above normal windows until dismissed/expired;
+        // pickets sink, the toast must be seen.
+        nativeCall('setRaised', <String, dynamic>{'raised': true});
+      });
+    }
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Container(
+        margin: const EdgeInsets.all(6),
+        padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+        decoration: BoxDecoration(
+          color: const Color.fromRGBO(16, 18, 24, 0.96),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: kAccent.withValues(alpha: 0.55)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                const Icon(Icons.system_update_outlined,
+                    size: 18, color: kAccent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    tag.isEmpty
+                        ? 'Picket updated'
+                        : 'Picket updated to $tag',
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  color: Colors.white70,
+                  tooltip: 'Dismiss',
+                  onPressed: () => widget.host
+                      .send(<String, dynamic>{'type': 'dismissToast'}),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Expanded(
+              child: SingleChildScrollView(
+                child: Text(
+                  text,
+                  style: const TextStyle(
+                      fontSize: 12.5, color: Colors.white70),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class RecyclePage extends StatefulWidget {
   const RecyclePage({super.key, required this.host, required this.state});
 
@@ -5169,7 +5264,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _aboutTab() {
-    final version = asString(_state['version'], '1.1.0');
+    final version = asString(_state['version'], '1.2.0');
     return <Widget>[
       _card(null, <Widget>[
         Row(
@@ -5198,6 +5293,32 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ],
         ),
+        const SizedBox(height: 16),
+        Text(
+          'Updates install automatically: checked on launch and '
+          'hourly while running, downloaded in the background, '
+          'restarted at a quiet moment (never mid-game or during '
+          'your Tue-Sat 12:30-9pm shift). The server takes a '
+          'build first, this PC about an hour later. Buttons '
+          'below are a manual fallback, never required.',
+          style: TextStyle(fontSize: 12.5, color: _muted),
+        ),
+        if (asJson(_state['fleet'])['role'] != null) ...<Widget>[
+          const SizedBox(height: 6),
+          Text(
+            'This machine: ${asString(asJson(_state['fleet'])['role'])}'
+            ' - ${asString(asJson(_state['fleet'])['status'])}',
+            style: TextStyle(fontSize: 11.5, color: _muted),
+          ),
+        ],
+        if (_state['lastChangelog'] is Map) ...<Widget>[
+          const SizedBox(height: 6),
+          Text(
+            'Last update ${asString(asJson(_state['lastChangelog'])['tag'])}: '
+            '${asString(asJson(_state['lastChangelog'])['text'])}',
+            style: TextStyle(fontSize: 11.5, color: _muted),
+          ),
+        ],
         const SizedBox(height: 16),
         _cfgCheck('diagnostics_enabled', 'Enable diagnostics log', true),
         const SizedBox(height: 10),
@@ -5282,9 +5403,18 @@ class _SettingsPageState extends State<SettingsPage> {
     if (update == null || !asBool(update['offer'], false)) {
       return const SizedBox.shrink();
     }
-    final label = asBool(update['isNewer'], false)
-        ? 'Update available: ${asString(update['tag'])}'
-        : 'Patched build available';
+    final phase = asString(update['phase'], 'available');
+    final label = switch (phase) {
+      'downloading' =>
+        'Downloading update ${asString(update['tag'])} in the background',
+      'staged' =>
+        'Update ${asString(update['tag'])} ready - restarting when idle',
+      'deferred' =>
+        'Update ${asString(update['tag'])} ready - waiting for a quiet moment',
+      _ => asBool(update['isNewer'], false)
+          ? 'Update available: ${asString(update['tag'])}'
+          : 'Patched build available',
+    };
     // Pressing Update now used to look dead: all feedback went
     // to the status line below the fold at the page bottom.
     // Show progress/failure in the banner itself.
@@ -5294,7 +5424,8 @@ class _SettingsPageState extends State<SettingsPage> {
         (busy ||
             status.contains('failed') ||
             status.contains('timed out') ||
-            status.contains('up to date'));
+            status.contains('up to date') ||
+            status.contains('automatically'));
     return Container(
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -5331,9 +5462,15 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
           ),
+          // Fallback only: install is automatic by default.
+          // Pressing acts now (bypasses rollout/quiet deferral).
           _primaryButton(
-            busy ? 'Working…' : 'Update now',
-            busy ? () {} : () => _action('updateNow'),
+            phase == 'downloading'
+                ? 'Working…'
+                : (phase == 'staged' || phase == 'deferred'
+                    ? 'Restart now'
+                    : 'Update now'),
+            phase == 'downloading' ? () {} : () => _action('updateNow'),
           ),
         ],
       ),

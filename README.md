@@ -34,6 +34,7 @@ Free and open source (GPL-3.0).
   across both folders, or choose a file)
 - Multi-monitor aware, tray icon
 - Server mode (tray toggle, off by default): low-power polling, no animations, widgets paused, near-idle while locked
+- Automatic updates: checked on launch and hourly while running (plus wake/unlock), downloaded and verified in the background, restarted at a quiet moment - never mid-fullscreen-game, mid-drag, or during my Tue-Sat 12:30-9pm shift. Same-version patches are detected too. My server takes a build first, the main PC about an hour later; a build that crashes on launch rolls itself back to the previous version. A small dismissible note after an update says what changed. Manual Check / Update now / Reinstall buttons remain as a fallback, never required
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## Screenshots
@@ -53,6 +54,28 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.2.0** - Fully automatic updates. Picket checks on fresh
+  opening and hourly while running (brought forward on wake and
+  unlock, with backoff and GitHub rate-limit respect), downloads
+  and digest-verifies new releases and same-version patches in
+  the background, and restarts itself at a quiet moment - deferred
+  while a fullscreen game/app is running, while dragging, and
+  during my Tue-Sat 12:30-9pm shift, then applied at the next
+  idle moment or next launch. Pickets, layout, settings, and the
+  Recycle Bin spot restore exactly, all pickets together. Staged
+  rollout: my server (Server mode / SERVER hostname) takes a
+  build first, the main PC about an hour later, so a bad build
+  never lands on both at once. Before installing, the current
+  version is snapshotted; a failed install or a build that
+  crashes on first launch rolls back automatically and that
+  build is suppressed until a newer one appears. After an
+  update, a small dismissible note shows what changed. Manual
+  Check for updates / Update now / Reinstall buttons stay as a
+  fallback and bypass the staging and quiet deferrals. Every
+  check/download/install/restart/rollback is logged once in
+  diagnostics.log with a fleet status line (version, role, last
+  check result). Install v1.2.0 once by hand; after that, updates
+  arrive untouched.
 - **Patched 2026-12-24:** the loose Recycle Bin abides by a
   grid - drag it anywhere and on release it settles onto a
   16px grid (scaled by the monitor's DPI) anchored at its
