@@ -34,7 +34,7 @@ Free and open source (GPL-3.0).
   across both folders, or choose a file)
 - Multi-monitor aware, tray icon
 - Server mode (tray toggle, off by default): low-power polling, no animations, widgets paused, near-idle while locked
-- Automatic updates: checked on launch and hourly while running (plus wake/unlock), downloaded and verified in the background, restarted at a quiet moment - never mid-fullscreen-game, mid-drag, or during my Tue-Sat 12:30-9pm shift. Same-version patches are detected too. My server takes a build first, the main PC about an hour later; a build that crashes on launch rolls itself back to the previous version. A small dismissible note after an update says what changed. Manual Check / Update now / Reinstall buttons remain as a fallback, never required
+- Automatic updates: checked on launch and hourly while running (plus wake/unlock), downloaded and verified in the background, restarted at a quiet moment - never mid-fullscreen-game, mid-drag, or during my Tue-Sat 12:30-9pm shift. Same-version patches are detected too. There is no staged-rollout delay - every PC installs as soon as an update is detected (the download and verification still happen in the background during a fullscreen game; only the restart waits until the game ends). A build that crashes on launch rolls itself back to the previous version. A small dismissible note after an update says what changed. Manual Check / Update now / Reinstall buttons remain as a fallback, never required
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## Screenshots
@@ -64,6 +64,14 @@ Free and open source (GPL-3.0).
   check now runs about two seconds after the pickets appear
   instead of competing with first paint, then downloads,
   stages, and restarts at a quiet moment as before.
+- **Patched 2026-12-24 (v1.3.0):** removed the staged-rollout
+  delay - no more server-first / main-PC-an-hour-later. An
+  update downloads and verifies in the background as soon as
+  it is detected, including during a fullscreen game (no
+  window, no focus steal); only the restart/relaunch waits
+  for a safe moment after the game, a drag, or the Tue-Sat
+  12:30-9pm shift. Manual Check / Update now / Reinstall
+  still act immediately.
 - **v1.2.0** - Fully automatic updates. Picket checks on fresh
   opening and hourly while running (brought forward on wake and
   unlock, with backoff and GitHub rate-limit respect), downloads
@@ -81,9 +89,9 @@ Free and open source (GPL-3.0).
   build is suppressed until a newer one appears. After an
   update, a small dismissible note shows what changed. Manual
   Check for updates / Update now / Reinstall buttons stay as a
-  fallback and bypass the staging and quiet deferrals. Every
+  fallback and bypass the quiet deferrals. Every
   check/download/install/restart/rollback is logged once in
-  diagnostics.log with a fleet status line (version, role, last
+  diagnostics.log with a fleet status line (version, last
   check result). Install v1.2.0 once by hand; after that, updates
   arrive untouched.
 - **Patched 2026-12-24:** the loose Recycle Bin abides by a

@@ -790,9 +790,8 @@ fn main() {
         recycle_place_sig: String::new(),
     };
     updater::update_log(format!(
-        "{} role={} server_mode={}",
+        "{} server_mode={}",
         updater::status_line(),
-        updater::detect_role(host.cfg.server_mode).label(),
         host.cfg.server_mode));
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -1011,7 +1010,6 @@ impl Host {
                          will restart when idle or on next launch",
                         staged.tag));
                     updater::write_status(
-                        updater::detect_role(self.cfg.server_mode),
                         "staged", &staged.tag, 0);
                     self.status = format!(
                         "Update {} ready - restarting when idle.",
@@ -1081,10 +1079,7 @@ impl Host {
                             let delay = updater::next_check_delay(
                                 0, None, updater::jitter_secs());
                             self.schedule_next_check(delay);
-                            let role = updater::detect_role(
-                                self.cfg.server_mode);
                             updater::write_status(
-                                role,
                                 if info.suppressed_rollback {
                                     "rolled-back-suppressed"
                                 } else if info.offer {
@@ -1111,46 +1106,18 @@ impl Host {
                                         info.tag, updater::VERSION);
                                 }
                             } else if pending == Some(true) {
-                                // Hand-pressed Reinstall / patch:
-                                // bypasses rollout staging.
+                                // Hand-pressed Reinstall / patch.
                                 self.start_download(info.clone(), true);
                             } else if info.offer {
-                                // Staged rollout: server first,
-                                // main PC ~1h later. A hand press
-                                // (pending Some(false)) bypasses.
-                                let wait = if pending == Some(false) {
-                                    0
-                                } else {
-                                    updater::rollout_wait_secs(
-                                        role,
-                                        updater::rollout_first_seen(
-                                            &info.fingerprint,
-                                            info.asset_updated_epoch),
-                                        updater::now_epoch(), false)
-                                };
-                                if wait > 0 {
-                                    updater::update_log(format!(
-                                        "update rollout deferred tag={} \
-                                         role=main wait={wait}s \
-                                         (server takes it first; \
-                                         Update now bypasses)",
-                                        info.tag));
-                                    self.status = format!(
-                                        "Update {} available - \
-                                         installing automatically \
-                                         within the hour.", info.tag);
-                                    // Wake up when rollout opens,
-                                    // not a full hour later.
-                                    self.schedule_next_check(
-                                        Duration::from_secs(
-                                            wait.min(delay.as_secs())));
-                                } else {
-                                    // The automatic path: download
-                                    // and stage untouched, restart
-                                    // when safe.
-                                    self.start_download(
-                                        info.clone(), false);
-                                }
+                                // No staged-rollout delay: download
+                                // and verify in the background as
+                                // soon as a build is detected —
+                                // even mid-fullscreen-game, with
+                                // no window or focus steal. Only
+                                // the restart waits for a safe
+                                // moment (attempt_staged_restart).
+                                self.start_download(
+                                    info.clone(), false);
                             } else if info.suppressed_rollback {
                                 if manual {
                                     self.status = format!(
@@ -1172,8 +1139,6 @@ impl Host {
                                 updater::jitter_secs());
                             self.schedule_next_check(delay);
                             updater::write_status(
-                                updater::detect_role(
-                                    self.cfg.server_mode),
                                 "check-failed", "", delay.as_secs());
                             updater::update_log(format!(
                                 "update check trigger={} result=failed \
@@ -2392,8 +2357,6 @@ impl Host {
                     || self.status.starts_with("Downloading"),
             })),
             "fleet": {
-                "role": updater::detect_role(
-                    self.cfg.server_mode).label(),
                 "status": updater::status_line(),
             },
             "lastChangelog": updater::last_changelog()

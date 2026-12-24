@@ -42,10 +42,6 @@ pub struct UpdateInfo {
     /// Plain-text summary of the release notes, for the
     /// after-update changelog toast.
     pub changelog: String,
-    /// Asset upload time (epoch): the rollout clock starts
-    /// when the build was published, so a main PC that first
-    /// checks hours later does not wait a second hour.
-    pub asset_updated_epoch: i64,
     /// This exact build was rolled back after crashing on
     /// launch; do not auto-install it again. A newer patch
     /// (different fingerprint) or a hand-pressed Reinstall
@@ -185,93 +181,20 @@ pub fn in_trimedx_shift_now() -> bool {
     in_trimedx_shift_utc(now)
 }
 
-/// Machine role for staged rollout: the server takes a build
-/// first, the main PC about an hour later, so a bad build
-/// never lands on both at once. Detected, never a toggle:
-/// Server mode on, a hostname containing "SERVER"
-/// (SERVER-SHAWNR), or a machine-role.txt in the config dir
-/// containing "server"/"main" as an explicit override.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Role { Server, Main }
-
-impl Role {
-    pub fn label(&self) -> &'static str {
-        match self { Role::Server => "server", Role::Main => "main" }
-    }
-}
-
-pub fn role_from(server_mode: bool, hostname: &str,
-                 marker: &str) -> Role {
-    match marker.trim().to_lowercase().as_str() {
-        "server" => return Role::Server,
-        "main" => return Role::Main,
-        _ => {}
-    }
-    if server_mode
-        || hostname.to_uppercase().contains("SERVER") {
-        Role::Server
-    } else {
-        Role::Main
-    }
-}
-
-pub fn detect_role(server_mode: bool) -> Role {
-    let hostname = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_default();
-    role_from(server_mode, &hostname, &read_marker("machine-role.txt"))
-}
-
-/// Seconds the main PC still waits before downloading a build
-/// first seen at `first_seen_epoch`. Server: never waits.
-/// Hand-pressed update/reinstall bypasses staging entirely.
-pub fn rollout_wait_secs(role: Role, first_seen_epoch: i64,
-                         now_epoch: i64, manual: bool) -> u64 {
-    if manual || role == Role::Server { return 0; }
-    let ready = first_seen_epoch + 3600;
-    (ready - now_epoch).max(0) as u64
-}
-
-/// Record (or recall) when this fingerprint was first offered
-/// here. A superseding patch resets the clock.
-pub fn rollout_first_seen(fingerprint: &str,
-                          asset_updated_epoch: i64) -> i64 {
-    let now = now_epoch();
-    // Clock starts at publication or first sight, whichever
-    // is earlier: the server has had its head start either way.
-    let effective = if asset_updated_epoch > 0 {
-        asset_updated_epoch.min(now)
-    } else { now };
-    let text = read_marker("update-rollout.json");
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-        if v["fingerprint"].as_str() == Some(fingerprint) {
-            if let Some(t) = v["first_seen"].as_i64() {
-                return t.min(effective);
-            }
-        }
-    }
-    let _ = std::fs::create_dir_all(crate::model::config_dir());
-    let _ = std::fs::write(marker("update-rollout.json"),
-        serde_json::json!({
-            "fingerprint": fingerprint, "first_seen": effective,
-        }).to_string());
-    effective
-}
-
 pub fn now_epoch() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Fleet status line: version + role + last check/result,
+/// Fleet status line: version + last check/result,
 /// persisted for the log/About and greppable across machines.
-pub fn write_status(role: Role, last_result: &str, tag: &str,
+pub fn write_status(last_result: &str, tag: &str,
                     next_check_in_secs: u64) {
     let _ = std::fs::create_dir_all(crate::model::config_dir());
     let _ = std::fs::write(marker("update-status.json"),
         serde_json::json!({
-            "version": VERSION, "role": role.label(),
+            "version": VERSION,
             "last_check_epoch": now_epoch(),
             "last_result": last_result, "tag": tag,
             "next_check_in_secs": next_check_in_secs,
@@ -282,15 +205,14 @@ pub fn status_line() -> String {
     let text = read_marker("update-status.json");
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         return format!(
-            "fleet status version=v{} role={} last_result={} tag={} \
+            "fleet status version=v{} last_result={} tag={} \
              last_check_epoch={}",
             v["version"].as_str().unwrap_or(VERSION),
-            v["role"].as_str().unwrap_or("?"),
             v["last_result"].as_str().unwrap_or("?"),
             v["tag"].as_str().unwrap_or("?"),
             v["last_check_epoch"].as_i64().unwrap_or(0));
     }
-    format!("fleet status version=v{VERSION} role=? last_result=never-checked")
+    format!("fleet status version=v{VERSION} last_result=never-checked")
 }
 
 /// Release-notes body -> short plain text for the toast:
@@ -370,7 +292,6 @@ struct CachedRelease {
     fingerprint: String,
     digest: String,
     changelog: String,
-    asset_updated_epoch: i64,
 }
 
 fn read_cache() -> Option<CachedRelease> {
@@ -384,7 +305,6 @@ fn read_cache() -> Option<CachedRelease> {
         fingerprint: v["fingerprint"].as_str()?.to_string(),
         digest: v["digest"].as_str().unwrap_or_default().to_string(),
         changelog: v["changelog"].as_str().unwrap_or_default().to_string(),
-        asset_updated_epoch: v["asset_updated_epoch"].as_i64().unwrap_or(0),
     })
 }
 
@@ -396,7 +316,6 @@ fn write_cache(c: &CachedRelease) {
             "installer_url": c.installer_url, "size": c.size,
             "fingerprint": c.fingerprint, "digest": c.digest,
             "changelog": c.changelog,
-            "asset_updated_epoch": c.asset_updated_epoch,
         }).to_string());
 }
 
@@ -404,7 +323,7 @@ fn write_cache(c: &CachedRelease) {
 /// fingerprint marker. Pure apart from the baseline write.
 fn evaluate(tag: &str, installer_url: String, size: u64,
             fingerprint: String, digest: String,
-            changelog: String, asset_updated_epoch: i64) -> UpdateInfo {
+            changelog: String) -> UpdateInfo {
     let mut installed = read_marker("installed-update.txt");
     let newer = is_newer(tag, VERSION);
     let same = !newer && !is_newer(VERSION, tag.trim_start_matches('v'));
@@ -430,7 +349,6 @@ fn evaluate(tag: &str, installer_url: String, size: u64,
         fingerprint,
         digest,
         changelog,
-        asset_updated_epoch,
         suppressed_rollback,
     }
 }
@@ -481,8 +399,7 @@ fn check() -> CheckOutcome {
         return match cache {
             Some(c) => CheckOutcome::Info {
                 info: evaluate(&c.tag, c.installer_url, c.size,
-                               c.fingerprint, c.digest, c.changelog,
-                               c.asset_updated_epoch),
+                               c.fingerprint, c.digest, c.changelog),
                 not_modified: true,
             },
             None => fail("HTTP 304 without cache".into(), None),
@@ -524,17 +441,13 @@ fn check() -> CheckOutcome {
     };
     let changelog = changelog_summary(
         v["body"].as_str().unwrap_or_default());
-    let asset_updated_epoch = chrono::DateTime::parse_from_rfc3339(updated)
-        .map(|t| t.timestamp()).unwrap_or(0);
     write_cache(&CachedRelease {
         etag, tag: tag.clone(), installer_url: url.clone(),
         size, fingerprint: fingerprint.clone(), digest: digest.clone(),
         changelog: changelog.clone(),
-        asset_updated_epoch,
     });
     CheckOutcome::Info {
-        info: evaluate(&tag, url, size, fingerprint, digest, changelog,
-                       asset_updated_epoch),
+        info: evaluate(&tag, url, size, fingerprint, digest, changelog),
         not_modified: false,
     }
 }
@@ -569,14 +482,30 @@ fn verify_bytes(bytes: &[u8], size: u64, digest: &str) -> Result<(), String> {
 
 /// Download + verify + stage on a background thread; the host
 /// loop (pickets, menus, server-mode idle) never blocks on it.
+/// Runs below normal priority with no window/focus steal, so
+/// it proceeds even mid-fullscreen-game; only the restart
+/// (attempt_staged_restart) waits for the game to end.
 pub fn stage_async(info: UpdateInfo, force: bool)
     -> Receiver<Result<StagedUpdate, String>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
+        lower_download_thread_priority();
         let _ = tx.send(download_and_stage(&info, force));
     });
     rx
 }
+
+#[cfg(windows)]
+fn lower_download_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    unsafe { SetThreadPriority(GetCurrentThread(), -1); } // BELOW_NORMAL
+}
+#[cfg(not(windows))]
+fn lower_download_thread_priority() {}
 
 fn download_and_stage(info: &UpdateInfo, force: bool)
     -> Result<StagedUpdate, String> {
@@ -1170,24 +1099,6 @@ mod tests {
         // Summer DST ET = UTC-4: Thu 2026-07-02 12:30 ET = 16:30 UTC.
         assert!(!in_trimedx_shift_utc(utc(2026, 7, 2, 16, 29)));
         assert!(in_trimedx_shift_utc(utc(2026, 7, 2, 16, 30)));
-    }
-
-    #[test]
-    fn staged_rollout_server_first() {
-        // Server never waits; main waits ~1h from first sight;
-        // manual press bypasses staging.
-        assert_eq!(rollout_wait_secs(Role::Server, 1000, 1000, false), 0);
-        assert_eq!(rollout_wait_secs(Role::Main, 1000, 1000, false), 3600);
-        assert_eq!(rollout_wait_secs(Role::Main, 1000, 2800, false), 1800);
-        assert_eq!(rollout_wait_secs(Role::Main, 1000, 4600, false), 0);
-        assert_eq!(rollout_wait_secs(Role::Main, 1000, 1000, true), 0);
-        // Role detection: marker wins, then server mode/hostname.
-        assert_eq!(role_from(false, "DESKTOP-SHAWNR", "server"),
-                   Role::Server);
-        assert_eq!(role_from(true, "SERVER-SHAWNR", "main"), Role::Main);
-        assert_eq!(role_from(true, "DESKTOP-SHAWNR", ""), Role::Server);
-        assert_eq!(role_from(false, "SERVER-SHAWNR", ""), Role::Server);
-        assert_eq!(role_from(false, "DESKTOP-SHAWNR", ""), Role::Main);
     }
 
     #[test]

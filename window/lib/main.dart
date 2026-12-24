@@ -5471,16 +5471,15 @@ class _SettingsPageState extends State<SettingsPage>
           'Updates install automatically: checked on launch and '
           'hourly while running, downloaded in the background, '
           'restarted at a quiet moment (never mid-game or during '
-          'your Tue-Sat 12:30-9pm shift). The server takes a '
-          'build first, this PC about an hour later. Buttons '
-          'below are a manual fallback, never required.',
+          'your Tue-Sat 12:30-9pm shift; the download itself '
+          'still happens in the background during a game). '
+          'Buttons below are a manual fallback, never required.',
           style: TextStyle(fontSize: 12.5, color: _muted),
         ),
-        if (asJson(_state['fleet'])['role'] != null) ...<Widget>[
+        if (asJson(_state['fleet'])['status'] != null) ...<Widget>[
           const SizedBox(height: 6),
           Text(
-            'This machine: ${asString(asJson(_state['fleet'])['role'])}'
-            ' - ${asString(asJson(_state['fleet'])['status'])}',
+            asString(asJson(_state['fleet'])['status']),
             style: TextStyle(fontSize: 11.5, color: _muted),
           ),
         ],
@@ -5636,7 +5635,7 @@ class _SettingsPageState extends State<SettingsPage>
             ),
           ),
           // Fallback only: install is automatic by default.
-          // Pressing acts now (bypasses rollout/quiet deferral).
+          // Pressing acts now (bypasses the quiet deferral).
           _primaryButton(
             phase == 'downloading'
                 ? 'Working…'
