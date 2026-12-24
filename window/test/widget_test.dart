@@ -420,7 +420,9 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(reported(true), isTrue, reason: 'expand reports visible');
-    // Drain the 500ms diag-log batch timer before teardown.
+    // Unmount now so dispose's diag-log write happens here,
+    // then drain its 500ms batch timer before teardown.
+    await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 600));
   });
 }
