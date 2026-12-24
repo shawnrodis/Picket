@@ -127,58 +127,21 @@ pub fn jitter_secs() -> i64 {
     (mix % (2 * CHECK_JITTER_SECS as u64 + 1)) as i64 - CHECK_JITTER_SECS
 }
 
-/// Why a staged restart must wait, if it must. Fullscreen game
-/// and an active drag are the destructive interruptions; a
-/// native menu or capture-all in flight would lose state too.
-/// Locked/disconnected (headless server) is NOT a blocker: the
-/// update installs and relaunches behind the lock, pickets
-/// restore together on unlock.
-pub fn restart_blocker(fullscreen: bool, shift: bool, mouse_down: bool,
+/// Why a staged restart must wait, if it must. A fullscreen
+/// game is the deferral; an active drag, a native menu, or a
+/// capture-all in flight are momentary guards that would lose
+/// state if cut off mid-action. No schedule/calendar wait —
+/// otherwise the staged build installs and relaunches right
+/// away. Locked/disconnected (headless server) is NOT a
+/// blocker: the update installs and relaunches behind the
+/// lock, pickets restore together on unlock.
+pub fn restart_blocker(fullscreen: bool, mouse_down: bool,
                        menu_open: bool, capture: bool) -> Option<&'static str> {
     if fullscreen { Some("fullscreen app") }
-    else if shift { Some("TriMedx shift (Tue-Sat 12:30-21:00 ET)") }
     else if mouse_down { Some("mouse button held (drag)") }
     else if menu_open { Some("menu open") }
     else if capture { Some("capture in progress") }
     else { None }
-}
-
-/// Quiet-restart window: Shawn's TriMedx shift, Tue-Sat
-/// 12:30-21:00 America/New_York. Downloads still happen; only
-/// the restart waits for the next idle moment. US DST rules
-/// computed directly (2nd Sunday of March 07:00 UTC to 1st
-/// Sunday of November 06:00 UTC), no tz database needed.
-pub fn in_trimedx_shift_utc(epoch_secs: i64) -> bool {
-    use chrono::{Datelike, TimeZone, Timelike, Weekday};
-    let Some(utc) = chrono::Utc.timestamp_opt(epoch_secs, 0).single()
-    else { return false };
-    let year = utc.year();
-    let nth_sunday = |month: u32, n: u32| -> u32 {
-        // Day-of-month of the n-th Sunday.
-        let first = chrono::NaiveDate::from_ymd_opt(year, month, 1)
-            .unwrap();
-        let offset = (7 - first.weekday().num_days_from_sunday()) % 7;
-        1 + offset + 7 * (n - 1)
-    };
-    let dst_start = chrono::Utc.with_ymd_and_hms(
-        year, 3, nth_sunday(3, 2), 7, 0, 0).unwrap().timestamp();
-    let dst_end = chrono::Utc.with_ymd_and_hms(
-        year, 11, nth_sunday(11, 1), 6, 0, 0).unwrap().timestamp();
-    let offset_hours = if epoch_secs >= dst_start
-        && epoch_secs < dst_end { -4 } else { -5 };
-    let et = utc + chrono::Duration::hours(offset_hours);
-    matches!(et.weekday(),
-        Weekday::Tue | Weekday::Wed | Weekday::Thu
-        | Weekday::Fri | Weekday::Sat)
-        && (et.hour() * 60 + et.minute()) >= 12 * 60 + 30
-        && (et.hour() * 60 + et.minute()) < 21 * 60
-}
-
-pub fn in_trimedx_shift_now() -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64).unwrap_or(0);
-    in_trimedx_shift_utc(now)
 }
 
 pub fn now_epoch() -> i64 {
@@ -1073,41 +1036,18 @@ mod tests {
 
     #[test]
     fn restart_deferral() {
-        assert_eq!(restart_blocker(false, false, false, false, false), None);
-        assert_eq!(restart_blocker(true, false, false, false, false),
+        assert_eq!(restart_blocker(false, false, false, false), None);
+        assert_eq!(restart_blocker(true, false, false, false),
                    Some("fullscreen app"));
-        assert_eq!(restart_blocker(false, true, false, false, false),
-                   Some("TriMedx shift (Tue-Sat 12:30-21:00 ET)"));
-        assert_eq!(restart_blocker(false, false, true, false, false),
+        assert_eq!(restart_blocker(false, true, false, false),
                    Some("mouse button held (drag)"));
-        assert_eq!(restart_blocker(false, false, false, true, false),
+        assert_eq!(restart_blocker(false, false, true, false),
                    Some("menu open"));
-        assert_eq!(restart_blocker(false, false, false, false, true),
+        assert_eq!(restart_blocker(false, false, false, true),
                    Some("capture in progress"));
         // Fullscreen outranks the rest for the log line.
-        assert_eq!(restart_blocker(true, true, true, true, true),
+        assert_eq!(restart_blocker(true, true, true, true),
                    Some("fullscreen app"));
-    }
-
-    #[test]
-    fn trimedx_shift_window() {
-        use chrono::TimeZone;
-        let utc = |y, mo, d, h, mi| chrono::Utc
-            .with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp();
-        // Thu 2026-12-24, winter ET = UTC-5: 12:30 ET = 17:30 UTC.
-        assert!(!in_trimedx_shift_utc(utc(2026, 12, 24, 17, 29)));
-        assert!(in_trimedx_shift_utc(utc(2026, 12, 24, 17, 30)));
-        assert!(in_trimedx_shift_utc(utc(2026, 12, 24, 23, 0)));
-        // 21:00 ET = 02:00 UTC next day: shift over.
-        assert!(!in_trimedx_shift_utc(utc(2026, 12, 25, 2, 0)));
-        // Sat 2026-12-26 in, Sun 27 / Mon 28 out, Tue 29 in.
-        assert!(in_trimedx_shift_utc(utc(2026, 12, 26, 18, 0)));
-        assert!(!in_trimedx_shift_utc(utc(2026, 12, 27, 18, 0)));
-        assert!(!in_trimedx_shift_utc(utc(2026, 12, 28, 18, 0)));
-        assert!(in_trimedx_shift_utc(utc(2026, 12, 29, 18, 0)));
-        // Summer DST ET = UTC-4: Thu 2026-07-02 12:30 ET = 16:30 UTC.
-        assert!(!in_trimedx_shift_utc(utc(2026, 7, 2, 16, 29)));
-        assert!(in_trimedx_shift_utc(utc(2026, 7, 2, 16, 30)));
     }
 
     #[test]

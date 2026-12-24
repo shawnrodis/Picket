@@ -34,7 +34,7 @@ Free and open source (GPL-3.0).
   across both folders, or choose a file)
 - Multi-monitor aware, tray icon
 - Server mode (tray toggle, off by default): low-power polling, no animations, widgets paused, near-idle while locked
-- Automatic updates: checked on launch and hourly while running (plus wake/unlock), downloaded and verified in the background, restarted at a quiet moment - never mid-fullscreen-game, mid-drag, or during my Tue-Sat 12:30-9pm shift. Same-version patches are detected too. There is no staged-rollout delay - every PC installs as soon as an update is detected (the download and verification still happen in the background during a fullscreen game; only the restart waits until the game ends). A build that crashes on launch rolls itself back to the previous version. A small dismissible note after an update says what changed. Manual Check / Update now / Reinstall buttons remain as a fallback, never required
+- Automatic updates: checked on launch and hourly while running (plus wake/unlock), downloaded and verified in the background, and restarted right away - never mid-fullscreen-game or mid-drag, and with no schedule wait at any hour. Same-version patches are detected too. There is no staged-rollout delay - every PC installs as soon as an update is detected (the download and verification still happen in the background during a fullscreen game; only the restart waits until the game ends). A build that crashes on launch rolls itself back to the previous version. A small dismissible note after an update says what changed. Manual Check / Update now / Reinstall buttons remain as a fallback, never required
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## Screenshots
@@ -53,6 +53,18 @@ Free and open source (GPL-3.0).
 | ![About](docs/screenshots/picket-settings-about.png) |  |
 
 ## What's new
+
+- **Patched 2026-12-24 (v1.3.0):** removed the
+  work-schedule restart deferral. A detected update now
+  downloads, verifies, installs and relaunches right away
+  at any hour; the only remaining deferral is a fullscreen
+  app (a game), where the download/staging still happen
+  silently in the background and only the restart waits
+  until fullscreen ends (a drag/menu/capture already in
+  flight still finishes first). Note: a build installed
+  before this patch still applies its old schedule wait to
+  this one update - press Update now to install it
+  immediately, after which no schedule applies.
 
 - **Patched 2026-12-24 (v1.3.0):** the Homestead camera
   preview fetches binary JPEG frames from Homestead's new

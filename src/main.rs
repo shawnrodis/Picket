@@ -606,10 +606,10 @@ fn main() {
         }
     }
     // A staged update carried into the host when this launch
-    // is not a safe restart moment (fullscreen game / shift
-    // window) or the helper fails to spawn: attempt_staged_
-    // restart then applies it at the next safe moment instead
-    // of the launch bypassing the quiet deferrals.
+    // is not a safe restart moment (fullscreen game) or the
+    // helper fails to spawn: attempt_staged_restart then
+    // applies it at the next safe moment instead of the
+    // launch bypassing the fullscreen deferral.
     let mut staged_on_launch: Option<updater::StagedUpdate> = None;
     if command == "tray" || command == "showSettings" {
         let (staged, note) = updater::load_staged();
@@ -617,7 +617,6 @@ fn main() {
         if let Some(staged) = staged {
             let blocker = updater::restart_blocker(
                 win::fullscreen_app_active(),
-                updater::in_trimedx_shift_now(),
                 false, false, false);
             if let Some(reason) = blocker {
                 updater::update_log(format!(
@@ -1028,7 +1027,6 @@ impl Host {
         }
         let blocker = updater::restart_blocker(
             win::fullscreen_app_active(),
-            updater::in_trimedx_shift_now(),
             win::key_down(win::VK_LBUTTON),
             self.menu_open,
             self.capture_stage.is_some());

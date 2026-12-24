@@ -5524,9 +5524,9 @@ class _SettingsPageState extends State<SettingsPage>
         Text(
           'Updates install automatically: checked on launch and '
           'hourly while running, downloaded in the background, '
-          'restarted at a quiet moment (never mid-game or during '
-          'your Tue-Sat 12:30-9pm shift; the download itself '
-          'still happens in the background during a game). '
+          'restarted right away (never mid-game — the download '
+          'itself still happens in the background during a '
+          'game, and only the restart waits for it to end). '
           'Buttons below are a manual fallback, never required.',
           style: TextStyle(fontSize: 12.5, color: _muted),
         ),
@@ -5689,7 +5689,7 @@ class _SettingsPageState extends State<SettingsPage>
             ),
           ),
           // Fallback only: install is automatic by default.
-          // Pressing acts now (bypasses the quiet deferral).
+          // Pressing acts now (bypasses the fullscreen deferral).
           _primaryButton(
             phase == 'downloading'
                 ? 'Working…'
