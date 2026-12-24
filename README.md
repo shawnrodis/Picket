@@ -53,6 +53,12 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.2.0** - Idle rendering: rolled/hidden pickets pause
+  Homestead feed and camera polling (instant refresh on
+  expand/hover/show), hidden settings suspends updates,
+  config writes are debounced and crash-safe, icons
+  invalidate on change, faster cold start, smaller
+  installer.
 - **Patched 2026-12-24:** the loose Recycle Bin abides by a
   grid - drag it anywhere and on release it settles onto a
   16px grid (scaled by the monitor's DPI) anchored at its

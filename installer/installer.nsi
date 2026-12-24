@@ -1,7 +1,7 @@
 ; Picket installer (NSIS 3.x), per-user, no admin needed.
 ; Layout: Picket.exe (Rust host) + window\ (Flutter UI).
 !define APP_NAME "Picket"
-!define APP_VERSION "1.1.0"
+!define APP_VERSION "1.2.0"
 !define APP_PUBLISHER "Shawn Rodis"
 !define APP_URL "https://github.com/shawnrodis/Picket"
 
@@ -10,6 +10,9 @@ OutFile "Picket-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Picket"
 RequestExecutionLevel user
 ShowInstDetails show
+; Solid LZMA: materially smaller installer than the default
+; zlib, same payload and install behaviour.
+SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
@@ -31,7 +34,7 @@ Section "Picket" SecApp
   File "staging\Picket.exe"
   File "..\LICENSE"
   SetOutPath "$INSTDIR\window"
-  File /r "staging\window\*.*"
+  File /r /x *.pdb /x *.lib /x *.exp "staging\window\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Picket" "DisplayVersion" "${APP_VERSION}"
