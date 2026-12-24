@@ -420,5 +420,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(reported(true), isTrue, reason: 'expand reports visible');
+    // Drain the 500ms diag-log batch timer before teardown.
+    await tester.pump(const Duration(milliseconds: 600));
   });
 }
