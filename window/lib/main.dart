@@ -1,4 +1,4 @@
-// Picket v1.1.0 — Flutter UI for picket windows and the settings window.
+// Picket v1.2.0 — Flutter UI for picket windows and the settings window.
 // The Rust host owns all state; this process is a thin view. It connects to
 // the host over loopback TCP (newline-delimited JSON) and talks to the
 // native Windows runner over the 'picket/window' method channel for window
@@ -21,6 +21,35 @@ typedef Json = Map<String, dynamic>;
 const Color kAccent = Color.fromRGBO(124, 92, 255, 1);
 const MethodChannel kWindowChannel = MethodChannel('picket/window');
 const double kTitlebarHeight = 34; // default logical px; global setting overrides
+
+/// Idle-work counters (v1.2.0), logged on transitions only
+/// (camera pause/resume, visibility reports) so idle claims
+/// carry numbers. Static: one window process, one set.
+class IdleCounters {
+  static int cameraFetches = 0;
+  static int cameraFrames = 0;
+  static int cameraUnchanged = 0;
+  static int cameraPauses = 0;
+  static int iconDecodes = 0;
+  static int iconReused = 0;
+  static int visibilityReports = 0;
+  static String get line =>
+      'counters camera_fetches=$cameraFetches '
+      'camera_frames=$cameraFrames '
+      'camera_unchanged=$cameraUnchanged '
+      'camera_pauses=$cameraPauses icon_decodes=$iconDecodes '
+      'icon_reused=$iconReused '
+      'visibility_reports=$visibilityReports';
+}
+
+/// True only when the window is not on screen (minimized /
+/// hidden). `inactive` on Windows desktop just means another
+/// window has focus — the picket is still visible on the
+/// desktop, so it must keep rendering and polling.
+bool lifecycleHidden(AppLifecycleState state) =>
+    state == AppLifecycleState.hidden ||
+    state == AppLifecycleState.paused ||
+    state == AppLifecycleState.detached;
 
 // ---------------------------------------------------------------------------
 // JSON helpers (host state is untyped; never trust a field's presence/type)
@@ -543,7 +572,7 @@ class PreviewPainter extends CustomPainter {
         );
         _label(canvas, const Offset(110, 62), 'Picket');
         _label(canvas, const Offset(365, 62),
-            version.isEmpty ? 'v1.1.0' : 'v$version');
+            version.isEmpty ? 'v1.2.0' : 'v$version');
       default: // Welcome: desktop with pickets + draw-to-create.
         _fence(canvas, const Rect.fromLTWH(24, 16, 180, 92), 'Programs', false);
         _fence(canvas, const Rect.fromLTWH(224, 16, 180, 26), 'Folders', true);
@@ -579,10 +608,16 @@ class PicketIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Backgroundless artwork only, no tile or rounded clip.
+    // Decode at shown size x DPR (72 logical at 200% = 144px),
+    // not the full 256px asset: crisp, a quarter the memory.
+    final decode =
+        (size * MediaQuery.devicePixelRatioOf(context)).round();
     return Image.asset(
       'assets/icon5.png',
       width: size,
       height: size,
+      cacheWidth: decode,
+      cacheHeight: decode,
       fit: BoxFit.contain,
     );
   }
@@ -1094,6 +1129,12 @@ class _PicketPageState extends State<PicketPage>
       DiagSession(() => asString(_fence['title'], 'Picket'));
   Ticker? _chaseTicker;
   String _precachedIcons = '';
+  int _precacheDecode = 0;
+  // Idle rendering: window hidden (minimized) vs merely
+  // unfocused, and the last widget visibility told to host.
+  bool _windowHidden = false;
+  bool? _reportedWidgetVisible;
+  bool _visibilityReportScheduled = false;
   Duration? _lastChaseTick;
 
   // Rollup expand/collapse height animation (ease, vsync-paced).
@@ -1291,6 +1332,43 @@ class _PicketPageState extends State<PicketPage>
     _filter.dispose();
     kWindowChannel.setMethodCallHandler(null);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = lifecycleHidden(state);
+    if (hidden == _windowHidden) return;
+    _windowHidden = hidden;
+    _diag.event(hidden ? 'window-hidden' : 'window-visible',
+        IdleCounters.line);
+    // Instant wake on show; suspend feed demand on hide.
+    _reportWidgetVisibility();
+    if (!hidden && mounted) setState(() {});
+  }
+
+  /// Tell the host whether this widget picket is expanded
+  /// and on screen, so its Homestead feed poll (and the
+  /// camera demand behind it) runs only then. Change-only.
+  void _reportWidgetVisibility() {
+    if (!asBool(_fence['widget'], false)) return;
+    final visible = _displayExpanded && !_windowHidden &&
+        asBool(_state['visible'], true);
+    if (visible == _reportedWidgetVisible) return;
+    _reportedWidgetVisible = visible;
+    IdleCounters.visibilityReports++;
+    _send(<String, dynamic>{
+      'type': 'widgetVisibility',
+      'visible': visible,
+    });
+  }
+
+  void _scheduleVisibilityReport() {
+    if (_visibilityReportScheduled) return;
+    _visibilityReportScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _visibilityReportScheduled = false;
+      if (mounted) _reportWidgetVisibility();
+    });
   }
 
   @override
@@ -2250,11 +2328,34 @@ class _PicketPageState extends State<PicketPage>
     final signature = '$decode:${paths.join('|')}';
     if (signature == _precachedIcons) return;
     _precachedIcons = signature;
+    // Decode-size change (DPI/icon size): every bitmap is the
+    // wrong size, re-decode all. Otherwise only new/changed
+    // icon paths decode — one new desktop icon used to
+    // re-decode the whole grid. Host icon filenames are
+    // content-hashed, so a changed icon is a new path and
+    // can never serve stale art from this cache.
+    if (decode != _precacheDecode) {
+      _precacheDecode = decode;
+      for (final image in _iconImages.values) {
+        image.dispose();
+      }
+      _iconImages.clear();
+    }
+    final wanted = paths.toSet();
+    for (final stale in _iconImages.keys
+        .where((String k) => !wanted.contains(k)).toList()) {
+      _iconImages.remove(stale)?.dispose();
+    }
+    final missing = paths
+        .where((String path) => !_iconImages.containsKey(path))
+        .toList();
+    IdleCounters.iconReused += paths.length - missing.length;
+    if (missing.isEmpty) return;
     unawaited(() async {
-      for (var i = 0; i < paths.length; i += 8) {
+      for (var i = 0; i < missing.length; i += 8) {
         if (!mounted || signature != _precachedIcons) return;
         await Future.wait(<Future<void>>[
-          for (final path in paths.skip(i).take(8))
+          for (final path in missing.skip(i).take(8))
             () async {
               try {
                 final bytes = await File(path).readAsBytes();
@@ -2266,6 +2367,7 @@ class _PicketPageState extends State<PicketPage>
                   frame.image.dispose();
                   return;
                 }
+                IdleCounters.iconDecodes++;
                 _iconImages[path]?.dispose();
                 _iconImages[path] = frame.image;
                 _paintVersion.value++;
@@ -3065,7 +3167,9 @@ class _PicketPageState extends State<PicketPage>
                 _CameraPreview(name: asString(cam['name']),
                     fpsMode: fpsMode,
                     initialPng: asString(cam['frame_png']),
-                    displayScale: _uiScale),
+                    displayScale: _uiScale,
+                    onDiag: (String e) =>
+                        _diag.event(e, IdleCounters.line)),
               ]);
           }),
         ],
@@ -3296,6 +3400,7 @@ class _PicketPageState extends State<PicketPage>
     final fade = asBool(style['fade_until_mouseover'], false);
     _diag.enabled = asBool(style['diagnostics_enabled'], true);
     _syncZOrder();
+    _scheduleVisibilityReport();
 
     // Icon grid pre-rendered even while rolled (clipped by the
     // titlebar window/region): opening never pays grid build +
@@ -3640,39 +3745,79 @@ class _TempGauge extends StatelessWidget {
 /// Mini live camera preview: polls Homestead's loopback widgets
 /// snapshot at the selected frame rate (12 fps = 83ms, Native =
 /// ~30fps fetch; frames change at the camera's own rate).
+/// This is Homestead's shared feed — Picket never opens its
+/// own RTSP decode — and polling stops outright while the
+/// picket is rolled (unmounted), the window is hidden, or
+/// Server mode pauses the widget, so Picket never drives
+/// Homestead's decoder from off screen. Expanding mounts it
+/// and fetches immediately: no stale frame, no first-tick wait.
 class _CameraPreview extends StatefulWidget {
-  const _CameraPreview({required this.name, required this.fpsMode, required this.initialPng, this.displayScale = 1});
+  const _CameraPreview({required this.name, required this.fpsMode, required this.initialPng, this.displayScale = 1, this.onDiag});
   final String name; final String fpsMode; final String initialPng;
   final double displayScale;
+  final void Function(String event)? onDiag;
   @override State<_CameraPreview> createState() => _CameraPreviewState();
 }
-class _CameraPreviewState extends State<_CameraPreview> {
+class _CameraPreviewState extends State<_CameraPreview>
+    with WidgetsBindingObserver {
+  // One client for every preview/fetch: keep-alive reuse on
+  // the loopback feed instead of a fresh connection (and a
+  // force-close) per frame poll.
+  static final HttpClient _client = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 2)
+    ..idleTimeout = const Duration(seconds: 30);
   Timer? _timer; List<int>? _png; bool _busy = false; int _seq = -1;
+  bool _paused = false;
   Duration get _interval => widget.fpsMode == 'native'
       ? const Duration(milliseconds: 33) : const Duration(milliseconds: 83);
+  void _start() {
+    _timer?.cancel();
+    _timer = Timer.periodic(_interval, (_) => unawaited(_fetch()));
+    unawaited(_fetch()); // immediate frame on expand/show
+  }
   @override void initState() { super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.initialPng.isNotEmpty) { try { _png = base64Decode(widget.initialPng); } catch (_) {} }
-    _timer = Timer.periodic(_interval, (_) => unawaited(_fetch())); }
+    _start(); }
   @override void didUpdateWidget(_CameraPreview old) { super.didUpdateWidget(old);
-    if (old.fpsMode != widget.fpsMode) { _timer?.cancel();
-      _timer = Timer.periodic(_interval, (_) => unawaited(_fetch())); } }
-  @override void dispose() { _timer?.cancel(); super.dispose(); }
+    if (old.fpsMode != widget.fpsMode && !_paused) _start(); }
+  @override void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hidden = lifecycleHidden(state);
+    if (hidden && !_paused) {
+      _paused = true;
+      _timer?.cancel(); _timer = null;
+      IdleCounters.cameraPauses++;
+      widget.onDiag?.call('camera-pause-hidden');
+    } else if (!hidden && _paused) {
+      _paused = false;
+      widget.onDiag?.call('camera-resume-visible');
+      _start();
+    }
+  }
+  @override void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    super.dispose();
+  }
   Future<void> _fetch() async {
-    if (_busy || !mounted) return; _busy = true;
+    if (_busy || !mounted || _paused) return; _busy = true;
+    IdleCounters.cameraFetches++;
     try {
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 2);
-      final req = await client.getUrl(Uri.parse('http://127.0.0.1:18780/widgets'));
+      final req = await _client.getUrl(Uri.parse('http://127.0.0.1:18780/widgets'));
       final resp = await req.close();
       final text = await resp.transform(utf8.decoder).join();
-      client.close(force: true);
       final data = asJson(jsonDecode(text));
       for (final cam in asList(data['cameras'])) {
         final c = asJson(cam);
         if (asString(c['name']) == widget.name && asString(c['frame_png']).isNotEmpty) {
           final seq = c['frame_seq'] is num ? (c['frame_seq'] as num).toInt() : -1;
-          if (seq >= 0 && seq == _seq) continue;
+          if (seq >= 0 && seq == _seq) {
+            IdleCounters.cameraUnchanged++;
+            continue;
+          }
           _seq = seq;
           final bytes = base64Decode(asString(c['frame_png']));
+          IdleCounters.cameraFrames++;
           if (mounted) setState(() => _png = bytes);
         }
       }
@@ -3699,7 +3844,9 @@ class _CameraPreviewState extends State<_CameraPreview> {
               : LayoutBuilder(builder: (context, cons) =>
                   Image.memory(Uint8List.fromList(_png!),
                       fit: BoxFit.contain,
-                      // Decode at display size, not camera size.
+                      // Decode at display size, not camera size:
+                      // shown width x uiScale x DPR, so 200%
+                      // stays crisp without a native-size bitmap.
                       cacheWidth: math.max(1, (cons.maxWidth *
                               widget.displayScale *
                               MediaQuery.devicePixelRatioOf(context))
@@ -4058,7 +4205,13 @@ class _RecyclePageState extends State<RecyclePage>
                 children: <Widget>[
                   if (icon.isNotEmpty)
                     Image.file(File(icon),
-                        width: 48, height: 48, fit: BoxFit.contain)
+                        width: 48, height: 48, fit: BoxFit.contain,
+                        cacheWidth: (48 *
+                                MediaQuery.devicePixelRatioOf(context))
+                            .round(),
+                        cacheHeight: (48 *
+                                MediaQuery.devicePixelRatioOf(context))
+                            .round())
                   else
                     Icon(count > 0 ? Icons.delete : Icons.delete_outline,
                         size: 48, color: Colors.white),
@@ -4166,9 +4319,28 @@ class SettingsPage extends StatefulWidget {
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsPageState extends State<SettingsPage> {
+class _SettingsPageState extends State<SettingsPage>
+    with WidgetsBindingObserver {
   int _tab = 0;
   bool _tabRestored = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Minimized/hidden settings: host suspends state builds
+    // and sends until we report visible again (instant
+    // restore with everything that changed meanwhile).
+    // Inactive (unfocused but on screen) keeps updating.
+    widget.host.send(<String, dynamic>{
+      'type': 'windowVisibility',
+      'visible': !lifecycleHidden(state),
+    });
+  }
 
   @override
   void didUpdateWidget(SettingsPage oldWidget) {
@@ -4225,6 +4397,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _portalPath.dispose();
     _groupTitle.dispose();
     _ruleName.dispose();
@@ -5169,7 +5342,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   List<Widget> _aboutTab() {
-    final version = asString(_state['version'], '1.1.0');
+    final version = asString(_state['version'], '1.2.0');
     return <Widget>[
       _card(null, <Widget>[
         Row(

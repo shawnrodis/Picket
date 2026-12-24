@@ -241,6 +241,37 @@ pub fn expanded_height(stored: f32) -> f32 {
     if stored <= 140.0 { 420.0 } else { stored.max(240.0) }
 }
 
+/// Crash-safe write: write a sibling temp file, flush it to
+/// disk, then rename over the target. A crash/power loss
+/// mid-write leaves either the whole old file or the whole
+/// new one, never a truncated config. (The old direct
+/// fs::write truncated first and rewrote in place.)
+pub fn write_atomic(path: &Path, contents: &str) -> bool {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    let ok = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(contents.as_bytes())?;
+            f.sync_all()
+        })
+        .is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    // std rename replaces the destination on Windows too
+    // (MoveFileEx + REPLACE_EXISTING).
+    if std::fs::rename(&tmp, path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
 impl Config {
     pub fn load() -> Self {
         let mut cfg: Self = std::fs::read_to_string(config_path())
@@ -254,9 +285,8 @@ impl Config {
         cfg
     }
     pub fn save(&self) {
-        let _ = std::fs::create_dir_all(config_dir());
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(config_path(), s);
+            write_atomic(&config_path(), &s);
         }
     }
     /// Daily layout backup, keep most recent 7.
@@ -689,6 +719,21 @@ mod tests {
         assert!(matches!(&fences[0].tabs[0].kind,
             FenceKind::Group { items } if items.is_empty()));
         assert_eq!(reconcile_assignments(&mut fences, &desktop, &rules), 0);
+    }
+    #[test]
+    fn atomic_write_replaces_whole_file() {
+        let dir = std::env::temp_dir().join("picket-atomic-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{\"old\":true}").unwrap();
+        assert!(write_atomic(&path, "{\"new\":1}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),
+                   "{\"new\":1}");
+        // No temp file left behind after a clean write.
+        assert!(!dir.join("config.json.tmp").exists());
+        // Rewriting over an existing file again also works.
+        assert!(write_atomic(&path, "{}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
     #[test]
     fn name_rule_first() {

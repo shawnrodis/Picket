@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:picket_window/main.dart';
@@ -334,5 +336,62 @@ void main() {
       }
     }
     await tester.pump(const Duration(milliseconds: 600));
+  });
+
+  test('only hidden/paused/detached suspend idle work', () {
+    // Inactive = unfocused but still on the desktop: a picket
+    // must keep rendering/polling then, or gauges freeze
+    // whenever another window takes focus.
+    expect(lifecycleHidden(ui.AppLifecycleState.resumed), isFalse);
+    expect(lifecycleHidden(ui.AppLifecycleState.inactive), isFalse);
+    expect(lifecycleHidden(ui.AppLifecycleState.hidden), isTrue);
+    expect(lifecycleHidden(ui.AppLifecycleState.paused), isTrue);
+    expect(lifecycleHidden(ui.AppLifecycleState.detached), isTrue);
+  });
+
+  testWidgets('widget picket reports visibility on expand/roll',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(440, 560);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final host = Host();
+    Map<String, dynamic> state(bool rolled) => <String, dynamic>{
+          'type': 'state',
+          'fence': <String, dynamic>{
+            'id': 7, 'title': 'Homestead', 'x': 0, 'y': 0,
+            'w': 440, 'h': 560, 'rolled_up': rolled,
+            'widget': true, 'keep_open': false,
+            'active_tab': 0, 'sort': 'Name', 'list_view': false,
+            'icon_size': null, 'opacity': null, 'tint': null,
+            'locked': false,
+            'tabs': <dynamic>[
+              <String, dynamic>{'title': 'Homestead'},
+            ],
+          },
+          'items': <dynamic>[],
+          'portal': null,
+          'style': <String, dynamic>{
+            'opacity': 1.0, 'tint': <int>[0, 0, 0],
+            'titlebar_tint': <int>[0, 0, 0], 'icon_size': 56,
+            'show_titles': true, 'hide_scrollbars': true,
+            'corner_radius': 10, 'fade_until_mouseover': false,
+            'rollup_enabled': true, 'tabs_enabled': true,
+            'tabs_mouseover': false, 'lock_all': false,
+            'snap_enabled': true, 'titlebar_height': 72,
+          },
+          'visible': true, 'peek': false, 'homestead': null,
+        };
+    host.state.value = state(true);
+    await tester.pumpWidget(PicketRoot(mode: 'picket', host: host));
+    await tester.pump();
+    await tester.pump();
+    bool reported(bool v) => host.sentWithoutSocket.any(
+        (Json e) => e['type'] == 'widgetVisibility' && e['visible'] == v);
+    expect(reported(false), isTrue, reason: 'rolled reports hidden');
+    expect(reported(true), isFalse);
+    host.state.value = state(false);
+    await tester.pump();
+    await tester.pump();
+    expect(reported(true), isTrue, reason: 'expand reports visible');
   });
 }

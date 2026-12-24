@@ -16,7 +16,7 @@ mod win;
 
 use model::{Config, Fence, FenceKind, Rule, RuleKind, Tab};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -42,6 +42,111 @@ fn visible_h(f: &Fence, ui_scale: f32, titlebar_h: f32) -> f32 {
     } else {
         f.h
     }
+}
+
+
+/// Idle-work counters (v1.2.0). Logged only on transitions
+/// (feed demand on/off, first state, deferred startup, icon
+/// refresh), never per tick: the numbers exist so idle claims
+/// come with counts, not vibes.
+#[derive(Default)]
+struct IdleCounters {
+    feed_polls: std::sync::atomic::AtomicU64,
+    feed_wakes: std::sync::atomic::AtomicU64,
+    state_builds: std::sync::atomic::AtomicU64,
+    state_sends: std::sync::atomic::AtomicU64,
+    rolled_builds_skipped: std::sync::atomic::AtomicU64,
+    settings_builds_skipped: std::sync::atomic::AtomicU64,
+    icon_hits: std::sync::atomic::AtomicU64,
+    icon_misses: std::sync::atomic::AtomicU64,
+    icon_invalidations: std::sync::atomic::AtomicU64,
+    portal_hits: std::sync::atomic::AtomicU64,
+    config_writes: std::sync::atomic::AtomicU64,
+    config_marks_coalesced: std::sync::atomic::AtomicU64,
+}
+impl IdleCounters {
+    fn line(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed as R;
+        format!(
+            "counters feed_polls={} feed_wakes={} state_builds={} \
+             state_sends={} rolled_skipped={} settings_skipped={} \
+             icon_hits={} icon_misses={} icon_invalidated={} \
+             portal_hits={} config_writes={} config_coalesced={}",
+            self.feed_polls.load(R), self.feed_wakes.load(R),
+            self.state_builds.load(R), self.state_sends.load(R),
+            self.rolled_builds_skipped.load(R),
+            self.settings_builds_skipped.load(R),
+            self.icon_hits.load(R), self.icon_misses.load(R),
+            self.icon_invalidations.load(R),
+            self.portal_hits.load(R), self.config_writes.load(R),
+            self.config_marks_coalesced.load(R))
+    }
+}
+
+/// Homestead feed poll cadence while a widget is on screen.
+/// Unchanged from before v1.2.0; what changed is that the
+/// poller now pauses outright when nothing can show the data.
+const FEED_POLL_SECS: u64 = 2;
+
+/// Is any Homestead widget actually visible right now? The
+/// feed (and, through it, Homestead's shared camera decode)
+/// only runs then. Rolled title bars show no gauges/camera,
+/// hidden pickets and other pages show nothing, and Dart
+/// reports hover-expanded / window-hidden state the host
+/// cannot see from config alone (`dart_visible`).
+#[allow(clippy::too_many_arguments)]
+fn feed_demand(enabled: bool, server_mode: bool, hidden: bool,
+               session_idle: bool, fences: &[Fence], page: usize,
+               force_expand: bool, peeking: bool,
+               dart_visible: &HashSet<u64>) -> bool {
+    if !enabled || server_mode || hidden || session_idle {
+        return false;
+    }
+    fences.iter().any(|f| {
+        f.widget && f.page == page
+            && (!f.rolled_up || f.keep_open || force_expand
+                || peeking || dart_visible.contains(&f.id))
+    })
+}
+
+/// Which Homestead payload a picket's state carries. Live
+/// data only for a widget that can show it; a rolled widget
+/// gets the frozen snapshot from when it was last live (so
+/// expanding never flashes "not running", and the payload
+/// never changes under a rolled title bar — no repaint);
+/// non-widget pickets never carried it usefully, and the
+/// changing camera PNG in their state rebuilt every rolled
+/// window on every feed tick.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FeedPayload { Live, Frozen, None }
+fn feed_payload(widget: bool, live: bool) -> FeedPayload {
+    if !widget { FeedPayload::None }
+    else if live { FeedPayload::Live }
+    else { FeedPayload::Frozen }
+}
+
+/// Config write debounce: save after 750ms quiet, at most
+/// 5s after the first unsaved change, or immediately on an
+/// explicit flush (quit, drag end, bin drop).
+fn config_save_due(age_ms: u128, quiet_ms: u128, flush: bool) -> bool {
+    flush || quiet_ms >= 750 || age_ms >= 5000
+}
+
+/// One shared loopback client for Homestead calls: keep-alive
+/// connection reuse instead of a fresh TCP+TLS-less handshake
+/// per poll. The poll thread already held one client; camera
+/// setting posts now share this one too.
+fn homestead_client() -> reqwest::blocking::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+        std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    }).clone()
 }
 
 struct ChildWin {
@@ -187,7 +292,9 @@ struct Host {
     last_screen: String,
     pending_screen: Option<(String, Instant)>,
     win_d_was_down: bool,
-    icon_cache: HashMap<PathBuf, String>,
+    /// path -> (file stamp, cached PNG path); a stamp change
+    /// (mtime/size) invalidates instead of serving stale art.
+    icon_cache: HashMap<PathBuf, (String, String)>,
     /// Icons re-extract on initial load (empty cache) and every
     /// 10 minutes after, so an app update that changes its icon
     /// shows up without restarting Picket.
@@ -207,6 +314,28 @@ struct Host {
     homestead_rx: std::sync::mpsc::Receiver<Option<Value>>,
     homestead_tx: std::sync::mpsc::Sender<Option<Value>>,
     homestead_on: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes the feed poller out of its pause / 2s sleep so an
+    /// expanding widget refreshes now, not at the next tick.
+    homestead_wake_tx: std::sync::mpsc::Sender<()>,
+    homestead_demand: bool,
+    /// Last live feed snapshot, served frozen to rolled
+    /// widgets (see FeedPayload).
+    homestead_frozen: Option<Value>,
+    /// Widget pickets Dart reports expanded+visible (hover
+    /// expansion and window-hidden are Dart-local state).
+    dart_visible: HashSet<u64>,
+    /// Settings window reported visible by Dart; hidden
+    /// (minimized) settings gets no state builds/sends.
+    settings_visible: bool,
+    counters: std::sync::Arc<IdleCounters>,
+    /// Config debounce bookkeeping (see config_save_due).
+    dirty_since: Option<Instant>,
+    dirty_last_change: Option<Instant>,
+    config_flush_now: bool,
+    /// Cold-start deferral + startup timing instrumentation.
+    startup: Instant,
+    deferred_done: bool,
+    first_state_logged: bool,
     menu_tx: std::sync::mpsc::Sender<(MenuKind, win::MenuOutcome, Instant)>,
     menu_rx: std::sync::mpsc::Receiver<(MenuKind, win::MenuOutcome, Instant)>,
     menu_open: bool,
@@ -226,7 +355,31 @@ struct Host {
     /// Last logged bin placement signature (rect/work/dpi), so
     /// the placement decision logs once per change, not per tick.
     recycle_place_sig: String,
-    portal_cache: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
+    /// dir -> (checked at, dir mtime, listing); an unchanged
+    /// dir mtime reuses the listing, a changed one re-lists
+    /// immediately (fresher than the old fixed 1s cache).
+    portal_cache: HashMap<PathBuf,
+        (Instant, Option<std::time::SystemTime>, Vec<PathBuf>)>,
+}
+
+/// Invalidation stamp for an item's icon: mtime + size.
+/// Shell pseudo-paths (Recycle Bin variants) have no file;
+/// their full/empty keys already separate the artwork.
+fn file_stamp(path: &PathBuf) -> String {
+    if path.to_string_lossy().starts_with("shell:") {
+        return "shell".to_string();
+    }
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let (secs, nanos) = m.modified().ok()
+                .and_then(|t| t.duration_since(
+                    std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            format!("{secs}.{nanos}|{}", m.len())
+        }
+        Err(_) => "missing".to_string(),
+    }
 }
 
 /// Disk-cache filename for an extracted icon. Includes the
@@ -274,6 +427,7 @@ fn window_exe() -> PathBuf {
 }
 
 fn main() {
+    let startup = Instant::now();
     if updater::apply_update_mode() { return; }
     win::init_dpi();
     // Jump-list / taskbar commands: --settings, --toggle, --quit.
@@ -308,7 +462,8 @@ fn main() {
         }
         return;
     }
-    win::register_jump_list();
+    // Jump-list registration is deferred past first frame
+    // (see Host::run_deferred_startup).
     // Icon disk cache grows forever otherwise: prune entries
     // untouched for 60 days, cap at 600 files, off-thread.
     std::thread::spawn(|| {
@@ -389,34 +544,69 @@ fn main() {
             placed.push((f.x, f.y, f.w, nh));
         }
     }
-    win::set_start_with_windows(cfg.start_with_windows);
-    cfg.daily_backup();
+    // Start-with-Windows registry sync and the daily backup
+    // are deferred past first frame; hiding desktop icons is
+    // visual, so it stays on the startup path.
     if cfg.hide_desktop_icons {
         win::set_desktop_icons_visible(false);
     }
     // Homestead widget data: poll the local Homestead app's
     // loopback bridge. Off unless enabled; absent Homestead just
     // means no data, never an error.
+    // Feed demand starts off; the first tick computes it from
+    // the real layout and wakes the poller if a widget is
+    // already expanded. While demand is off the poller blocks
+    // on the wake channel: zero polls, zero camera demand on
+    // Homestead's shared decode, however long pickets sit
+    // rolled/hidden. Picket never opens its own RTSP stream;
+    // this loopback snapshot is the only camera path.
     let homestead_on = std::sync::Arc::new(
-        std::sync::atomic::AtomicBool::new(cfg.homestead_widgets && !cfg.server_mode));
+        std::sync::atomic::AtomicBool::new(false));
     let (homestead_tx, homestead_rx) =
         std::sync::mpsc::channel::<Option<Value>>();
     let homestead_tx_host = homestead_tx.clone();
+    let (homestead_wake_tx, homestead_wake_rx) =
+        std::sync::mpsc::channel::<()>();
+    let counters = std::sync::Arc::new(IdleCounters::default());
     {
         let on = homestead_on.clone();
+        let counters = counters.clone();
         std::thread::spawn(move || {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(2)).build().ok();
+            // One client for the thread's life: keep-alive
+            // reuse across polls, no per-poll reconnect.
+            let client = homestead_client();
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
-                    let data = client.as_ref().and_then(|c| {
-                        c.get("http://127.0.0.1:18780/widgets")
-                            .send().ok()?
-                            .json::<Value>().ok()
-                    });
+                    counters.feed_polls.fetch_add(
+                        1, std::sync::atomic::Ordering::Relaxed);
+                    let data = client
+                        .get("http://127.0.0.1:18780/widgets")
+                        .send().ok()
+                        .and_then(|r| r.json::<Value>().ok());
                     let _ = homestead_tx.send(data);
+                    // Sleep to the next tick, but an expand
+                    // wake cuts it short for an instant refresh.
+                    match homestead_wake_rx.recv_timeout(
+                        Duration::from_secs(FEED_POLL_SECS)) {
+                        Ok(()) => {
+                            counters.feed_wakes.fetch_add(
+                                1, std::sync::atomic::Ordering::Relaxed);
+                            while homestead_wake_rx.try_recv().is_ok() {}
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                } else {
+                    // Paused: block until woken. No timer, no poll.
+                    match homestead_wake_rx.recv() {
+                        Ok(()) => {
+                            counters.feed_wakes.fetch_add(
+                                1, std::sync::atomic::Ordering::Relaxed);
+                            while homestead_wake_rx.try_recv().is_ok() {}
+                        }
+                        Err(_) => return,
+                    }
                 }
-                std::thread::sleep(Duration::from_secs(2));
             }
         });
     }
@@ -430,7 +620,8 @@ fn main() {
         conn_rx,
         event_rx,
         dblclick_rx: win::desktop_events(),
-        update_rx: Some(updater::check_async()),
+        // Update check deferred past first frame (2s).
+        update_rx: None,
         update: None,
         pending_install: None,
         pending_since: None,
@@ -471,6 +662,18 @@ fn main() {
         homestead_rx,
         homestead_tx: homestead_tx_host,
         homestead_on,
+        homestead_wake_tx,
+        homestead_demand: false,
+        homestead_frozen: None,
+        dart_visible: HashSet::new(),
+        settings_visible: true,
+        counters,
+        dirty_since: None,
+        dirty_last_change: None,
+        config_flush_now: false,
+        startup,
+        deferred_done: false,
+        first_state_logged: false,
         menu_tx,
         menu_rx,
         menu_open: false,
@@ -501,10 +704,10 @@ fn main() {
 /// so Picket and Homestead agree immediately.
 fn post_camera_setting(tx: std::sync::mpsc::Sender<Option<Value>>, body: Value) {
     std::thread::spawn(move || {
-        let data = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(2)).build().ok()
-            .and_then(|c| c.post("http://127.0.0.1:18780/widgets/camera")
-                .json(&body).send().ok()?.json::<Value>().ok());
+        let data = homestead_client()
+            .post("http://127.0.0.1:18780/widgets/camera")
+            .json(&body).send().ok()
+            .and_then(|r| r.json::<Value>().ok());
         if data.is_some() { let _ = tx.send(data); }
     });
 }
@@ -515,7 +718,102 @@ impl Host {
             let _ = c.proc.kill();
         }
         win::set_desktop_icons_visible(true);
-        if self.dirty { self.cfg.save(); }
+        self.flush_config("quit");
+    }
+
+    /// Record a config change for the debounced writer.
+    /// Bursts (slider drags, geometry drops, resolution
+    /// seating) coalesce into one atomic write; state still
+    /// rebuilds immediately so the UI never lags the save.
+    fn mark_dirty(&mut self) {
+        if self.dirty {
+            self.counters.config_marks_coalesced.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.dirty_since = Some(Instant::now());
+        }
+        self.dirty = true;
+        self.dirty_last_change = Some(Instant::now());
+        self.state_dirty = true;
+    }
+
+    /// Write config now (quit, drag end, bin drop, session
+    /// lock): points where the user expects persistence to
+    /// already have happened.
+    fn flush_config(&mut self, _reason: &str) {
+        if !self.dirty { return; }
+        self.cfg.save();
+        self.counters.config_writes.fetch_add(
+            1, std::sync::atomic::Ordering::Relaxed);
+        self.dirty = false;
+        self.dirty_since = None;
+        self.dirty_last_change = None;
+        self.config_flush_now = false;
+    }
+
+    fn maybe_save_config(&mut self) {
+        if !self.dirty { return; }
+        let age = self.dirty_since
+            .map(|t| t.elapsed().as_millis()).unwrap_or(u128::MAX);
+        let quiet = self.dirty_last_change
+            .map(|t| t.elapsed().as_millis()).unwrap_or(u128::MAX);
+        if config_save_due(age, quiet, self.config_flush_now) {
+            self.flush_config("debounce");
+        }
+    }
+
+    /// Recompute Homestead feed demand; wake the poller the
+    /// moment it turns on so an expanding widget refreshes
+    /// immediately, and freeze the snapshot when it turns
+    /// off. Logged on transitions only, with counters.
+    fn refresh_feed_demand(&mut self) {
+        let demand = feed_demand(
+            self.cfg.homestead_widgets, self.cfg.server_mode,
+            self.cfg.hidden, self.session_idle, &self.cfg.fences,
+            self.cfg.page, self.force_expand, self.peeking(),
+            &self.dart_visible);
+        if demand == self.homestead_demand { return; }
+        self.homestead_demand = demand;
+        self.homestead_on.store(
+            demand, std::sync::atomic::Ordering::Relaxed);
+        if demand {
+            let _ = self.homestead_wake_tx.send(());
+        } else {
+            self.homestead_frozen = self.homestead.clone();
+        }
+        self.diag_log(format!(
+            "feed demand {} (polling {}) {}",
+            if demand { "on" } else { "off" },
+            if demand { "resumed, wake sent" } else { "paused" },
+            self.counters.line()));
+    }
+
+    /// Non-first-frame startup work, deferred ~2s so pickets
+    /// appear simultaneously without waiting on the network,
+    /// registry, jump list, or a backup write. Nothing here
+    /// is staggered per-picket; windows spawn together in
+    /// the first sync_windows as before.
+    fn run_deferred_startup(&mut self) {
+        if self.deferred_done
+            || self.startup.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.deferred_done = true;
+        win::register_jump_list();
+        win::set_start_with_windows(self.cfg.start_with_windows);
+        let backup_day = self.cfg.last_backup_day.clone();
+        self.cfg.daily_backup();
+        if self.cfg.last_backup_day != backup_day {
+            // daily_backup saved the whole config itself.
+            self.dirty = false;
+            self.dirty_since = None;
+            self.dirty_last_change = None;
+        }
+        self.start_update_check();
+        self.diag_log(format!(
+            "startup deferred done at {}ms {}",
+            self.startup.elapsed().as_millis(),
+            self.counters.line()));
     }
 
     /// Start an update check unless one is already in flight
@@ -535,6 +833,12 @@ impl Host {
             self.show_settings = true;
             self.state_dirty = true;
             self.start_update_check();
+        }
+        // Explicit open = visible intent, even if the Dart
+        // lifecycle resume report is still in flight.
+        if !self.settings_visible {
+            self.settings_visible = true;
+            self.state_dirty = true;
         }
     }
 
@@ -570,7 +874,7 @@ impl Host {
                 f.rolled_up = false;
                 self.cfg.fences.push(f);
                 self.enforce_no_overlap();
-                self.dirty = true;
+                self.mark_dirty();
             }
             Some(2) => self.add_homestead_widget(x, y),
             Some(3) => {
@@ -579,7 +883,7 @@ impl Host {
             }
             Some(4) => {
                 self.cfg.hidden = !self.cfg.hidden;
-                self.dirty = true;
+                self.mark_dirty();
             }
             Some(5) => self.open_settings(),
             Some(6) => self.quitting = true,
@@ -600,12 +904,10 @@ impl Host {
     fn set_server_mode(&mut self, on: bool) {
         if self.cfg.server_mode == on { return; }
         self.cfg.server_mode = on;
-        self.dirty = true;
+        self.mark_dirty();
         self.state_dirty = true;
-        self.homestead_on.store(
-            self.cfg.homestead_widgets && !on,
-            std::sync::atomic::Ordering::Relaxed);
-        if on { self.homestead = None; }
+        // Feed demand recomputes this tick from the flag.
+        if on { self.homestead = None; self.homestead_frozen = None; }
         self.sync_tray_server_mode();
         self.diag_log(format!(
             "server mode {} (polling slowed, animations off, \
@@ -635,7 +937,7 @@ impl Host {
             for id in ids {
                 match id.as_str() {
                     "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
-                    "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
+                    "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.mark_dirty(); }
                     "server_mode" => {
                         let on = !self.cfg.server_mode;
                         self.set_server_mode(on);
@@ -667,11 +969,9 @@ impl Host {
             }
         }
         if self.session_idle {
+            self.refresh_feed_demand();
             self.handle_tray_events();
-            if self.dirty {
-                self.cfg.save();
-                self.dirty = false;
-            }
+            self.flush_config("session-idle");
             return;
         }
         let grant_nonce = self.seq.expand_grant_nonce;
@@ -748,14 +1048,14 @@ impl Host {
                     }
                     self.collapse_nonce += 1;
                     if any_open {
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
                 win::DesktopEvent::DoubleClick => {
                     self.diag_log("desktop double-click".into());
                     if self.cfg.quick_hide_enabled {
                         self.cfg.hidden = !self.cfg.hidden;
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
                 win::DesktopEvent::ContextMenu(x, y) => {
@@ -771,7 +1071,7 @@ impl Host {
                         f.page = self.cfg.page;
                         f.rolled_up = false;
                         self.cfg.fences.push(f);
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
@@ -798,7 +1098,7 @@ impl Host {
             let right = alt && win::key_down(win::VK_RIGHT);
             if (left || right) && !self.page_key_was_down {
                 self.cfg.page = if right { 1 } else { 0 };
-                self.dirty = true;
+                self.mark_dirty();
             }
             self.page_key_was_down = left || right;
         }
@@ -807,7 +1107,7 @@ impl Host {
             let d = win_key && win::key_down(win::VK_D);
             if d && !self.win_d_was_down {
                 self.cfg.hidden = !self.cfg.hidden;
-                self.dirty = true;
+                self.mark_dirty();
             }
             self.win_d_was_down = d;
         }
@@ -888,7 +1188,9 @@ impl Host {
             self.last_icon_refresh = Instant::now();
             self.icon_cache.clear();
             self.state_dirty = true;
-            self.diag_log("icon refresh: re-extracting cached icons".into());
+            self.diag_log(format!(
+                "icon refresh: re-extracting cached icons {}",
+                self.counters.line()));
         }
         if self.last_scan.elapsed() > Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
             self.last_scan = Instant::now();
@@ -905,7 +1207,7 @@ impl Host {
             if healed > 0 {
                 self.diag_log(format!(
                     "reconcile healed {healed} icon assignment(s)"));
-                self.dirty = true;
+                self.mark_dirty();
                 self.state_dirty = true;
             }
         }
@@ -922,7 +1224,7 @@ impl Host {
             self.cfg.layouts.clear();
             self.cfg.layout_scales.clear();
             self.cfg.layout_memory_v2 = true;
-            self.dirty = true;
+            self.mark_dirty();
         }
         // Resolution/DPI check at 2/s, not every 50ms tick:
         // idle cost, and a Parsec switch still lands in 500ms.
@@ -1038,11 +1340,11 @@ impl Host {
                         self.cfg.titlebar_h() * self.cfg.ui_scale * dpi / sh as f32));
                 }
                 self.last_screen = key.clone();
-                self.dirty = true;
+                self.mark_dirty();
             }
             if screen_stable && self.cfg.layout_screen != key {
                 self.cfg.layout_screen = key;
-                self.dirty = true;
+                self.mark_dirty();
             }
         }
         if self.cfg.hide_desktop_icons
@@ -1107,11 +1409,10 @@ impl Host {
             self.was_peeking = peeking;
             self.state_dirty = true;
         }
+        self.refresh_feed_demand();
         self.sync_windows();
-        if self.dirty {
-            self.cfg.save();
-            self.dirty = false;
-        }
+        self.run_deferred_startup();
+        self.maybe_save_config();
     }
 
     fn peeking(&self) -> bool {
@@ -1177,7 +1478,13 @@ impl Host {
                 self.children.remove(&key);
                 if key == "settings" {
                     self.show_settings = false;
+                    self.settings_visible = true;
+                    self.flush_config("settings-close");
                 } else {
+                    if let Some(id) = key.strip_prefix("picket:")
+                        .and_then(|v| v.parse::<u64>().ok()) {
+                        self.dart_visible.remove(&id);
+                    }
                     self.respawn_after.insert(key,
                         Instant::now() + Duration::from_secs(2));
                 }
@@ -1216,7 +1523,7 @@ impl Host {
         // Event-driven rebuilds; the 2s safety refresh catches
         // anything unflagged (portal folder contents, backup
         // list) without burning idle CPU 7x a second.
-        let urgent = self.dirty || self.state_dirty
+        let urgent = self.state_dirty
             || seq_sig != self.last_seq_sig;
         if !urgent && self.last_state_build.elapsed()
             < Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
@@ -1226,6 +1533,35 @@ impl Host {
         self.last_seq_sig = seq_sig;
         self.last_state_build = Instant::now();
         for key in desired {
+            // Hidden (minimized) settings: no state build, no
+            // send, no repaint. Restoring reports visible and
+            // the next build carries everything that changed.
+            if key == "settings" && !self.settings_visible {
+                self.counters.settings_builds_skipped.fetch_add(
+                    1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            // Safety refresh only: rolled pickets show just a
+            // title bar, and anything that can change it
+            // (events, scans, resolution, peek) already flags
+            // an urgent rebuild. Skipping their 2s rebuild is
+            // the idle-CPU win; expanding rebuilds at once.
+            if !urgent && key.starts_with("picket:") {
+                let id: u64 = key.trim_start_matches("picket:")
+                    .parse().unwrap_or(0);
+                let rolled = self.cfg.fences.iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.rolled_up && !f.keep_open)
+                    .unwrap_or(false);
+                if rolled && !self.force_expand
+                    && !self.dart_visible.contains(&id) {
+                    self.counters.rolled_builds_skipped.fetch_add(
+                        1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            }
+            self.counters.state_builds.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed);
             let state = if key == "settings" {
                 self.settings_state()
             } else if key == "recycle" {
@@ -1245,14 +1581,44 @@ impl Host {
                     let ok = c.writer.as_mut()
                         .map(|w| w.write_all(line.as_bytes()).is_ok())
                         .unwrap_or(false);
-                    if ok { c.last_state = state; } else { c.writer = None; }
+                    if ok {
+                        c.last_state = state;
+                        self.counters.state_sends.fetch_add(
+                            1, std::sync::atomic::Ordering::Relaxed);
+                        if !self.first_state_logged {
+                            self.first_state_logged = true;
+                            let line = format!(
+                                "startup first state sent at {}ms {}",
+                                self.startup.elapsed().as_millis(),
+                                self.counters.line());
+                            diag_write(
+                                self.cfg.diagnostics_enabled, line);
+                        }
+                    } else { c.writer = None; }
                 }
             }
         }
     }
 
     fn icon_png(&mut self, path: &PathBuf) -> String {
-        if let Some(p) = self.icon_cache.get(path) { return p.clone(); }
+        // Stamp = mtime+size of the item itself. A changed
+        // shortcut/app invalidates immediately instead of
+        // serving stale art until the 10-minute refresh
+        // (which stays as the backstop for a target whose
+        // icon changed under an untouched .lnk).
+        let stamp = file_stamp(path);
+        if let Some((cached_stamp, p)) = self.icon_cache.get(path) {
+            if *cached_stamp == stamp {
+                self.counters.icon_hits.fetch_add(
+                    1, std::sync::atomic::Ordering::Relaxed);
+                return p.clone();
+            }
+            self.counters.icon_invalidations.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed);
+            self.icon_cache.remove(path);
+        }
+        self.counters.icon_misses.fetch_add(
+            1, std::sync::atomic::Ordering::Relaxed);
         let mut out = String::new();
         if let Some((w, h, rgba)) = win::file_icon_rgba(path) {
             // Key on path + mtime + size + the extracted pixels:
@@ -1289,7 +1655,8 @@ impl Host {
         // Never cache a failure: a transient shell hiccup would
         // otherwise stick for the whole session.
         if !out.is_empty() {
-            self.icon_cache.insert(path.clone(), out.clone());
+            self.icon_cache.insert(
+                path.clone(), (stamp, out.clone()));
         }
         out
     }
@@ -1397,17 +1764,26 @@ impl Host {
             FenceKind::Portal { .. } => {
                 // Directory listing was re-read every state
                 // build (20/s idle); cache for 1s.
+                // Reuse while the folder's mtime is unchanged
+                // (add/remove/rename all move it); a change
+                // re-lists on this build, not up to a second
+                // later. 30s cap revalidates regardless.
+                let dir_mtime = std::fs::metadata(&portal_dir)
+                    .and_then(|m| m.modified()).ok();
                 let fresh = self.portal_cache.get(&portal_dir)
-                    .filter(|(t, _)| t.elapsed()
-                        < Duration::from_secs(
-                            if self.cfg.server_mode { 30 } else { 1 }))
-                    .map(|(_, v)| v.clone());
+                    .filter(|(t, m, _)| *m == dir_mtime
+                        && t.elapsed() < Duration::from_secs(30))
+                    .map(|(_, _, v)| v.clone());
                 match fresh {
-                    Some(v) => v,
+                    Some(v) => {
+                        self.counters.portal_hits.fetch_add(
+                            1, std::sync::atomic::Ordering::Relaxed);
+                        v
+                    }
                     None => {
                         let v = model::list_dir(&portal_dir);
                         self.portal_cache.insert(portal_dir.clone(),
-                            (Instant::now(), v.clone()));
+                            (Instant::now(), dir_mtime, v.clone()));
                         v
                     }
                 }
@@ -1497,7 +1873,21 @@ impl Host {
                     .find(|f| f.id == dst).map(|f| f.title.clone())),
             "visible": !self.cfg.hidden,
             "peek": self.peeking(),
-            "homestead": if self.cfg.server_mode { Value::Null } else { self.homestead.clone().unwrap_or(Value::Null) },
+            "homestead": if self.cfg.server_mode
+                || !self.cfg.homestead_widgets {
+                Value::Null
+            } else { match feed_payload(
+                fence.widget,
+                !self.cfg.server_mode
+                    && (!fence.rolled_up || fence.keep_open
+                        || self.force_expand || self.peeking()
+                        || self.dart_visible.contains(&fence.id))) {
+                FeedPayload::Live =>
+                    self.homestead.clone().unwrap_or(Value::Null),
+                FeedPayload::Frozen =>
+                    self.homestead_frozen.clone().unwrap_or(Value::Null),
+                FeedPayload::None => Value::Null,
+            } },
         }).to_string())
     }
 
@@ -1578,7 +1968,9 @@ impl Host {
                     let (x, y) = (f(v, "x"), f(v, "y"));
                     if x.is_finite() && y.is_finite() {
                         self.cfg.recycle_pos = Some([x, y]);
-                        self.dirty = true;
+                        self.mark_dirty();
+                        // Bin drop: grid position persists at once.
+                        self.flush_config("bin-moved");
                         self.diag_log(format!(
                             "bin-persist rect={x},{y}"));
                     }
@@ -1590,7 +1982,7 @@ impl Host {
         if key == "host" {
             // Second launch / jump-list task on this instance.
             match ty {
-                "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.dirty = true; }
+                "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.mark_dirty(); }
                 "quit" => self.quitting = true,
                 // Boot relaunch while already running: stay in tray.
                 "tray" => {}
@@ -1600,12 +1992,40 @@ impl Host {
         }
         let id: u64 = key.trim_start_matches("picket:").parse().unwrap_or(0);
         match ty {
-            "geometry" => self.apply_geometry(id,
-                f(v, "x"), f(v, "y"), f(v, "w"), f(v, "h")),
+            // Dart-local expansion/visibility (hover, window
+            // hidden). Visible wakes the feed poller for an
+            // immediate refresh even if it was mid-sleep;
+            // hidden/rolled lets demand fall and polling pause.
+            "widgetVisibility" => {
+                let visible = v["visible"].as_bool().unwrap_or(false);
+                let changed = if visible {
+                    self.dart_visible.insert(id)
+                } else {
+                    self.dart_visible.remove(&id)
+                };
+                if visible {
+                    let _ = self.homestead_wake_tx.send(());
+                    self.state_dirty = true;
+                }
+                if changed {
+                    self.diag_log(format!(
+                        "widget picket {id} {}",
+                        if visible { "visible, feed wake" }
+                        else { "rolled/hidden" }));
+                }
+                self.refresh_feed_demand();
+            }
+            "geometry" => {
+                self.apply_geometry(id,
+                    f(v, "x"), f(v, "y"), f(v, "w"), f(v, "h"));
+                // Geometry arrives at drag end: persist now,
+                // not after the debounce quiet period.
+                self.flush_config("geometry");
+            }
             "toggleRollup" => self.with_fence(id, |f| f.rolled_up = !f.rolled_up),
             "delete" => {
                 self.cfg.fences.retain(|f| f.id != id);
-                self.dirty = true;
+                self.mark_dirty();
             }
             "toggleLock" => self.with_fence(id, |f| f.locked = !f.locked),
             "toggleKeepOpen" => self.with_fence(id, |f| { f.keep_open = !f.keep_open; if f.keep_open { f.rolled_up = false; } }),
@@ -1616,7 +2036,7 @@ impl Host {
                 if let Some(t) = v["template"].as_str() { body["template"] = json!(t); }
                 post_camera_setting(self.homestead_tx.clone(), body);
             }
-            "setCameraFpsMode" => { let m = v["mode"].as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; self.dirty=true; }
+            "setCameraFpsMode" => { let m = v["mode"].as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; self.mark_dirty(); }
             "expandRequest" => self.seq.request_expand(id),
             "hoverExit" => self.seq.cancel_pending(id),
             "animStart" => {
@@ -1656,7 +2076,7 @@ impl Host {
                                 d.active_tab = d.tabs.len() - 1;
                             }
                             self.enforce_no_overlap();
-                            self.dirty = true;
+                            self.mark_dirty();
                         }
                     }
                 }
@@ -1670,7 +2090,7 @@ impl Host {
                             f.x = x; f.y = y; f.w = w; f.h = h;
                         });
                         self.enforce_no_overlap();
-                        self.dirty = true;
+                        self.mark_dirty();
                     }
                 }
             }
@@ -1700,7 +2120,7 @@ impl Host {
                     // Detached tab starts offset over its parent;
                     // seat it beside, never overlapping.
                     self.enforce_no_overlap();
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             "sort" => {
@@ -1717,7 +2137,7 @@ impl Host {
             }
             "toggleTitles" => {
                 self.cfg.show_titles = !self.cfg.show_titles;
-                self.dirty = true;
+                self.mark_dirty();
             }
             "opacity" => {
                 let o = v["opacity"].as_f64().map(|s| s as f32);
@@ -1761,7 +2181,7 @@ impl Host {
                             }
                         }
                     }
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             "dropItem" => {
@@ -1829,7 +2249,7 @@ impl Host {
                             }
                         }
                         self.icon_cache.remove(&path);
-                        self.dirty = true;
+                        self.mark_dirty();
                         self.desktop_items = model::desktop_items();
                         self.state_dirty = true;
                     }
@@ -1863,7 +2283,7 @@ impl Host {
     fn with_fence(&mut self, id: u64, mut f: impl FnMut(&mut Fence)) {
         if let Some(fence) = self.cfg.fences.iter_mut().find(|x| x.id == id) {
             f(fence);
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -1939,7 +2359,7 @@ impl Host {
                 // tab. Dart shows the dialog; src stays put until
                 // confirm/cancel comes back.
                 self.pending_combine = Some((id, dst, x, y, w, h));
-                self.dirty = true;
+                self.mark_dirty();
                 return;
             }
             if let Some(pos) = self.cfg.fences.iter().position(|f| f.id == id) {
@@ -1948,7 +2368,7 @@ impl Host {
                     d.tabs.extend(src.tabs);
                     d.active_tab = d.tabs.len() - 1;
                 }
-                self.dirty = true;
+                self.mark_dirty();
             }
             return;
         }
@@ -2016,17 +2436,29 @@ impl Host {
             }
             None => {} // cancelled above; never reaches here
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn handle_settings_event(&mut self, v: &Value) {
         match v["type"].as_str().unwrap_or("") {
+            "windowVisibility" => {
+                let visible = v["visible"].as_bool().unwrap_or(true);
+                if visible != self.settings_visible {
+                    self.settings_visible = visible;
+                    self.diag_log(format!(
+                        "settings window {} {}",
+                        if visible { "visible, resuming" }
+                        else { "hidden, suspending state" },
+                        self.counters.line()));
+                    if visible { self.state_dirty = true; }
+                }
+            }
             "set" => self.set_field(v["key"].as_str().unwrap_or(""), &v["value"]),
             "setRule" => {
                 let i = v["index"].as_u64().unwrap_or(u64::MAX) as usize;
                 if let Some(r) = self.cfg.rules.get_mut(i) {
                     r.enabled = v["enabled"].as_bool().unwrap_or(true);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             "action" => self.settings_action(v),
@@ -2062,10 +2494,7 @@ impl Host {
             "homestead_camera_fps_mode" => { let m=val.as_str().unwrap_or("low"); self.cfg.homestead_camera_fps_mode = if m=="native" {"native".into()} else {"low".into()}; }
             "homestead_widgets" => {
                 self.cfg.homestead_widgets = b;
-                self.homestead_on.store(
-                    b && !self.cfg.server_mode,
-                    std::sync::atomic::Ordering::Relaxed);
-                if !b { self.homestead = None; }
+                if !b { self.homestead = None; self.homestead_frozen = None; }
             }
             "server_mode" => self.set_server_mode(b),
             "light_theme" => self.cfg.light_theme = b,
@@ -2106,7 +2535,7 @@ impl Host {
             }
             _ => return,
         }
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn settings_action(&mut self, v: &Value) {
@@ -2157,14 +2586,14 @@ impl Host {
                         self.after_import(notes);
                     } else if let Ok(cfg) = serde_json::from_str::<Config>(&s) {
                         self.cfg = cfg;
-                        self.dirty = true;
+                        self.mark_dirty();
                         self.status = "Layout restored.".into();
                     }
                 }
             }
             "clearAll" => {
                 self.cfg.fences.clear();
-                self.dirty = true;
+                self.mark_dirty();
                 self.status = "All pickets cleared.".into();
             }
             "autogroup" => {
@@ -2172,7 +2601,7 @@ impl Host {
                 self.desktop_items = model::desktop_items();
                 self.first_launch = false;
                 self.status = "Desktop icons grouped by the default rules.".into();
-                self.dirty = true;
+                self.mark_dirty();
             }
             "noAutogroup" => self.first_launch = false,
             "addPortal" => {
@@ -2185,7 +2614,7 @@ impl Host {
                     f.page = self.cfg.page;
                     f.rolled_up = false;
                     self.cfg.fences.push(f);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             "addGroup" => {
@@ -2195,7 +2624,7 @@ impl Host {
                     f.page = self.cfg.page;
                     f.rolled_up = false;
                     self.cfg.fences.push(f);
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             "addRule" => {
@@ -2207,7 +2636,7 @@ impl Host {
                         fence_title: fence,
                         enabled: true,
                     });
-                    self.dirty = true;
+                    self.mark_dirty();
                 }
             }
             "audit" => self.audit_icons(),
@@ -2231,7 +2660,7 @@ impl Host {
                     }
                 }
                 self.desktop_items = model::desktop_items();
-                self.dirty = true;
+                self.mark_dirty();
                 self.status = "Rules applied.".into();
             }
             "checkUpdate" => {
@@ -2283,7 +2712,7 @@ impl Host {
             "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
             "toggleHidden" => {
                 self.cfg.hidden = !self.cfg.hidden;
-                self.dirty = true;
+                self.mark_dirty();
             }
             "openUrl" => {
                 let url = v["url"].as_str().unwrap_or("");
@@ -2453,7 +2882,7 @@ impl Host {
         let still_missing = self.desktop_items.iter()
             .filter(|p| !after.contains_key(&key(p))).count();
         let still_dup = after.values().filter(|v| v.len() > 1).count();
-        self.dirty = true;
+        self.mark_dirty();
         self.status = format!(
             "Audit: {} desktop icons checked. Missing: {} (fixed), \
              duplicated: {} (fixed), in a picket the rules would \
@@ -2466,15 +2895,13 @@ impl Host {
 
     fn add_homestead_widget(&mut self, x: f32, y: f32) {
         self.cfg.homestead_widgets = true;
-        self.homestead_on.store(
-            !self.cfg.server_mode, std::sync::atomic::Ordering::Relaxed);
         let mut f = Fence::group("Homestead", x, y, 440.0, 560.0);
         f.page = self.cfg.page;
         f.rolled_up = false;
         f.widget = true;
         self.cfg.fences.push(f);
         self.enforce_no_overlap();
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn after_import(&mut self, notes: Vec<String>) {
@@ -2482,7 +2909,7 @@ impl Host {
         self.desktop_items = model::desktop_items();
         self.status = notes.join(" ");
         self.first_launch = false;
-        self.dirty = true;
+        self.mark_dirty();
     }
 }
 
@@ -2756,5 +3183,91 @@ mod seq_tests {
         s.collapse_done(1);
         assert_ne!(s.expand_grant_id, 2);
         assert_eq!(s.hover_open, None);
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    fn widget(id: u64, rolled: bool) -> Fence {
+        let mut f = Fence::group("Homestead", 0.0, 0.0, 440.0, 560.0);
+        f.id = id;
+        f.widget = true;
+        f.rolled_up = rolled;
+        f
+    }
+    #[test]
+    fn feed_pauses_when_rolled_hidden_or_off_page() {
+        let none = HashSet::new();
+        // Rolled widget: no demand (was: poll every 2s forever).
+        assert!(!feed_demand(true, false, false, false,
+            &[widget(1, true)], 0, false, false, &none));
+        // Expanded / keep-open / hover-reported: demand.
+        assert!(feed_demand(true, false, false, false,
+            &[widget(1, false)], 0, false, false, &none));
+        let mut hover = HashSet::new();
+        hover.insert(1);
+        assert!(feed_demand(true, false, false, false,
+            &[widget(1, true)], 0, false, false, &hover));
+        // Hidden, server mode, session idle, disabled: no.
+        for (en, srv, hid, idle) in [(false,false,false,false),
+            (true,true,false,false), (true,false,true,false),
+            (true,false,false,true)] {
+            assert!(!feed_demand(en, srv, hid, idle,
+                &[widget(1, false)], 0, false, false, &none));
+        }
+        // Other page / non-widget picket: no demand.
+        assert!(!feed_demand(true, false, false, false,
+            &[widget(1, false)], 1, false, false, &none));
+        let mut plain = widget(2, false);
+        plain.widget = false;
+        assert!(!feed_demand(true, false, false, false,
+            &[plain], 0, false, false, &none));
+        // Peek / force-expand (capture) count as visible.
+        assert!(feed_demand(true, false, false, false,
+            &[widget(1, true)], 0, true, false, &none));
+        assert!(feed_demand(true, false, false, false,
+            &[widget(1, true)], 0, false, true, &none));
+    }
+    #[test]
+    fn poll_counts_before_after() {
+        // 60s rolled: before 30 polls, after 0. Expanded:
+        // unchanged 30. Wake adds at most one immediate poll.
+        let before = 60 / FEED_POLL_SECS;
+        let after_rolled = if feed_demand(true, false, false,
+            false, &[widget(1, true)], 0, false, false,
+            &HashSet::new()) { before } else { 0 };
+        assert_eq!((before, after_rolled), (30, 0));
+    }
+    #[test]
+    fn payload_gating() {
+        assert_eq!(feed_payload(false, true), FeedPayload::None);
+        assert_eq!(feed_payload(true, true), FeedPayload::Live);
+        assert_eq!(feed_payload(true, false), FeedPayload::Frozen);
+    }
+    #[test]
+    fn config_debounce_coalesces_bursts() {
+        // 20 changes over 1s (slider/geometry burst): not due
+        // while changes keep landing, due 750ms after the
+        // last one, and never held past 5s. Before: a write
+        // on every 50ms tick that saw dirty (up to 20).
+        assert!(!config_save_due(1000, 0, false));
+        assert!(!config_save_due(1700, 700, false));
+        assert!(config_save_due(1750, 750, false));
+        assert!(config_save_due(5000, 0, false));
+        assert!(config_save_due(0, 0, true)); // drag-end flush
+    }
+    #[test]
+    fn file_stamp_tracks_changes() {
+        let dir = std::env::temp_dir().join("picket-stamp-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("thing.lnk");
+        std::fs::write(&f, b"1234").unwrap();
+        let a = file_stamp(&f);
+        assert_eq!(a, file_stamp(&f));
+        std::fs::write(&f, b"12345678").unwrap();
+        assert_ne!(a, file_stamp(&f));
+        assert_eq!(file_stamp(&PathBuf::from("shell:RecycleBinFolder#full-v2")),
+                   "shell");
     }
 }
