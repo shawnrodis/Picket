@@ -44,7 +44,7 @@ jobs:
           flutter pub get
           flutter test
           if ($LASTEXITCODE -ne 0) { throw 'flutter test failed' }
-          flutter build windows --release
+          flutter build windows --release --tree-shake-icons
           if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
       - name: Stage installer payload
         run: |

@@ -54,6 +54,16 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **v1.3.0** - Idle rendering: rolled/hidden pickets pause
+  Homestead feed and camera polling (instant refresh on
+  expand/hover/show), hidden settings suspends updates,
+  config writes are debounced and crash-safe, icons
+  invalidate on change, faster cold start, smaller
+  installer.
+  Automatic updates from v1.2.0 are unchanged - the launch
+  check now runs about two seconds after the pickets appear
+  instead of competing with first paint, then downloads,
+  stages, and restarts at a quiet moment as before.
 - **v1.2.0** - Fully automatic updates. Picket checks on fresh
   opening and hourly while running (brought forward on wake and
   unlock, with backoff and GitHub rate-limit respect), downloads

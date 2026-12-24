@@ -1,6 +1,6 @@
 [package]
 name = "picket"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Picket - desktop icon groups with smooth scrolling"
@@ -32,3 +32,9 @@ tray-icon = "0.19"
 
 [profile.release]
 opt-level = 2
+# Size/speed release tuning: fat LTO + one codegen unit +
+# stripped symbols. No panic=abort: host threads rely on
+# unwinding to survive a bad menu/icon call.
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
