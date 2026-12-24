@@ -3723,12 +3723,13 @@ Offset clampBinOffset(Offset pos, Size size, List<Rect> areas) {
   Rect? best;
   var bestDist = double.infinity;
   for (final a in areas) {
-    final dx = (a.left - centre.dx).clamp(0, double.infinity);
-    final dx2 = (centre.dx - a.right).clamp(0, double.infinity);
-    final dy = (a.top - centre.dy).clamp(0, double.infinity);
-    final dy2 = (centre.dy - a.bottom).clamp(0, double.infinity);
-    final ex = dx > dx2 ? dx : dx2;
-    final ey = dy > dy2 ? dy : dy2;
+    double over(double v) => v > 0 ? v : 0;
+    final ex = over(a.left - centre.dx) > over(centre.dx - a.right)
+        ? over(a.left - centre.dx)
+        : over(centre.dx - a.right);
+    final ey = over(a.top - centre.dy) > over(centre.dy - a.bottom)
+        ? over(a.top - centre.dy)
+        : over(centre.dy - a.bottom);
     final d = ex * ex + ey * ey;
     if (d < bestDist) {
       bestDist = d;
