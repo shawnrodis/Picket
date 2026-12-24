@@ -198,6 +198,41 @@ pub fn auto_group_fences() -> Vec<Fence> {
 pub fn desktop_dir() -> PathBuf {
     dirs::desktop_dir().unwrap_or_else(|| PathBuf::from("."))
 }
+/// The folders desktop_items() lists: user Desktop plus
+/// Public Desktop.
+pub fn desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![desktop_dir()];
+    if let Ok(public) = std::env::var("PUBLIC") {
+        dirs.push(PathBuf::from(public).join("Desktop"));
+    }
+    dirs
+}
+/// Cheap change stamp for the desktop folders: each dir's
+/// mtime. Creating/deleting/renaming an entry updates the
+/// parent dir's mtime on NTFS, so an unchanged stamp means
+/// the listing cannot have changed. Two stat calls instead
+/// of two full directory listings (patched 2026-12-24:
+/// the old 2 s rescan listed both desktops 43,200x/day).
+pub fn desktop_stamp() -> Vec<Option<std::time::SystemTime>> {
+    desktop_dirs().iter()
+        .map(|d| std::fs::metadata(d)
+            .and_then(|m| m.modified()).ok())
+        .collect()
+}
+/// Full rescan decision: stamp changed, or the safety
+/// interval elapsed (dir-mtime granularity / a filesystem
+/// that does not bump it must not hide a new icon forever).
+/// At the 2 s check cadence with a 5 min safety interval,
+/// full listings drop from 43,200/day to at most 288/day
+/// plus one per real desktop change (~99% fewer).
+pub fn desktop_rescan_due(
+    prev: Option<&Vec<Option<std::time::SystemTime>>>,
+    now: &Vec<Option<std::time::SystemTime>>,
+    since_full_secs: u64,
+) -> bool {
+    prev.map(|p| p != now).unwrap_or(true)
+        || since_full_secs >= 300
+}
 /// Desktop items from the user Desktop plus the Public Desktop,
 /// where most installed program shortcuts actually live.
 pub fn desktop_items() -> Vec<PathBuf> {
@@ -206,11 +241,7 @@ pub fn desktop_items() -> Vec<PathBuf> {
     // XnConvert duplicate Fences shows after updates). One icon.
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    let mut dirs = vec![desktop_dir()];
-    if let Ok(public) = std::env::var("PUBLIC") {
-        dirs.push(PathBuf::from(public).join("Desktop"));
-    }
-    for d in dirs {
+    for d in desktop_dirs() {
         for p in list_dir(&d) {
             let key = p.file_name().unwrap_or_default()
                 .to_string_lossy().to_lowercase();
@@ -647,6 +678,25 @@ pub fn route(p: &Path, rules: &[Rule]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_rescan_stamp_gates_full_listing() {
+        use std::time::{Duration, SystemTime};
+        let t0 = SystemTime::UNIX_EPOCH;
+        let stamp = vec![Some(t0), Some(t0 + Duration::from_secs(5))];
+        // First check always scans; unchanged stamp within
+        // the safety interval does not (the 43,200/day case).
+        assert!(desktop_rescan_due(None, &stamp, 0));
+        assert!(!desktop_rescan_due(Some(&stamp), &stamp, 2));
+        assert!(!desktop_rescan_due(Some(&stamp), &stamp, 299));
+        // Safety interval forces a listing anyway.
+        assert!(desktop_rescan_due(Some(&stamp), &stamp, 300));
+        // A changed dir mtime scans immediately.
+        let changed = vec![Some(t0 + Duration::from_secs(9)), stamp[1]];
+        assert!(desktop_rescan_due(Some(&stamp), &changed, 2));
+        // A folder appearing/disappearing counts as change.
+        let gone = vec![Some(t0), None];
+        assert!(desktop_rescan_due(Some(&stamp), &gone, 2));
+    }
     #[test]
     fn expanded_height_repairs_one_row_corruption() {
         assert_eq!(expanded_height(520.0), 520.0);

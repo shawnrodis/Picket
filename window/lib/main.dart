@@ -3167,6 +3167,7 @@ class _PicketPageState extends State<PicketPage>
                     ['low', '12 fps'], ['native', 'Native']],
                     fpsMode, 'fps_mode'),
                 _CameraPreview(name: asString(cam['name']),
+                    cameraId: asString(cam['id']),
                     fpsMode: fpsMode,
                     initialPng: asString(cam['frame_png']),
                     displayScale: _uiScale,
@@ -3744,9 +3745,12 @@ class _TempGauge extends StatelessWidget {
   }
 }
 
-/// Mini live camera preview: polls Homestead's loopback widgets
-/// snapshot at the selected frame rate (12 fps = 83ms, Native =
-/// ~30fps fetch; frames change at the camera's own rate).
+/// Mini live camera preview: polls Homestead's binary JPEG
+/// frame endpoint (GET /widgets/camera/frame?id=&seq=) at the
+/// selected frame rate (12 fps = 83ms, Native = ~30fps fetch;
+/// frames change at the camera's own rate). Unchanged frames
+/// answer 304 with no body; an old Homestead without the
+/// endpoint falls back to the base64 PNG in /widgets.
 /// This is Homestead's shared feed — Picket never opens its
 /// own RTSP decode — and polling stops outright while the
 /// picket is rolled (unmounted), the window is hidden, or
@@ -3754,8 +3758,9 @@ class _TempGauge extends StatelessWidget {
 /// Homestead's decoder from off screen. Expanding mounts it
 /// and fetches immediately: no stale frame, no first-tick wait.
 class _CameraPreview extends StatefulWidget {
-  const _CameraPreview({required this.name, required this.fpsMode, required this.initialPng, this.displayScale = 1, this.onDiag});
-  final String name; final String fpsMode; final String initialPng;
+  const _CameraPreview({required this.name, this.cameraId = '', required this.fpsMode, required this.initialPng, this.displayScale = 1, this.onDiag});
+  final String name; final String cameraId;
+  final String fpsMode; final String initialPng;
   final double displayScale;
   final void Function(String event)? onDiag;
   @override State<_CameraPreview> createState() => _CameraPreviewState();
@@ -3768,7 +3773,11 @@ class _CameraPreviewState extends State<_CameraPreview>
   static final HttpClient _client = HttpClient()
     ..connectionTimeout = const Duration(seconds: 2)
     ..idleTimeout = const Duration(seconds: 30);
-  Timer? _timer; List<int>? _png; bool _busy = false; int _seq = -1;
+  Timer? _timer; List<int>? _frame; bool _busy = false; int _seq = -1;
+  // Binary endpoint retry gate: an old Homestead 404s the
+  // frame route, so fall back to PNG and re-probe binary
+  // every few seconds (Homestead may update under us).
+  DateTime _binaryRetryAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _paused = false;
   Duration get _interval => widget.fpsMode == 'native'
       ? const Duration(milliseconds: 33) : const Duration(milliseconds: 83);
@@ -3779,7 +3788,7 @@ class _CameraPreviewState extends State<_CameraPreview>
   }
   @override void initState() { super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (widget.initialPng.isNotEmpty) { try { _png = base64Decode(widget.initialPng); } catch (_) {} }
+    if (widget.initialPng.isNotEmpty) { try { _frame = base64Decode(widget.initialPng); } catch (_) {} }
     _start(); }
   @override void didUpdateWidget(_CameraPreview old) { super.didUpdateWidget(old);
     if (old.fpsMode != widget.fpsMode && !_paused) _start(); }
@@ -3805,26 +3814,71 @@ class _CameraPreviewState extends State<_CameraPreview>
     if (_busy || !mounted || _paused) return; _busy = true;
     IdleCounters.cameraFetches++;
     try {
-      final req = await _client.getUrl(Uri.parse('http://127.0.0.1:18780/widgets'));
-      final resp = await req.close();
-      final text = await resp.transform(utf8.decoder).join();
-      final data = asJson(jsonDecode(text));
-      for (final cam in asList(data['cameras'])) {
-        final c = asJson(cam);
-        if (asString(c['name']) == widget.name && asString(c['frame_png']).isNotEmpty) {
-          final seq = c['frame_seq'] is num ? (c['frame_seq'] as num).toInt() : -1;
-          if (seq >= 0 && seq == _seq) {
-            IdleCounters.cameraUnchanged++;
-            continue;
-          }
-          _seq = seq;
-          final bytes = base64Decode(asString(c['frame_png']));
-          IdleCounters.cameraFrames++;
-          if (mounted) setState(() => _png = bytes);
-        }
+      if (widget.cameraId.isNotEmpty &&
+          !DateTime.now().isBefore(_binaryRetryAt)) {
+        if (await _fetchBinary()) { _busy = false; return; }
+        _binaryRetryAt =
+            DateTime.now().add(const Duration(seconds: 5));
       }
+      await _fetchPngFallback();
     } catch (_) { /* Homestead absent: keep last frame */ }
     _busy = false;
+  }
+  /// Binary JPEG endpoint. True when handled (200 new frame
+  /// or 304 unchanged); false asks for the PNG fallback.
+  Future<bool> _fetchBinary() async {
+    final seqPart = _seq >= 0 ? '&seq=$_seq' : '';
+    final req = await _client.getUrl(Uri.parse(
+        'http://127.0.0.1:18780/widgets/camera/frame'
+        '?id=${Uri.encodeQueryComponent(widget.cameraId)}$seqPart'));
+    final resp = await req.close();
+    if (resp.statusCode == 304) {
+      await resp.drain<void>();
+      IdleCounters.cameraUnchanged++;
+      return true;
+    }
+    if (resp.statusCode != 200) {
+      await resp.drain<void>();
+      return false;
+    }
+    final seq = int.tryParse(
+        resp.headers.value('x-frame-seq') ?? '') ?? -1;
+    final bytes = await resp.fold<List<int>>(
+        <int>[], (a, b) => a..addAll(b));
+    if (bytes.isEmpty) return false;
+    if (seq >= 0 && seq == _seq) {
+      IdleCounters.cameraUnchanged++;
+      return true;
+    }
+    _seq = seq;
+    IdleCounters.cameraFrames++;
+    if (mounted) setState(() => _frame = bytes);
+    return true;
+  }
+  /// Old-Homestead path: base64 PNG inside /widgets, matched
+  /// by camera id (name as a last resort).
+  Future<void> _fetchPngFallback() async {
+    final req = await _client.getUrl(Uri.parse('http://127.0.0.1:18780/widgets'));
+    final resp = await req.close();
+    final text = await resp.transform(utf8.decoder).join();
+    final data = asJson(jsonDecode(text));
+    for (final cam in asList(data['cameras'])) {
+      final c = asJson(cam);
+      final mine = widget.cameraId.isNotEmpty
+          ? asString(c['id']) == widget.cameraId
+          : asString(c['name']) == widget.name;
+      if (mine && asString(c['frame_png']).isNotEmpty) {
+        final seq = c['frame_seq'] is num ? (c['frame_seq'] as num).toInt() : -1;
+        if (seq >= 0 && seq == _seq) {
+          IdleCounters.cameraUnchanged++;
+          continue;
+        }
+        _seq = seq;
+        final bytes = base64Decode(asString(c['frame_png']));
+        IdleCounters.cameraFrames++;
+        if (mounted) setState(() => _frame = bytes);
+      }
+    }
   }
   @override Widget build(BuildContext context) {
     // Slightly narrower than the card so the camera doesn't
@@ -3840,11 +3894,11 @@ class _CameraPreviewState extends State<_CameraPreview>
           border: Border.all(color: Colors.white.withValues(alpha: 0.09))),
       child: ClipRRect(borderRadius: BorderRadius.circular(8),
         child: AspectRatio(aspectRatio: 16 / 9,
-          child: _png == null
+          child: _frame == null
               ? const Center(child: Text('Waiting for camera frame…',
                   style: TextStyle(color: Colors.white54, fontSize: 12)))
               : LayoutBuilder(builder: (context, cons) =>
-                  Image.memory(Uint8List.fromList(_png!),
+                  Image.memory(Uint8List.fromList(_frame!),
                       fit: BoxFit.contain,
                       // Decode at display size, not camera size:
                       // shown width x uiScale x DPR, so 200%

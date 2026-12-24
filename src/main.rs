@@ -309,6 +309,10 @@ struct Host {
     tray_rx: Option<std::sync::mpsc::Receiver<String>>,
     dirty: bool,
     last_scan: Instant,
+    /// Desktop-folder mtime stamp at the last full listing
+    /// + when that listing ran (see model::desktop_rescan_due).
+    last_scan_stamp: Option<Vec<Option<std::time::SystemTime>>>,
+    last_full_scan: Instant,
     last_backup_check: Instant,
     last_update_check: Instant,
     last_icon_hide: Instant,
@@ -678,8 +682,13 @@ fn main() {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
                         1, std::sync::atomic::Ordering::Relaxed);
+                    // frames=none: camera frames come from
+                    // the binary JPEG endpoint now; the
+                    // snapshot only needs frame_seq/url.
+                    // Old Homestead ignores the query and
+                    // still sends frame_png (fallback).
                     let data = client
-                        .get("http://127.0.0.1:18780/widgets")
+                        .get("http://127.0.0.1:18780/widgets?frames=none")
                         .send().ok()
                         .and_then(|r| r.json::<Value>().ok());
                     let _ = homestead_tx.send(data);
@@ -757,6 +766,8 @@ fn main() {
         tray_rx,
         dirty: false,
         last_scan: Instant::now(),
+        last_scan_stamp: None,
+        last_full_scan: Instant::now(),
         last_backup_check: Instant::now(),
         last_update_check: Instant::now(),
         last_icon_hide: Instant::now(),
@@ -1611,21 +1622,36 @@ impl Host {
         }
         if self.last_scan.elapsed() > Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
             self.last_scan = Instant::now();
-            let items = model::desktop_items();
-            if items != self.desktop_items {
-                self.desktop_items = items;
-                self.state_dirty = true;
-            }
-            // Self-heal duplicate/misrouted membership from older
-            // builds on every rescan; no Audit press needed.
-            let healed = model::reconcile_assignments(
-                &mut self.cfg.fences, &self.desktop_items,
-                &self.cfg.rules);
-            if healed > 0 {
-                self.diag_log(format!(
-                    "reconcile healed {healed} icon assignment(s)"));
-                self.mark_dirty();
-                self.state_dirty = true;
+            // Cheap stamp first (patched 2026-12-24): two
+            // dir stats instead of listing both desktops
+            // every 2 s (43,200 full listings/day). A full
+            // listing + reconcile runs only when a desktop
+            // folder's mtime moved, or every 5 min as a
+            // safety net — a new/deleted icon still lands
+            // within one 2 s check.
+            let stamp = model::desktop_stamp();
+            if model::desktop_rescan_due(
+                self.last_scan_stamp.as_ref(), &stamp,
+                self.last_full_scan.elapsed().as_secs()) {
+                self.last_scan_stamp = Some(stamp);
+                self.last_full_scan = Instant::now();
+                let items = model::desktop_items();
+                if items != self.desktop_items {
+                    self.desktop_items = items;
+                    self.state_dirty = true;
+                }
+                // Self-heal duplicate/misrouted membership
+                // from older builds on every full rescan;
+                // no Audit press needed.
+                let healed = model::reconcile_assignments(
+                    &mut self.cfg.fences, &self.desktop_items,
+                    &self.cfg.rules);
+                if healed > 0 {
+                    self.diag_log(format!(
+                        "reconcile healed {healed} icon assignment(s)"));
+                    self.mark_dirty();
+                    self.state_dirty = true;
+                }
             }
         }
         // Resolution changes (Parsec client vs local). Keyed on

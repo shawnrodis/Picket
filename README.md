@@ -54,6 +54,21 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-24 (v1.3.0):** the Homestead camera
+  preview fetches binary JPEG frames from Homestead's new
+  frame endpoint (`/widgets/camera/frame?id=&seq=`) instead
+  of downloading the whole widget snapshot with a base64
+  PNG at 12-30 fps; an unchanged frame is a 304 with no
+  body, and the 2-second widget poll asks for
+  `frames=none`. Against an older Homestead without the
+  endpoint it falls back to the PNG snapshot automatically.
+  Desktop rescans check the desktop folders' timestamps
+  first and only list both desktops when something changed
+  (plus a 5-minute safety listing) — full listings drop
+  from 43,200 a day to at most 288 plus real changes, and a
+  new or deleted icon still shows within one 2-second
+  check.
+
 - **v1.3.0** - Idle rendering: rolled/hidden pickets pause
   Homestead feed and camera polling (instant refresh on
   expand/hover/show), hidden settings suspends updates,
