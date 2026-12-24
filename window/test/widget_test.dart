@@ -255,6 +255,45 @@ void main() {
         const Offset(4000 - 168, 2512 - 208));
   });
 
+  test('bin snaps to bottom-left grid at any DPI', () {
+    const areas = <Rect>[Rect.fromLTWH(0, 0, 2560, 1392)];
+    for (final dpr in <double>[1, 1.5, 1.75, 2]) {
+      final size = binWindowSize(dpr);
+      // Default bottom-left is exactly on-grid.
+      final def = Offset(14, 1392 - 16 - size.height);
+      expect(snapBinOffset(def, size, areas, dpr), def);
+      final step = kBinGridLogical * dpr;
+      expect(
+          snapBinOffset(def + Offset(step * 0.4, -step * 0.4),
+              size, areas, dpr),
+          def);
+      expect(
+          snapBinOffset(def + Offset(step * 1.4, -step * 1.4),
+              size, areas, dpr),
+          def + Offset(step, -step));
+    }
+    // Edges at 200%: last grid line that fits, never past.
+    final size = binWindowSize(2);
+    expect(snapBinOffset(const Offset(2500, 100), size, areas, 2),
+        const Offset(2382, 112));
+    expect(snapBinOffset(const Offset(-50, -20), size, areas, 2),
+        const Offset(14, 16));
+    expect(snapBinOffset(const Offset(100, 1300), size, areas, 2),
+        const Offset(110, 1168));
+    // Already on-grid: untouched.
+    expect(snapBinOffset(const Offset(110, 112), size, areas, 2),
+        const Offset(110, 112));
+    // Nearest monitor's grid wins.
+    const two = <Rect>[
+      Rect.fromLTWH(0, 0, 2560, 1392),
+      Rect.fromLTWH(2560, 0, 1440, 2512),
+    ];
+    expect(snapBinOffset(const Offset(3900, 2400), size, two, 2),
+        const Offset(2560 + 14 + 39 * 32, 2512 - 16 - 208));
+    expect(snapBinOffset(const Offset(33, 44), size, const <Rect>[], 2),
+        const Offset(33, 44));
+  });
+
   test('bin window scales with host DPI, badge label caps', () {
     expect(binWindowSize(1), const Size(84, 104));
     expect(binWindowSize(2), const Size(168, 208));

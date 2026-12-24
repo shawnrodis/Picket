@@ -1324,22 +1324,45 @@ impl Host {
         };
         let icon = self.icon_png(&PathBuf::from(key));
         let work = win::primary_work_area();
+        let areas = win::work_areas();
+        // A user-dragged bin keeps its spot (persisted);
+        // otherwise the default is bottom-left of the
+        // primary work area. Either way the position snaps
+        // to the bin grid of its monitor and clamps fully
+        // inside, so DPI/resolution changes re-settle it.
         // Authoritative DPI for the bin's monitor: the bin
         // window is sized in physical pixels, so at 200% it
-        // must be 168x208 or the badge clips -- and its
-        // bottom-left anchor must account for that height or
-        // the label slides under the taskbar.
-        let dpi = win::dpi_scale_at(work.0 + 56.0,
-                                    work.1 + work.3 - 56.0);
-        let (bx, by, bw, bh, clamped) = geom::bin_placement(work, dpi);
-        let areas = win::work_areas();
-        let sig = format!("{bx},{by} {bw}x{bh} work={work:?} dpi={dpi}");
+        // must be 168x208 or the badge clips.
+        let saved = self.cfg.recycle_pos;
+        let dpi = match saved {
+            Some([sx, sy]) => win::dpi_scale_at(sx + 56.0, sy + 56.0),
+            None => win::dpi_scale_at(work.0 + 56.0,
+                                      work.1 + work.3 - 56.0),
+        };
+        let (bx, by, bw, bh, clamped, snapped) = match saved {
+            Some([sx, sy]) => {
+                let (bw, bh) = (84.0 * dpi, 104.0 * dpi);
+                let (x, y) = geom::snap_bin_to_grid(
+                    sx, sy, bw, bh, &areas, dpi);
+                (x, y, bw, bh, false, (x, y) != (sx, sy))
+            }
+            None => {
+                let (x, y, bw, bh, clamped) =
+                    geom::bin_placement(work, dpi);
+                (x, y, bw, bh, clamped, false)
+            }
+        };
+        let grid = geom::BIN_GRID_LOGICAL * dpi;
+        let sig = format!("{bx},{by} {bw}x{bh} work={work:?} \
+                           dpi={dpi} saved={saved:?}");
         if sig != self.recycle_place_sig {
             self.recycle_place_sig = sig;
             self.diag_log(format!(
                 "bin-place rect={bx},{by} {bw}x{bh} \
-                 work={},{},{},{} dpi={dpi} clamped={clamped}",
-                work.0, work.1, work.2, work.3));
+                 work={},{},{},{} dpi={dpi} grid={grid} \
+                 clamped={clamped} snapped={snapped} \
+                 userMoved={}",
+                work.0, work.1, work.2, work.3, saved.is_some()));
         }
         json!({
             "type": "state",
@@ -1348,6 +1371,7 @@ impl Host {
             "bytes": bytes,
             "x": bx,
             "y": by,
+            "userMoved": saved.is_some(),
             "dpiScale": dpi,
             // Work areas so Dart can clamp the bin fully inside
             // one on startup / DPI / resolution change.
@@ -1547,6 +1571,18 @@ impl Host {
                     self.recycle_cache = None;
                 }
                 "configure" => self.open_settings(),
+                "binMoved" => {
+                    // Drag end: native already snapped the
+                    // bin to its monitor's grid; persist the
+                    // spot so it survives restarts.
+                    let (x, y) = (f(v, "x"), f(v, "y"));
+                    if x.is_finite() && y.is_finite() {
+                        self.cfg.recycle_pos = Some([x, y]);
+                        self.dirty = true;
+                        self.diag_log(format!(
+                            "bin-persist rect={x},{y}"));
+                    }
+                }
                 _ => {}
             }
             return;

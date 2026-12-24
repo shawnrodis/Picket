@@ -151,6 +151,18 @@ void nativeCall(String method, [Map<String, dynamic>? arguments]) {
   }());
 }
 
+/// Native call that returns a map (the bin's drag-end rect);
+/// null when there is no runner to answer.
+Future<Map<dynamic, dynamic>?> nativeCallMap(String method,
+    [Map<String, dynamic>? arguments]) async {
+  try {
+    return await kWindowChannel
+        .invokeMapMethod<dynamic, dynamic>(method, arguments);
+  } catch (_) {
+    return null;
+  }
+}
+
 void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
   var mode = 'picket';
@@ -3745,6 +3757,64 @@ Offset clampBinOffset(Offset pos, Size size, List<Rect> areas) {
   );
 }
 
+/// Bin grid step in logical px, scaled by host DPI
+/// (16/24/28/32 physical at 100/150/175/200%). Anchored at
+/// the default bottom-left corner (14px left margin, 16px
+/// bottom margin) so the default spot is exactly on-grid
+/// and rows stack upward from the taskbar. Mirrors
+/// snap_bin_to_grid in the host; native mirrors it too.
+const double kBinGridLogical = 16;
+const double kBinMarginX = 14;
+const double kBinMarginY = 16;
+
+Offset snapBinOffset(Offset pos, Size size, List<Rect> areas,
+    double hostDpr) {
+  if (areas.isEmpty) return pos;
+  final centre = Offset(pos.dx + size.width / 2, pos.dy + size.height / 2);
+  Rect? best;
+  var bestDist = double.infinity;
+  for (final a in areas) {
+    double over(double v) => v > 0 ? v : 0;
+    final ex = over(a.left - centre.dx) > over(centre.dx - a.right)
+        ? over(a.left - centre.dx)
+        : over(centre.dx - a.right);
+    final ey = over(a.top - centre.dy) > over(centre.dy - a.bottom)
+        ? over(a.top - centre.dy)
+        : over(centre.dy - a.bottom);
+    final d = ex * ex + ey * ey;
+    if (d < bestDist) {
+      bestDist = d;
+      best = a;
+    }
+  }
+  final a = best!;
+  final step = kBinGridLogical * (hostDpr < 0.25 ? 0.25 : hostDpr);
+  final col0 = a.left + kBinMarginX;
+  final maxX = a.right - size.width;
+  double sx;
+  if (maxX < col0) {
+    sx = maxX < a.left ? a.left : maxX;
+  } else {
+    var k = ((pos.dx - col0) / step).roundToDouble();
+    final kMax = ((maxX - col0) / step).floorToDouble();
+    if (k < 0) k = 0;
+    if (k > kMax) k = kMax;
+    sx = col0 + k * step;
+  }
+  final row0 = a.bottom - kBinMarginY - size.height;
+  double sy;
+  if (row0 < a.top) {
+    sy = a.top;
+  } else {
+    var k = ((row0 - pos.dy) / step).roundToDouble();
+    final kMax = ((row0 - a.top) / step).floorToDouble();
+    if (k < 0) k = 0;
+    if (k > kMax) k = kMax;
+    sy = row0 - k * step;
+  }
+  return Offset(sx, sy);
+}
+
 List<Rect> binWorkAreas(Object? raw) {
   final out = <Rect>[];
   if (raw is List) {
@@ -3836,10 +3906,10 @@ class _RecyclePageState extends State<RecyclePage>
     final size = binWindowSize(dpr);
     final areas = binWorkAreas(widget.state?['workAreas']);
     final areasSig = areas.join(';');
-    // Clamp fully inside a work area: at 200% the 208px-tall
-    // window anchored by the old fixed offset slid its label
-    // under the taskbar.
-    final pos = clampBinOffset(Offset(rawX, rawY), size, areas);
+    // Snap to the bin grid and clamp fully inside a work
+    // area: at 200% the 208px-tall window anchored by the
+    // old fixed offset slid its label under the taskbar.
+    final pos = snapBinOffset(Offset(rawX, rawY), size, areas, dpr);
     final x = pos.dx;
     final y = pos.dy;
     // Re-place when the work areas or DPI change (resolution /
@@ -3861,7 +3931,9 @@ class _RecyclePageState extends State<RecyclePage>
     _binLog('bin-clamp',
         'rect=${resizeOnly ? 'current' : '$x,$y'} ${size.width}x${size.height} '
         'want=$rawX,$rawY work=${areas.isEmpty ? 'none' : areas.first} '
-        'dpr=$dpr clamped=${!resizeOnly && (x != rawX || y != rawY)} '
+        'dpr=$dpr grid=${kBinGridLogical * dpr} '
+        'clamped=${!resizeOnly && (x != rawX || y != rawY)} '
+        'snapped=${!resizeOnly && (x != rawX || y != rawY)} '
         'userMoved=$_userMoved');
     WidgetsBinding.instance.addPostFrameCallback((_) {
       nativeCall('setGeometry', <String, dynamic>{
@@ -3931,7 +4003,23 @@ class _RecyclePageState extends State<RecyclePage>
           if ((e.localPosition - down).distance > 6) {
             _dragStarted = true;
             _userMoved = true;
-            nativeCall('startDrag');
+            // Native runs the modal drag, snaps the bin to
+            // its monitor's grid on release, and answers
+            // with the settled rect to persist.
+            unawaited(() async {
+              final rect = await nativeCallMap('startDrag');
+              if (rect == null) return;
+              final x = asDouble(rect['x'], 0);
+              final y = asDouble(rect['y'], 0);
+              _binLog('bin-grid',
+                  'rect=$x,$y grid=${kBinGridLogical * _hostDpr} '
+                  'dpr=$_hostDpr snapped=true');
+              widget.host.send(<String, dynamic>{
+                'type': 'binMoved',
+                'x': x,
+                'y': y,
+              });
+            }());
           }
         },
         onPointerUp: (PointerUpEvent e) {

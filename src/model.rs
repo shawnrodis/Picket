@@ -87,6 +87,13 @@ pub struct Config {
     /// cleared once when this flips true.
     #[serde(default)]
     pub layout_memory_v2: bool,
+    /// Loose Recycle Bin top-left (physical px) after the
+    /// user drags it; None = default bottom-left. Snapped
+    /// to the bin grid and clamped inside a work area on
+    /// every placement, so a stale spot from another
+    /// resolution/DPI settles instead of stranding.
+    #[serde(default)]
+    pub recycle_pos: Option<[f32; 2]>,
     pub migrated: bool,
 }
 impl Config {
@@ -161,6 +168,7 @@ impl Default for Config {
             layout_scales: std::collections::HashMap::new(),
             layout_screen: String::new(),
             layout_memory_v2: false,
+            recycle_pos: None,
             migrated: false,
         }
     }

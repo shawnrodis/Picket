@@ -180,6 +180,60 @@ void ClampRectToNearestWorkArea(RECT& rect) {
   if (best != nullptr) ClampInsideArea(rect, *best);
 }
 
+// Snaps the loose Recycle Bin to its monitor's grid: 16
+// logical px steps scaled by the window DPI, anchored at
+// the default bottom-left corner (14px left margin, 16px
+// bottom margin) so the default spot is exactly on-grid
+// and rows stack upward from the taskbar. At the far
+// edges the snap steps inward to the last grid line that
+// still fits; the clamp backstop runs after this. Mirrors
+// snap_bin_to_grid in the host and snapBinOffset in Dart.
+void SnapBinRectToGrid(HWND hwnd, RECT& rect) {
+  const std::vector<RECT> areas = GetWorkAreas();
+  if (areas.empty()) return;
+  const long cx = (rect.left + rect.right) / 2;
+  const long cy = (rect.top + rect.bottom) / 2;
+  const RECT* best = nullptr;
+  long long best_dist = -1;
+  for (const RECT& a : areas) {
+    const long dx = std::max(std::max(a.left - cx, cx - a.right), 0L);
+    const long dy = std::max(std::max(a.top - cy, cy - a.bottom), 0L);
+    const long long d = 1LL * dx * dx + 1LL * dy * dy;
+    if (best_dist < 0 || d < best_dist) {
+      best_dist = d;
+      best = &a;
+    }
+  }
+  if (best == nullptr) return;
+  const RECT& a = *best;
+  const UINT dpi = hwnd != nullptr ? ::GetDpiForWindow(hwnd) : 96;
+  const long step = std::max(1L, std::lround(16.0 * dpi / 96.0));
+  const long w = RectWidth(rect);
+  const long h = RectHeight(rect);
+  const long col0 = a.left + 14;
+  const long max_x = a.right - w;
+  long sx;
+  if (max_x < col0) {
+    sx = std::max(max_x, a.left);
+  } else {
+    long k = std::lround(
+        static_cast<double>(rect.left - col0) / step);
+    k = std::clamp(k, 0L, (max_x - col0) / step);
+    sx = col0 + k * step;
+  }
+  const long row0 = a.bottom - 16 - h;
+  long sy;
+  if (row0 < a.top) {
+    sy = a.top;
+  } else {
+    long k = std::lround(
+        static_cast<double>(row0 - rect.top) / step);
+    k = std::clamp(k, 0L, (row0 - a.top) / step);
+    sy = row0 - k * step;
+  }
+  ShiftRect(rect, sx - rect.left, sy - rect.top);
+}
+
 // Magnetic monitor-boundary resistance: an edge that was on one side of a
 // work-area boundary in |previous| sticks to that boundary until the
 // proposed rectangle pushes more than kBoundaryResistance past it. The
@@ -765,15 +819,39 @@ void FlutterWindow::SetupMethodChannel() {
         HWND hwnd = GetHandle();
 
         if (method == "startDrag") {
-          // Answer before entering the modal move loop so the Dart future
-          // does not wait for the whole drag.
-          result->Success();
-          if (!locked_ && hwnd != nullptr) {
-            ::ReleaseCapture();
-            ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
-                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-            EnforceBottom("drag-end");
+          if (mode_ == WindowMode::kRecycle) {
+            // The bin answers after the modal drag with its
+            // settled (grid-snapped) rect so Dart can have
+            // the host persist the spot.
+            if (!locked_ && hwnd != nullptr) {
+              ::ReleaseCapture();
+              ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+              ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+              EnforceBottom("drag-end");
+            }
+            RECT rect{};
+            if (hwnd != nullptr) ::GetWindowRect(hwnd, &rect);
+            result->Success(flutter::EncodableValue(
+                flutter::EncodableMap{
+                    {flutter::EncodableValue("x"),
+                     flutter::EncodableValue(
+                         static_cast<double>(rect.left))},
+                    {flutter::EncodableValue("y"),
+                     flutter::EncodableValue(
+                         static_cast<double>(rect.top))},
+                }));
+          } else {
+            // Answer before entering the modal move loop so the Dart future
+            // does not wait for the whole drag.
+            result->Success();
+            if (!locked_ && hwnd != nullptr) {
+              ::ReleaseCapture();
+              ::SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+              ::SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+              EnforceBottom("drag-end");
+            }
           }
         } else if (method == "startResize") {
           const std::string edge =
@@ -826,6 +904,7 @@ void FlutterWindow::SetupMethodChannel() {
               } else {
                 target = RECT{x, y, x + width, y + height};
               }
+              SnapBinRectToGrid(hwnd, target);
               ClampRectToNearestWorkArea(target);
               place_x = target.left;
               place_y = target.top;
@@ -1378,11 +1457,13 @@ void FlutterWindow::HandleExitSizeMove() {
   HideSnapGhost();
 
   if (mode_ == WindowMode::kRecycle) {
-    // Drag end: settle fully inside a work area, minimal move.
+    // Drag end: snap to the monitor's grid, then settle
+    // fully inside its work area as a backstop.
     HWND hwnd = GetHandle();
     RECT rect{};
     if (hwnd != nullptr && ::GetWindowRect(hwnd, &rect)) {
       const RECT original = rect;
+      SnapBinRectToGrid(hwnd, rect);
       ClampRectToNearestWorkArea(rect);
       if (rect.left != original.left || rect.top != original.top) {
         ::SetWindowPos(hwnd, HWND_BOTTOM, rect.left, rect.top,

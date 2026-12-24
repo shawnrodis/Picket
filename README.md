@@ -53,6 +53,13 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-24:** the loose Recycle Bin abides by a
+  grid - drag it anywhere and on release it settles onto a
+  16px grid (scaled by the monitor's DPI) anchored at its
+  default bottom-left corner, always fully inside the work
+  area. The default spot is unchanged: bottom-left, label
+  above the taskbar. A dragged spot now persists across
+  restarts and re-settles on DPI/resolution changes.
 - **Patched 2026-12-23:** Recycle Bin stays fully inside the
   work area - after the badge DPI fix the taller window could
   slide under the taskbar on my server; it now clamps inside

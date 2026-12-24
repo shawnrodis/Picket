@@ -148,18 +148,75 @@ pub fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
     }
 }
 
+/// Loose Recycle Bin grid: 16 logical px steps scaled by the
+/// monitor DPI (16/24/28/32 physical at 100/150/175/200%).
+/// Fine enough not to fight a drag, coarse enough that the
+/// bin always lands in visible order. The grid is anchored
+/// at the default bottom-left corner (14px from the left
+/// edge, 16px above the bottom, as in my screenshots), so
+/// the default spot is exactly on-grid at any DPI and rows
+/// stack upward from the taskbar instead of drifting.
+pub const BIN_GRID_LOGICAL: f32 = 16.0;
+pub const BIN_MARGIN_X: f32 = 14.0;
+pub const BIN_MARGIN_Y: f32 = 16.0;
+
+/// Snap the bin's top-left to the grid of the work area
+/// containing/nearest its centre, staying fully inside that
+/// area: at the far edges the snap steps inward to the last
+/// grid line that still fits, never past the edge. A work
+/// area too small for the grid falls back to plain clamping.
+/// Already-on-grid positions pass through untouched.
+pub fn snap_bin_to_grid(x: f32, y: f32, w: f32, h: f32,
+                        areas: &[(f32, f32, f32, f32)], dpi: f32)
+    -> (f32, f32) {
+    if areas.is_empty() || w <= 0.0 || h <= 0.0 { return (x, y); }
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let mut best: Option<((f32, f32, f32, f32), f32)> = None;
+    for a in areas {
+        let dx = (a.0 - cx).max(cx - (a.0 + a.2)).max(0.0);
+        let dy = (a.1 - cy).max(cy - (a.1 + a.3)).max(0.0);
+        let d = dx * dx + dy * dy;
+        if best.is_none_or(|(_, bd)| d < bd) { best = Some((*a, d)); }
+    }
+    let (ax, ay, aw, ah) = best.unwrap().0;
+    let step = BIN_GRID_LOGICAL * dpi.max(0.25);
+    // Columns run right from the default left margin; the
+    // last usable column is the largest grid x that fits.
+    let col0 = ax + BIN_MARGIN_X;
+    let max_x = ax + aw - w;
+    let sx = if max_x < col0 {
+        max_x.max(ax)
+    } else {
+        let k = ((x - col0) / step).round()
+            .clamp(0.0, ((max_x - col0) / step).floor());
+        col0 + k * step
+    };
+    // Rows run up from the default bottom row; the topmost
+    // usable row is the smallest grid y still inside.
+    let row0 = ay + ah - BIN_MARGIN_Y - h;
+    let min_y = ay;
+    let sy = if row0 < min_y {
+        min_y
+    } else {
+        let k = ((row0 - y) / step).round()
+            .clamp(0.0, ((row0 - min_y) / step).floor());
+        row0 - k * step
+    };
+    (sx, sy)
+}
+
 /// Loose Recycle Bin default placement: bottom-left of the
 /// primary work area, sized 84x104 logical px scaled by the
-/// monitor DPI, then clamped fully inside the work area.
-/// Anchoring y at work-bottom minus a fixed 120 put the
-/// 208px-tall window at 200% DPI 88px past the taskbar.
-/// Returns (x, y, w, h, clamped).
+/// monitor DPI, on the grid and clamped fully inside the
+/// work area. Anchoring y at work-bottom minus a fixed 120
+/// put the 208px-tall window at 200% DPI 88px past the
+/// taskbar. Returns (x, y, w, h, clamped).
 pub fn bin_placement(work: (f32, f32, f32, f32), dpi: f32)
     -> (f32, f32, f32, f32, bool) {
     let (ax, ay, _aw, ah) = work;
     let (w, h) = (84.0 * dpi, 104.0 * dpi);
-    let want = (ax + 14.0, ay + ah - 16.0 - h);
-    let (x, y) = clamp_to_work_areas(want.0, want.1, w, h, &[work]);
+    let want = (ax + BIN_MARGIN_X, ay + ah - BIN_MARGIN_Y - h);
+    let (x, y) = snap_bin_to_grid(want.0, want.1, w, h, &[work], dpi);
     (x, y, w, h, (x, y) != want)
 }
 
@@ -451,6 +508,52 @@ mod tests {
                    (0.0, 0.0));
         assert_eq!(clamp_to_work_areas(100.0, 100.0, 168.0, 208.0, &areas),
                    (100.0, 100.0)); // already inside: untouched
+    }
+
+    #[test]
+    fn bin_snaps_to_bottom_left_grid_at_any_dpi() {
+        // Server work area; default bottom-left is on-grid.
+        let work = (0.0, 0.0, 2560.0, 1392.0);
+        for dpi in [1.0, 1.5, 1.75, 2.0] {
+            let (x, y, w, h, clamped) = bin_placement(work, dpi);
+            assert!(!clamped, "dpi {dpi}: default moved");
+            assert_eq!((x, y), (14.0, 1392.0 - 16.0 - h));
+            // Default is a fixed point of the snap.
+            assert_eq!(snap_bin_to_grid(x, y, w, h, &[work], dpi), (x, y));
+            // A few px off-grid settles back to the same cell.
+            let step = BIN_GRID_LOGICAL * dpi;
+            assert_eq!(
+                snap_bin_to_grid(x + step * 0.4, y - step * 0.4,
+                                 w, h, &[work], dpi),
+                (x, y), "dpi {dpi}");
+            // One cell right/up lands exactly one step over.
+            assert_eq!(
+                snap_bin_to_grid(x + step * 1.4, y - step * 1.4,
+                                 w, h, &[work], dpi),
+                (x + step, y - step), "dpi {dpi}");
+        }
+        // Edges at 200% (step 32, bin 168x208): dragged past
+        // any side, the bin stays inside on the last grid
+        // line that fits -- right column 14+74*32=2382
+        // (next would end past 2560), top row 1168-36*32=16.
+        let areas = [work];
+        assert_eq!(snap_bin_to_grid(2500.0, 100.0, 168.0, 208.0, &areas, 2.0),
+                   (2382.0, 1168.0 - 33.0 * 32.0));
+        assert_eq!(snap_bin_to_grid(-50.0, -20.0, 168.0, 208.0, &areas, 2.0),
+                   (14.0, 16.0));
+        assert_eq!(snap_bin_to_grid(100.0, 1300.0, 168.0, 208.0, &areas, 2.0),
+                   (14.0 + 3.0 * 32.0, 1168.0));
+        // Already on-grid: untouched.
+        assert_eq!(snap_bin_to_grid(110.0, 112.0, 168.0, 208.0, &areas, 2.0),
+                   (110.0, 112.0));
+        // Nearest monitor's grid wins (portrait on the right,
+        // anchored at its own bottom-left).
+        let two = [work, (2560.0, 0.0, 1440.0, 2512.0)];
+        assert_eq!(snap_bin_to_grid(3900.0, 2400.0, 168.0, 208.0, &two, 2.0),
+                   (2560.0 + 14.0 + 39.0 * 32.0, 2512.0 - 16.0 - 208.0));
+        // No work areas: pass through.
+        assert_eq!(snap_bin_to_grid(33.0, 44.0, 168.0, 208.0, &[], 2.0),
+                   (33.0, 44.0));
     }
 
     #[test]
