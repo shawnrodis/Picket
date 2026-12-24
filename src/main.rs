@@ -601,21 +601,41 @@ fn main() {
                 "update rollback launch FAILED: {e}; continuing startup")),
         }
     }
+    // A staged update carried into the host when this launch
+    // is not a safe restart moment (fullscreen game / shift
+    // window) or the helper fails to spawn: attempt_staged_
+    // restart then applies it at the next safe moment instead
+    // of the launch bypassing the quiet deferrals.
+    let mut staged_on_launch: Option<updater::StagedUpdate> = None;
     if command == "tray" || command == "showSettings" {
         let (staged, note) = updater::load_staged();
         if let Some(note) = note { updater::update_log(note); }
         if let Some(staged) = staged {
-            cfg.save();
-            let relaunch = if tray_boot { "--tray" } else { "--settings" };
-            updater::update_log(format!(
-                "update restart on launch tag={} fences={} bin={:?} \
-                 relaunch={relaunch} (staged earlier, applying untouched)",
-                staged.tag, cfg.fences.len(), cfg.recycle_pos));
-            match updater::launch_install(&staged, relaunch) {
-                Ok(()) => return,
-                Err(e) => updater::update_log(format!(
-                    "update launch-apply failed: {e}; continuing startup, \
-                     will retry at a safe moment")),
+            let blocker = updater::restart_blocker(
+                win::fullscreen_app_active(),
+                updater::in_trimedx_shift_now(),
+                false, false, false);
+            if let Some(reason) = blocker {
+                updater::update_log(format!(
+                    "update staged tag={} deferred on launch reason={reason}; \
+                     will restart when idle", staged.tag));
+                staged_on_launch = Some(staged);
+            } else {
+                cfg.save();
+                let relaunch = if tray_boot { "--tray" } else { "--settings" };
+                updater::update_log(format!(
+                    "update restart on launch tag={} fences={} bin={:?} \
+                     relaunch={relaunch} (staged earlier, applying untouched)",
+                    staged.tag, cfg.fences.len(), cfg.recycle_pos));
+                match updater::launch_install(&staged, relaunch) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        updater::update_log(format!(
+                            "update launch-apply failed: {e}; continuing startup, \
+                             will retry at a safe moment"));
+                        staged_on_launch = Some(staged);
+                    }
+                }
             }
         }
     }
@@ -710,7 +730,7 @@ fn main() {
         pending_since: None,
         download_rx: None,
         download_force: false,
-        staged: None,
+        staged: staged_on_launch,
         update_trigger: "launch",
         update_failures: 0,
         next_update_check: Instant::now()

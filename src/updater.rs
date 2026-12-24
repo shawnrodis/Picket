@@ -4,8 +4,8 @@
 //! conditional requests, Retry-After / X-RateLimit-Reset). A
 //! newer release — or a same-version patched asset, detected by
 //! fingerprint (name|size|updated_at|digest) — is downloaded in
-//! the background, verified by size + MZ + SHA-256 when GitHub
-//! provides a digest, and staged. The host then restarts itself
+//! the background, verified fail-closed by size + MZ + SHA-256
+//! (no size/digest from GitHub = refused), and staged. The host then restarts itself
 //! at the next safe moment (never mid-fullscreen-game or
 //! mid-drag; a staged update also applies on next launch): a
 //! helper copy of this exe waits for this process to exit, runs
@@ -465,17 +465,26 @@ fn sha256_hex(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Fail-closed: a release that provides no size or no usable
+/// SHA-256 digest is refused, never waved through unverified
+/// (same rule as Homestead desktop).
 fn verify_bytes(bytes: &[u8], size: u64, digest: &str) -> Result<(), String> {
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("not a Windows executable (no MZ header)".into());
     }
-    if size > 0 && bytes.len() as u64 != size {
+    if size == 0 {
+        return Err("verification failed: release provides no size".into());
+    }
+    if bytes.len() as u64 != size {
         return Err(format!("size mismatch: got {} want {size}", bytes.len()));
     }
-    if let Some(hex) = digest.to_lowercase().strip_prefix("sha256:") {
-        if hex.len() == 64 && sha256_hex(bytes) != hex {
-            return Err("SHA-256 digest mismatch".into());
-        }
+    let lowered = digest.to_lowercase();
+    let hex = lowered.strip_prefix("sha256:")
+        .filter(|h| h.len() == 64
+            && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("verification failed: release provides no SHA-256 digest")?;
+    if sha256_hex(bytes) != hex {
+        return Err("SHA-256 digest mismatch".into());
     }
     Ok(())
 }
@@ -1184,11 +1193,14 @@ mod tests {
     #[test]
     fn verify_download() {
         let good = b"MZ....".to_vec();
-        assert!(verify_bytes(&good, 6, "").is_ok());
-        assert!(verify_bytes(&good, 7, "").is_err());
-        assert!(verify_bytes(b"PK....", 6, "").is_err());
         let digest = format!("sha256:{}", sha256_hex(&good));
         assert!(verify_bytes(&good, 6, &digest).is_ok());
+        // Fail-closed: missing size or digest never installs.
+        assert!(verify_bytes(&good, 0, &digest).is_err());
+        assert!(verify_bytes(&good, 6, "").is_err());
+        assert!(verify_bytes(&good, 6, "sha256:short").is_err());
+        assert!(verify_bytes(&good, 7, &digest).is_err());
+        assert!(verify_bytes(b"PK....", 6, &digest).is_err());
         assert!(verify_bytes(&good, 6,
             "sha256:0000000000000000000000000000000000000000000000000000000000000000")
             .is_err());

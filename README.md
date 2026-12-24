@@ -64,6 +64,14 @@ Free and open source (GPL-3.0).
   check now runs about two seconds after the pickets appear
   instead of competing with first paint, then downloads,
   stages, and restarts at a quiet moment as before.
+- **Patched 2026-12-24 (v1.3.0):** auto-install audit fixes.
+  Download verification is now fail-closed - a release with
+  no size or no SHA-256 digest is refused instead of waved
+  through. A staged update found on launch now respects the
+  same quiet deferrals as any other restart (fullscreen game,
+  Tue-Sat 12:30-9pm shift) instead of applying immediately,
+  and is carried into the running host so it still applies
+  untouched at the next safe moment.
 - **Patched 2026-12-24 (v1.3.0):** removed the staged-rollout
   delay - no more server-first / main-PC-an-hour-later. An
   update downloads and verifies in the background as soon as
