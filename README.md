@@ -34,7 +34,7 @@ Free and open source (GPL-3.0).
   across both folders, or choose a file)
 - Multi-monitor aware, tray icon
 - Server mode (tray toggle, off by default): low-power polling, no animations, widgets paused, near-idle while locked
-- Automatic updates: checked on launch and hourly while running (plus wake/unlock), downloaded and verified in the background, and restarted right away - never mid-fullscreen-game or mid-drag, with no extra deferral. Same-version patches are detected too. There is no staged-rollout delay - every PC installs as soon as an update is detected (the download and verification still happen in the background during a fullscreen game; only the restart waits until the game ends). A build that crashes on launch rolls itself back to the previous version. A small dismissible note after an update says what changed. Manual Check / Update now / Reinstall buttons remain as a fallback, never required
+- Automatic updates: Picket checks on launch and hourly, downloads and verifies in the background, then restarts itself — it waits out a fullscreen game or a drag. Same-version patches count too, and a build that crashes on launch rolls back. Manual Check / Update now / Reinstall buttons are there if you want them
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## Screenshots
