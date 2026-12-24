@@ -226,4 +226,46 @@ void main() {
     // Flush the diagnostics log timer.
     await tester.pump(const Duration(milliseconds: 600));
   });
+
+  test('bin window scales with host DPI, badge label caps', () {
+    expect(binWindowSize(1), const Size(84, 104));
+    expect(binWindowSize(2), const Size(168, 208));
+    expect(binWindowSize(1.75), const Size(147, 182));
+    expect(binBadgeLabel(1), '1');
+    expect(binBadgeLabel(99), '99');
+    expect(binBadgeLabel(100), '99+');
+  });
+
+  testWidgets('bin badge fully inside window at every DPI/count',
+      (WidgetTester tester) async {
+    addTearDown(tester.view.reset);
+    for (final dpr in <double>[1, 1.5, 1.75, 2]) {
+      for (final count in <int>[1, 9, 10, 99, 150]) {
+        final size = binWindowSize(dpr);
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = dpr;
+        final host = Host();
+        host.state.value = <String, dynamic>{
+          'type': 'state', 'icon': '', 'count': count,
+          'x': 14, 'y': 14, 'visible': true, 'dpiScale': dpr,
+        };
+        await tester.pumpWidget(PicketRoot(mode: 'recycle', host: host));
+        await tester.pump();
+        final badge = find.byKey(const ValueKey<String>('bin-badge'));
+        expect(badge, findsOneWidget, reason: 'dpr=$dpr count=$count');
+        final rect = tester.getRect(badge);
+        // Logical viewport is the 84x104 design size at any DPI.
+        expect(rect.left, greaterThanOrEqualTo(0),
+            reason: 'dpr=$dpr count=$count rect=$rect');
+        expect(rect.top, greaterThanOrEqualTo(0),
+            reason: 'dpr=$dpr count=$count rect=$rect');
+        expect(rect.right, lessThanOrEqualTo(84),
+            reason: 'dpr=$dpr count=$count rect=$rect');
+        expect(rect.bottom, lessThanOrEqualTo(104),
+            reason: 'dpr=$dpr count=$count rect=$rect');
+        expect(find.text(binBadgeLabel(count)), findsOneWidget);
+      }
+    }
+    await tester.pump(const Duration(milliseconds: 600));
+  });
 }

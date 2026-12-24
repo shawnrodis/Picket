@@ -1320,13 +1320,18 @@ impl Host {
         };
         let icon = self.icon_png(&PathBuf::from(key));
         let (px, py, _pw, ph) = win::primary_work_area();
+        let by = (py + ph - 120.0).max(py);
         json!({
             "type": "state",
             "icon": icon,
             "count": count,
             "bytes": bytes,
             "x": px + 14.0,
-            "y": (py + ph - 120.0).max(py),
+            "y": by,
+            // Authoritative DPI for the bin's monitor: the bin
+            // window is sized in physical pixels, so at 200%
+            // it must be 168x208 or the badge clips.
+            "dpiScale": win::dpi_scale_at(px + 56.0, by + 52.0),
             "visible": !self.cfg.hidden,
             "deselectNonce": self.collapse_nonce,
         }).to_string()

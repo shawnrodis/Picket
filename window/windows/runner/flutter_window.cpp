@@ -784,6 +784,9 @@ void FlutterWindow::SetupMethodChannel() {
             const int height = std::max(
                 1, static_cast<int>(std::lround(GetDouble(*arguments, "h", 0))));
             UINT flags = SWP_NOACTIVATE;
+            // x/y of -1: resize in place (DPI change on a
+            // user-dragged bin must not yank it back).
+            if (x < 0 && y < 0) flags |= SWP_NOMOVE;
             HWND insert_after = nullptr;
             if (mode_ != WindowMode::kSettings && !peek_ && !raised_) {
               insert_after = HWND_BOTTOM;

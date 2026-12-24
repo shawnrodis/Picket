@@ -3705,6 +3705,15 @@ class _CameraPreviewState extends State<_CameraPreview> {
 // stays loose on the desktop like a normal desktop icon)
 // ---------------------------------------------------------------------------
 
+/// Loose-bin design size in logical pixels. The native window
+/// is sized in physical pixels, so it scales by host DPI.
+const Size kBinDesignSize = Size(84, 104);
+
+Size binWindowSize(double hostDpr) =>
+    Size(kBinDesignSize.width * hostDpr, kBinDesignSize.height * hostDpr);
+
+String binBadgeLabel(int count) => count > 99 ? '99+' : '$count';
+
 class RecyclePage extends StatefulWidget {
   const RecyclePage({super.key, required this.host, required this.state});
 
@@ -3721,6 +3730,8 @@ class _RecyclePageState extends State<RecyclePage>
   bool _userMoved = false;
   double? _placedX;
   double? _placedY;
+  double? _placedDpr;
+  String _badgeSig = '';
   bool _selected = false;
   int _deselectNonce = 0;
   Offset? _downPos;
@@ -3764,22 +3775,38 @@ class _RecyclePageState extends State<RecyclePage>
     _place();
   }
 
+  double get _hostDpr {
+    final viewDpr =
+        ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+    return asDouble(widget.state?['dpiScale'], viewDpr)
+        .clamp(0.5, 4)
+        .toDouble();
+  }
+
   void _place() {
-    if (widget.state == null || _userMoved) return;
+    if (widget.state == null) return;
     final x = asDouble(widget.state?['x'], 14);
     final y = asDouble(widget.state?['y'], 14);
-    // Re-place when the primary work area changes (resolution /
-    // Parsec session), unless the user dragged it somewhere.
-    if (_placed && _placedX == x && _placedY == y) return;
+    final dpr = _hostDpr;
+    // Re-place when the primary work area or DPI changes
+    // (resolution / Parsec session). A user-dragged bin keeps
+    // its spot but still resizes for the new DPI (x/y -1 =
+    // native SWP_NOMOVE).
+    if (_placed && _placedDpr == dpr && (_userMoved || (_placedX == x && _placedY == y))) {
+      return;
+    }
+    final resizeOnly = _placed && _userMoved;
     _placed = true;
     _placedX = x;
     _placedY = y;
+    _placedDpr = dpr;
+    final size = binWindowSize(dpr);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       nativeCall('setGeometry', <String, dynamic>{
-        'x': x,
-        'y': y,
-        'w': 84,
-        'h': 104,
+        'x': resizeOnly ? -1 : x,
+        'y': resizeOnly ? -1 : y,
+        'w': size.width,
+        'h': size.height,
       });
     });
   }
@@ -3802,9 +3829,29 @@ class _RecyclePageState extends State<RecyclePage>
     _place();
     final icon = asString(widget.state?['icon']);
     final count = asInt(widget.state?['count'], 0);
+    final viewDpr =
+        ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+    final hostDpr = _hostDpr;
+    final scale = hostDpr / viewDpr;
+    if (count > 0) {
+      final sig = 'count=$count hostDpr=$hostDpr viewDpr=$viewDpr';
+      if (sig != _badgeSig) {
+        _badgeSig = sig;
+        final win = binWindowSize(hostDpr);
+        _binLog('bin-badge',
+            '$sig window=${win.width}x${win.height} label=${binBadgeLabel(count)}');
+      }
+    }
     return Scaffold(
       backgroundColor: Colors.transparent,
-      body: Listener(
+      body: LayoutBuilder(
+        builder: (context, cons) => Transform.scale(
+          scale: scale,
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: cons.maxWidth / scale,
+            height: cons.maxHeight / scale,
+            child: Listener(
         behavior: HitTestBehavior.opaque,
         onPointerDown: (PointerDownEvent e) {
           if (e.buttons & 2 != 0) {
@@ -3869,9 +3916,14 @@ class _RecyclePageState extends State<RecyclePage>
                   // the bin actually holds something.
                   if (count > 0)
                     Positioned(
-                      top: -4,
-                      right: -10,
+                      // Inside the 84-wide design window with
+                      // margin to spare at any count/DPI: icon
+                      // right edge is x=66, badge ends at 74.
+                      top: -6,
+                      right: -8,
                       child: Container(
+                        key: const ValueKey<String>('bin-badge'),
+                        constraints: const BoxConstraints(minWidth: 18),
                         padding: const EdgeInsets.symmetric(
                             horizontal: 5, vertical: 1),
                         decoration: BoxDecoration(
@@ -3882,9 +3934,11 @@ class _RecyclePageState extends State<RecyclePage>
                                   255, 255, 255, 0.7)),
                         ),
                         child: Text(
-                          count > 99 ? '99+' : '$count',
+                          binBadgeLabel(count),
+                          textAlign: TextAlign.center,
                           style: const TextStyle(
                             fontSize: 10,
+                            height: 1.2,
                             fontWeight: FontWeight.w700,
                             color: Colors.white,
                           ),
@@ -3906,6 +3960,9 @@ class _RecyclePageState extends State<RecyclePage>
                 ),
               ),
             ],
+          ),
+        ),
+            ),
           ),
         ),
       ),

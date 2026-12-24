@@ -53,6 +53,10 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-23:** Recycle Bin count badge no longer clips
+  at high DPI (seen at 200% on my server) - the loose bin window
+  now scales with its monitor's DPI like the pickets do, and the
+  badge pill stays fully inside the window at any count.
 - **Patched 2026-12-23:** title bars render at the same height on
   every picket in mixed-DPI setups - geometry now uses the host's
   per-monitor DPI instead of each window's possibly stale view
