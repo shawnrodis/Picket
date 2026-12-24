@@ -3714,6 +3714,49 @@ Size binWindowSize(double hostDpr) =>
 
 String binBadgeLabel(int count) => count > 99 ? '99+' : '$count';
 
+/// Clamp the bin's top-left so the whole window lies inside
+/// one work area: the one containing/nearest its centre.
+/// Minimal move; already-inside positions pass through.
+Offset clampBinOffset(Offset pos, Size size, List<Rect> areas) {
+  if (areas.isEmpty) return pos;
+  final centre = Offset(pos.dx + size.width / 2, pos.dy + size.height / 2);
+  Rect? best;
+  var bestDist = double.infinity;
+  for (final a in areas) {
+    final dx = (a.left - centre.dx).clamp(0, double.infinity);
+    final dx2 = (centre.dx - a.right).clamp(0, double.infinity);
+    final dy = (a.top - centre.dy).clamp(0, double.infinity);
+    final dy2 = (centre.dy - a.bottom).clamp(0, double.infinity);
+    final ex = dx > dx2 ? dx : dx2;
+    final ey = dy > dy2 ? dy : dy2;
+    final d = ex * ex + ey * ey;
+    if (d < bestDist) {
+      bestDist = d;
+      best = a;
+    }
+  }
+  final a = best!;
+  double clampAxis(double v, double lo, double hi) =>
+      v < lo ? lo : (v > hi ? (hi < lo ? lo : hi) : v);
+  return Offset(
+    clampAxis(pos.dx, a.left, a.right - size.width),
+    clampAxis(pos.dy, a.top, a.bottom - size.height),
+  );
+}
+
+List<Rect> binWorkAreas(Object? raw) {
+  final out = <Rect>[];
+  if (raw is List) {
+    for (final e in raw) {
+      if (e is List && e.length >= 4) {
+        out.add(Rect.fromLTWH(asDouble(e[0], 0), asDouble(e[1], 0),
+            asDouble(e[2], 0), asDouble(e[3], 0)));
+      }
+    }
+  }
+  return out;
+}
+
 class RecyclePage extends StatefulWidget {
   const RecyclePage({super.key, required this.host, required this.state});
 
@@ -3731,6 +3774,7 @@ class _RecyclePageState extends State<RecyclePage>
   double? _placedX;
   double? _placedY;
   double? _placedDpr;
+  String _placedAreasSig = '';
   String _badgeSig = '';
   bool _selected = false;
   int _deselectNonce = 0;
@@ -3785,14 +3829,26 @@ class _RecyclePageState extends State<RecyclePage>
 
   void _place() {
     if (widget.state == null) return;
-    final x = asDouble(widget.state?['x'], 14);
-    final y = asDouble(widget.state?['y'], 14);
+    final rawX = asDouble(widget.state?['x'], 14);
+    final rawY = asDouble(widget.state?['y'], 14);
     final dpr = _hostDpr;
-    // Re-place when the primary work area or DPI changes
-    // (resolution / Parsec session). A user-dragged bin keeps
-    // its spot but still resizes for the new DPI (x/y -1 =
-    // native SWP_NOMOVE).
-    if (_placed && _placedDpr == dpr && (_userMoved || (_placedX == x && _placedY == y))) {
+    final size = binWindowSize(dpr);
+    final areas = binWorkAreas(widget.state?['workAreas']);
+    final areasSig = areas.join(';');
+    // Clamp fully inside a work area: at 200% the 208px-tall
+    // window anchored by the old fixed offset slid its label
+    // under the taskbar.
+    final pos = clampBinOffset(Offset(rawX, rawY), size, areas);
+    final x = pos.dx;
+    final y = pos.dy;
+    // Re-place when the work areas or DPI change (resolution /
+    // Parsec session / taskbar move). A user-dragged bin keeps
+    // its spot but still resizes and re-clamps natively at its
+    // current position (x/y -1).
+    if (_placed &&
+        _placedDpr == dpr &&
+        _placedAreasSig == areasSig &&
+        (_userMoved || (_placedX == x && _placedY == y))) {
       return;
     }
     final resizeOnly = _placed && _userMoved;
@@ -3800,7 +3856,12 @@ class _RecyclePageState extends State<RecyclePage>
     _placedX = x;
     _placedY = y;
     _placedDpr = dpr;
-    final size = binWindowSize(dpr);
+    _placedAreasSig = areasSig;
+    _binLog('bin-clamp',
+        'rect=${resizeOnly ? 'current' : '$x,$y'} ${size.width}x${size.height} '
+        'want=$rawX,$rawY work=${areas.isEmpty ? 'none' : areas.first} '
+        'dpr=$dpr clamped=${!resizeOnly && (x != rawX || y != rawY)} '
+        'userMoved=$_userMoved');
     WidgetsBinding.instance.addPostFrameCallback((_) {
       nativeCall('setGeometry', <String, dynamic>{
         'x': resizeOnly ? -1 : x,

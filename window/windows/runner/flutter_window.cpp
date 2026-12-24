@@ -156,6 +156,30 @@ void ClampInsideArea(RECT& rect, const RECT& area) {
   }
 }
 
+// Shifts |rect| (size preserved) fully inside the work area
+// containing/nearest its centre. The loose Recycle Bin uses
+// this on every placement and drag end: at 200% DPI its
+// 208px height anchored by a fixed offset slid the label
+// under the taskbar.
+void ClampRectToNearestWorkArea(RECT& rect) {
+  const std::vector<RECT> areas = GetWorkAreas();
+  if (areas.empty()) return;
+  const long cx = (rect.left + rect.right) / 2;
+  const long cy = (rect.top + rect.bottom) / 2;
+  const RECT* best = nullptr;
+  long long best_dist = -1;
+  for (const RECT& a : areas) {
+    const long dx = std::max(std::max(a.left - cx, cx - a.right), 0L);
+    const long dy = std::max(std::max(a.top - cy, cy - a.bottom), 0L);
+    const long long d = 1LL * dx * dx + 1LL * dy * dy;
+    if (best_dist < 0 || d < best_dist) {
+      best_dist = d;
+      best = &a;
+    }
+  }
+  if (best != nullptr) ClampInsideArea(rect, *best);
+}
+
 // Magnetic monitor-boundary resistance: an edge that was on one side of a
 // work-area boundary in |previous| sticks to that boundary until the
 // proposed rectangle pushes more than kBoundaryResistance past it. The
@@ -787,6 +811,26 @@ void FlutterWindow::SetupMethodChannel() {
             // x/y of -1: resize in place (DPI change on a
             // user-dragged bin must not yank it back).
             if (x < 0 && y < 0) flags |= SWP_NOMOVE;
+            int place_x = x;
+            int place_y = y;
+            if (mode_ == WindowMode::kRecycle) {
+              // Backstop clamp: whatever Dart/host computed,
+              // the bin window ends fully inside a work area.
+              // Resize-in-place clamps at the current position
+              // (minimal move only if it now overflows).
+              RECT target{};
+              if (x < 0 && y < 0) {
+                ::GetWindowRect(hwnd, &target);
+                target.right = target.left + width;
+                target.bottom = target.top + height;
+              } else {
+                target = RECT{x, y, x + width, y + height};
+              }
+              ClampRectToNearestWorkArea(target);
+              place_x = target.left;
+              place_y = target.top;
+              flags &= ~static_cast<UINT>(SWP_NOMOVE);
+            }
             HWND insert_after = nullptr;
             if (mode_ != WindowMode::kSettings && !peek_ && !raised_) {
               insert_after = HWND_BOTTOM;
@@ -795,7 +839,8 @@ void FlutterWindow::SetupMethodChannel() {
             }
             RECT before{};
             ::GetWindowRect(hwnd, &before);
-            ::SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
+            ::SetWindowPos(hwnd, insert_after, place_x, place_y,
+                           width, height, flags);
             // Keep the rounded region glued to the new size: a
             // stale region (or none) leaves square acrylic
             // corners / a pill blob behind the titlebar.
@@ -1331,6 +1376,21 @@ void FlutterWindow::HandleSizing(WPARAM edge, RECT* rect) {
 void FlutterWindow::HandleExitSizeMove() {
   in_size_move_ = false;
   HideSnapGhost();
+
+  if (mode_ == WindowMode::kRecycle) {
+    // Drag end: settle fully inside a work area, minimal move.
+    HWND hwnd = GetHandle();
+    RECT rect{};
+    if (hwnd != nullptr && ::GetWindowRect(hwnd, &rect)) {
+      const RECT original = rect;
+      ClampRectToNearestWorkArea(rect);
+      if (rect.left != original.left || rect.top != original.top) {
+        ::SetWindowPos(hwnd, HWND_BOTTOM, rect.left, rect.top,
+                       RectWidth(rect), RectHeight(rect),
+                       SWP_NOACTIVATE);
+      }
+    }
+  }
 
   if (mode_ == WindowMode::kPicket && !locked_) {
     HWND hwnd = GetHandle();

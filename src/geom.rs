@@ -148,6 +148,21 @@ pub fn clamp_to_work_areas(x: f32, y: f32, w: f32, h: f32,
     }
 }
 
+/// Loose Recycle Bin default placement: bottom-left of the
+/// primary work area, sized 84x104 logical px scaled by the
+/// monitor DPI, then clamped fully inside the work area.
+/// Anchoring y at work-bottom minus a fixed 120 put the
+/// 208px-tall window at 200% DPI 88px past the taskbar.
+/// Returns (x, y, w, h, clamped).
+pub fn bin_placement(work: (f32, f32, f32, f32), dpi: f32)
+    -> (f32, f32, f32, f32, bool) {
+    let (ax, ay, _aw, ah) = work;
+    let (w, h) = (84.0 * dpi, 104.0 * dpi);
+    let want = (ax + 14.0, ay + ah - 16.0 - h);
+    let (x, y) = clamp_to_work_areas(want.0, want.1, w, h, &[work]);
+    (x, y, w, h, (x, y) != want)
+}
+
 /// Startup / sync recovery: a picket whose stored position is
 /// (mostly) off every monitor -- dragged past the far edge,
 /// monitor unplugged, resolution changed -- is pulled back
@@ -405,6 +420,37 @@ mod tests {
         // Far below both: nearest work area (portrait) wins.
         assert_eq!(recover_position(100.0, 9000.0, 520.0, 34.0, &right),
                    (2560.0, 2478.0));
+    }
+
+    #[test]
+    fn bin_placement_inside_work_area_at_any_dpi() {
+        // Server: 2560x1440 at 200%, taskbar leaves 1392.
+        let work = (0.0, 0.0, 2560.0, 1392.0);
+        let (x, y, w, h, clamped) = bin_placement(work, 2.0);
+        assert_eq!((x, w, h, clamped), (14.0, 168.0, 208.0, false));
+        assert_eq!(y, 1392.0 - 16.0 - 208.0);
+        assert!(y + h <= 1392.0, "bin bottom {y}+{h} past work area");
+        for dpi in [1.0, 1.5, 1.75, 2.0] {
+            let (x, y, w, h, _) = bin_placement(work, dpi);
+            assert!(x >= 0.0 && y >= 0.0
+                    && x + w <= 2560.0 && y + h <= 1392.0,
+                    "dpi {dpi}: {x},{y} {w}x{h}");
+        }
+        // Tiny work area: clamp wins over the margins.
+        let (x, y, w, h, clamped) =
+            bin_placement((0.0, 0.0, 150.0, 180.0), 2.0);
+        assert!(clamped && x == 0.0 && y == 0.0 && w == 168.0 && h == 208.0);
+        // Every edge: a bin dragged/resized past any side is
+        // pulled minimally back inside (168x208 at 200%).
+        let areas = [work];
+        assert_eq!(clamp_to_work_areas(14.0, 1392.0 - 120.0, 168.0, 208.0, &areas),
+                   (14.0, 1392.0 - 208.0)); // old bottom anchor
+        assert_eq!(clamp_to_work_areas(2500.0, 100.0, 168.0, 208.0, &areas),
+                   (2560.0 - 168.0, 100.0));
+        assert_eq!(clamp_to_work_areas(-50.0, -20.0, 168.0, 208.0, &areas),
+                   (0.0, 0.0));
+        assert_eq!(clamp_to_work_areas(100.0, 100.0, 168.0, 208.0, &areas),
+                   (100.0, 100.0)); // already inside: untouched
     }
 
     #[test]

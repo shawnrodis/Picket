@@ -227,6 +227,34 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
   });
 
+  test('bin clamps inside work area at 200% and every edge', () {
+    // Server work area: 2560x1392 (taskbar below), bin 168x208.
+    const areas = <Rect>[Rect.fromLTWH(0, 0, 2560, 1392)];
+    final size = binWindowSize(2);
+    // Old bottom anchor (work-bottom minus 120) pulled up.
+    expect(clampBinOffset(const Offset(14, 1392 - 120), size, areas),
+        const Offset(14, 1392 - 208));
+    expect(clampBinOffset(const Offset(2500, 100), size, areas),
+        const Offset(2560 - 168, 100));
+    expect(clampBinOffset(const Offset(-50, -20), size, areas),
+        Offset.zero);
+    expect(clampBinOffset(const Offset(100, 1300), size, areas),
+        const Offset(100, 1392 - 208));
+    // Already inside: untouched.
+    expect(clampBinOffset(const Offset(100, 100), size, areas),
+        const Offset(100, 100));
+    // No work areas known: pass through.
+    expect(clampBinOffset(const Offset(14, 1272), size, const <Rect>[]),
+        const Offset(14, 1272));
+    // Nearest monitor by centre wins.
+    const two = <Rect>[
+      Rect.fromLTWH(0, 0, 2560, 1392),
+      Rect.fromLTWH(2560, 0, 1440, 2512),
+    ];
+    expect(clampBinOffset(const Offset(3900, 2400), size, two),
+        const Offset(4000 - 168, 2512 - 208));
+  });
+
   test('bin window scales with host DPI, badge label caps', () {
     expect(binWindowSize(1), const Size(84, 104));
     expect(binWindowSize(2), const Size(168, 208));

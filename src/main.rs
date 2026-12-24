@@ -223,6 +223,9 @@ struct Host {
     /// (queried at, item count, total bytes); SHQueryRecycleBinW
     /// at most every 5s, invalidated right after Empty.
     recycle_cache: Option<(Instant, u64, u64)>,
+    /// Last logged bin placement signature (rect/work/dpi), so
+    /// the placement decision logs once per change, not per tick.
+    recycle_place_sig: String,
     portal_cache: HashMap<PathBuf, (Instant, Vec<PathBuf>)>,
 }
 
@@ -481,6 +484,7 @@ fn main() {
         was_peeking: false,
         backups_cache: None,
         recycle_cache: None,
+        recycle_place_sig: String::new(),
     };
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -1319,19 +1323,37 @@ impl Host {
             "shell:RecycleBinFolder#empty-v2"
         };
         let icon = self.icon_png(&PathBuf::from(key));
-        let (px, py, _pw, ph) = win::primary_work_area();
-        let by = (py + ph - 120.0).max(py);
+        let work = win::primary_work_area();
+        // Authoritative DPI for the bin's monitor: the bin
+        // window is sized in physical pixels, so at 200% it
+        // must be 168x208 or the badge clips -- and its
+        // bottom-left anchor must account for that height or
+        // the label slides under the taskbar.
+        let dpi = win::dpi_scale_at(work.0 + 56.0,
+                                    work.1 + work.3 - 56.0);
+        let (bx, by, bw, bh, clamped) = geom::bin_placement(work, dpi);
+        let areas = win::work_areas();
+        let sig = format!("{bx},{by} {bw}x{bh} work={work:?} dpi={dpi}");
+        if sig != self.recycle_place_sig {
+            self.recycle_place_sig = sig;
+            self.diag_log(format!(
+                "bin-place rect={bx},{by} {bw}x{bh} \
+                 work={},{},{},{} dpi={dpi} clamped={clamped}",
+                work.0, work.1, work.2, work.3));
+        }
         json!({
             "type": "state",
             "icon": icon,
             "count": count,
             "bytes": bytes,
-            "x": px + 14.0,
+            "x": bx,
             "y": by,
-            // Authoritative DPI for the bin's monitor: the bin
-            // window is sized in physical pixels, so at 200%
-            // it must be 168x208 or the badge clips.
-            "dpiScale": win::dpi_scale_at(px + 56.0, by + 52.0),
+            "dpiScale": dpi,
+            // Work areas so Dart can clamp the bin fully inside
+            // one on startup / DPI / resolution change.
+            "workAreas": areas.iter()
+                .map(|a| json!([a.0, a.1, a.2, a.3]))
+                .collect::<Vec<_>>(),
             "visible": !self.cfg.hidden,
             "deselectNonce": self.collapse_nonce,
         }).to_string()
