@@ -1134,8 +1134,18 @@ class _PicketPageState extends State<PicketPage>
   // kTitlebarHeight * dpr physical px tall. Passing 34 physical
   // at 200% DPI gave a 17-logical-px window and clipped/sunk
   // title text.
-  double get _dpr =>
+  double get _viewDpr =>
       ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+  // Authoritative DPI from the host (monitor containing this
+  // picket). Flutter's view dpr can go stale at another
+  // monitor's scale (log 2026-12-23: nativeDpi=96 but dpr=1.75
+  // on some pickets, 1.0 on others -> 126px vs 72px title bars
+  // on the same screen). Geometry uses the host value;
+  // rendering compensates by host/view so physical size is
+  // identical whatever the view believes.
+  double get _dpr =>
+      asDouble(_state['dpiScale'], _viewDpr).clamp(0.5, 4).toDouble();
+  double get _renderScale => _uiScale * _dpr / _viewDpr;
   // Resolution UI scale from the host (1.0 at the authored
   // resolution): geometry and UI scale together across
   // resolution changes at the same DPI (Parsec vs local).
@@ -1179,7 +1189,7 @@ class _PicketPageState extends State<PicketPage>
     if (!identical(oldWidget.state, widget.state)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          final sig = 'uiScale=$_uiScale dpr=$_dpr '
+          final sig = 'uiScale=$_uiScale hostDpr=$_dpr viewDpr=$_viewDpr renderScale=$_renderScale iconSize=$_iconSize titlebarH=$_titlebarHeight '
               'rect=${_fence['x']},${_fence['y']} '
               '${_fence['w']}x${_fence['h']} '
               'titlebarPhys=$_titlebarPhysical';
@@ -1292,7 +1302,7 @@ class _PicketPageState extends State<PicketPage>
   void _scheduleDisplayResync(String reason,
       [Map<String, dynamic> args = const <String, dynamic>{}]) {
     _diag.event('display-resync',
-        'reason=$reason nativeDpi=${args['dpi']} dpr=$_dpr '
+        'reason=$reason nativeDpi=${args['dpi']} hostDpr=$_dpr viewDpr=$_viewDpr renderScale=$_renderScale iconSize=$_iconSize '
         'uiScale=$_uiScale rect=${args['x']},${args['y']} '
         '${args['w']}x${args['h']} titlebarPhys=$_titlebarPhysical');
     _displayResyncTimer?.cancel();
@@ -1311,7 +1321,7 @@ class _PicketPageState extends State<PicketPage>
         if (!mounted) return;
         setState(() {});
         _diag.event('display-resync-done',
-            'reason=$reason dpr=$_dpr uiScale=$_uiScale '
+            'reason=$reason hostDpr=$_dpr viewDpr=$_viewDpr renderScale=$_renderScale iconSize=$_iconSize uiScale=$_uiScale '
             'titlebarPhys=$_titlebarPhysical');
       });
     });
@@ -2219,8 +2229,7 @@ class _PicketPageState extends State<PicketPage>
   /// frame.
   void _precacheIcons() {
     if (!mounted) return;
-    final dpr = ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
-    final decode = math.max(1, (_iconSize * _uiScale * dpr).round());
+    final decode = math.max(1, (_iconSize * _uiScale * _dpr).round());
     final paths = <String>{
       for (final raw in _items)
         if (asString(asJson(raw)['icon']).isNotEmpty)
@@ -3323,11 +3332,11 @@ class _PicketPageState extends State<PicketPage>
                   // their screen fraction at any resolution.
                   LayoutBuilder(
                     builder: (context, cons) => Transform.scale(
-                      scale: _uiScale,
+                      scale: _renderScale,
                       alignment: Alignment.topLeft,
                       child: SizedBox(
-                        width: cons.maxWidth / _uiScale,
-                        height: cons.maxHeight / _uiScale,
+                        width: cons.maxWidth / _renderScale,
+                        height: cons.maxHeight / _renderScale,
                         child: Container(
                           decoration: BoxDecoration(
                             // Frosted black: near-black tint over
@@ -3349,12 +3358,12 @@ class _PicketPageState extends State<PicketPage>
                             alignment: Alignment.topCenter,
                             minHeight: 0,
                             maxHeight: math.max(
-                                cons.maxHeight / _uiScale,
-                                _fullHeight / _dpr / _uiScale),
+                                cons.maxHeight / _renderScale,
+                                _fullHeight / _viewDpr / _renderScale),
                             child: SizedBox(
                               height: math.max(
-                                  cons.maxHeight / _uiScale,
-                                  _fullHeight / _dpr / _uiScale),
+                                  cons.maxHeight / _renderScale,
+                                  _fullHeight / _viewDpr / _renderScale),
                               // Grid raster isolated from
                               // titlebar/scrollbar repaints.
                               child: RepaintBoundary(child: content),
@@ -5228,9 +5237,23 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final tab = kSettingsTabs[_tab];
     final status = asString(_state['status']);
+    // Same stale-view-dpr compensation as pickets: render at
+    // hostDpr/viewDpr so settings text size is physical-true.
+    final viewDpr =
+        ui.PlatformDispatcher.instance.views.first.devicePixelRatio;
+    final hostDpr =
+        asDouble(_state['dpiScale'], viewDpr).clamp(0.5, 4).toDouble();
+    final scale = hostDpr / viewDpr;
     return Scaffold(
       backgroundColor: _bg,
-      body: RepaintBoundary(
+      body: LayoutBuilder(
+        builder: (context, cons) => Transform.scale(
+          scale: scale,
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: cons.maxWidth / scale,
+            height: cons.maxHeight / scale,
+            child: RepaintBoundary(
         key: _shotKey,
         child: Container(
           color: _bg,
@@ -5282,6 +5305,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
               ),
             ],
+          ),
+        ),
+            ),
           ),
         ),
       ),

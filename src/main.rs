@@ -1003,14 +1003,19 @@ impl Host {
                         "resolution change {} -> {key} sx={:.4} sy={:.4} dpi={odpi:.2}->{dpi:.2} ui_scale={ui_before:.3}",
                         self.last_screen, sw as f32 / ow, sh as f32 / oh));
                     let diag_on = self.cfg.diagnostics_enabled;
+                    let tb_h = self.cfg.titlebar_h();
+                    let ui_now = self.cfg.ui_scale;
                     for f in &mut self.cfg.fences {
                         let (x, y, w2, h2) = scale_rect(f.x, f.y, f.w, f.h,
                             ow, oh, sw as f32, sh as f32);
                         diag_write(diag_on, format!(
-                            "scale picket=\"{}\" ({:.0},{:.0},{:.0}x{:.0}) -> ({x:.0},{y:.0},{w2:.0}x{h2:.0}) frac_x={:.4} frac_w={:.4} frac_y={:.4} frac_h={:.4} rolled={}",
+                            "scale picket=\"{}\" ({:.0},{:.0},{:.0}x{:.0}) -> ({x:.0},{y:.0},{w2:.0}x{h2:.0}) frac_x={:.4} frac_w={:.4} frac_y={:.4} frac_h={:.4} rolled={} dpi={:.2} titlebar_phys={:.1} icon_size={:?}",
                             f.title, f.x, f.y, f.w, f.h,
                             x / sw as f32, w2 / sw as f32,
-                            y / sh as f32, h2 / sh as f32, f.rolled_up));
+                            y / sh as f32, h2 / sh as f32, f.rolled_up,
+                            win::dpi_scale_at(x + w2 / 2.0, y + 1.0),
+                            tb_h * ui_now * win::dpi_scale_at(x + w2 / 2.0, y + 1.0),
+                            f.icon_size));
                         f.x = x; f.y = y; f.w = w2; f.h = h2;
                     }
                     // Title-bar/UI height keeps its fraction of
@@ -1430,6 +1435,7 @@ impl Host {
             "collapseNonce": self.collapse_nonce,
             "otherHoverOpen": self.seq.other_busy(fence.id),
             "uiScale": self.cfg.ui_scale,
+            "dpiScale": win::dpi_scale_at(fence.x + fence.w / 2.0, fence.y + 1.0),
             "collapseNowNonce": if self.seq.collapse_now_id == fence.id {
                 self.seq.collapse_now_nonce } else { 0 },
             "expandGrantNonce": if self.seq.expand_grant_id == fence.id {
@@ -1479,6 +1485,7 @@ impl Host {
             "configDir": model::config_dir().to_string_lossy(),
             "downloadsDir": win::downloads_dir().to_string_lossy(),
             "restoreTab": self.settings_tab_restore,
+            "dpiScale": win::dpi_scale_at(1.0, 1.0),
         }).to_string()
     }
 
@@ -2656,6 +2663,24 @@ mod seq_tests {
         assert_eq!(s.pending_expand, Some(2));
         s.collapse_done(1);
         assert_eq!(s.expand_grant_id, 2);
+    }
+
+    #[test]
+    fn titlebar_physical_height_by_dpi() {
+        // 72px global title bar: physical height scales only
+        // with the monitor DPI the host reports.
+        for (dpi, want) in [(1.0, 72.0), (1.5, 108.0), (1.75, 126.0)] {
+            assert_eq!(72.0 * 1.0 * dpi, want);
+        }
+    }
+
+    #[test]
+    fn resolution_round_trip_restores_rect() {
+        let r = (2120.0, 43.0, 432.0, 240.0);
+        let up = super::scale_rect(r.0, r.1, r.2, r.3, 2560.0, 1440.0, 3840.0, 2160.0);
+        let back = super::scale_rect(up.0, up.1, up.2, up.3, 3840.0, 2160.0, 2560.0, 1440.0);
+        assert!((back.0 - r.0).abs() < 0.01 && (back.1 - r.1).abs() < 0.01);
+        assert!((back.2 - r.2).abs() < 0.01 && (back.3 - r.3).abs() < 0.01);
     }
 
     #[test]

@@ -53,6 +53,10 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-23:** title bars render at the same height on
+  every picket in mixed-DPI setups - geometry now uses the host's
+  per-monitor DPI instead of each window's possibly stale view
+  scale, with matching compensation in settings.
 - **v1.1.0** - Pin/keep-open toggle, Homestead mini camera
   preview (12 fps / Native), Homestead-style widget cards and
   gauges, smoother text rendering.
