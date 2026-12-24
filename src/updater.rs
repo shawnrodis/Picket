@@ -130,7 +130,7 @@ pub fn jitter_secs() -> i64 {
 /// Why a staged restart must wait, if it must. A fullscreen
 /// game is the deferral; an active drag, a native menu, or a
 /// capture-all in flight are momentary guards that would lose
-/// state if cut off mid-action. No schedule/calendar wait —
+/// state if cut off mid-action. No deferral —
 /// otherwise the staged build installs and relaunches right
 /// away. Locked/disconnected (headless server) is NOT a
 /// blocker: the update installs and relaunches behind the
