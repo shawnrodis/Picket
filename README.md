@@ -56,7 +56,8 @@ Free and open source (GPL-3.0).
 - **Patched 2026-12-23:** Recycle Bin stays fully inside the
   work area - after the badge DPI fix the taller window could
   slide under the taskbar on my server; it now clamps inside
-  on startup, DPI/resolution change, and drag end.
+  on startup, DPI/resolution change, and drag end. Removed
+  the pointless Screenshot button from About.
 - **Patched 2026-12-23:** Recycle Bin count badge no longer clips
   at high DPI (seen at 200% on my server) - the loose bin window
   now scales with its monitor's DPI like the pickets do, and the

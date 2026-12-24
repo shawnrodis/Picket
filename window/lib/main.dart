@@ -5120,8 +5120,6 @@ class _SettingsPageState extends State<SettingsPage> {
                 icon: Icons.system_update_outlined),
             _button('Reinstall / patch', () => _action('reinstall'),
                 icon: Icons.build_outlined),
-            _button('Screenshot', () => unawaited(_screenshot()),
-                icon: Icons.photo_camera_outlined),
             _button('Capture all sections',
                 () => unawaited(_screenshotAll()),
                 icon: Icons.photo_library_outlined),
