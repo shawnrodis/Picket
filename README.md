@@ -95,8 +95,8 @@ Free and open source (GPL-3.0).
   Download verification is now fail-closed - a release with
   no size or no SHA-256 digest is refused instead of waved
   through. A staged update found on launch now respects the
-  same quiet deferrals as any other restart (fullscreen game,
-  Tue-Sat 12:30-9pm shift) instead of applying immediately,
+  same fullscreen deferral as any other restart instead of
+  applying immediately,
   and is carried into the running host so it still applies
   untouched at the next safe moment.
 - **Patched 2026-12-24 (v1.3.0):** removed the staged-rollout
@@ -104,16 +104,16 @@ Free and open source (GPL-3.0).
   update downloads and verifies in the background as soon as
   it is detected, including during a fullscreen game (no
   window, no focus steal); only the restart/relaunch waits
-  for a safe moment after the game, a drag, or the Tue-Sat
-  12:30-9pm shift. Manual Check / Update now / Reinstall
+  for a safe moment after the game or a drag. Manual
+  Check / Update now / Reinstall
   still act immediately.
 - **v1.2.0** - Fully automatic updates. Picket checks on fresh
   opening and hourly while running (brought forward on wake and
   unlock, with backoff and GitHub rate-limit respect), downloads
   and digest-verifies new releases and same-version patches in
   the background, and restarts itself at a quiet moment - deferred
-  while a fullscreen game/app is running, while dragging, and
-  during my Tue-Sat 12:30-9pm shift, then applied at the next
+  while a fullscreen game/app is running or while dragging,
+  then applied at the next
   idle moment or next launch. Pickets, layout, settings, and the
   Recycle Bin spot restore exactly, all pickets together. Staged
   rollout: my server (Server mode / SERVER hostname) takes a
