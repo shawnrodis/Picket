@@ -52,6 +52,31 @@ bool lifecycleHidden(AppLifecycleState state) =>
     state == AppLifecycleState.detached;
 
 // ---------------------------------------------------------------------------
+// Homestead widget staleness (patched 2026-12-25): system time is the
+// reference. A snapshot/frame older than its threshold is labeled stale
+// instead of pretending to be live — the pre-hibernate widget that sat
+// showing last night's camera frame is what this exists for.
+// ---------------------------------------------------------------------------
+
+/// Snapshot data older than this is stale (feed polls every 2 s).
+const Duration kFeedStaleAfter = Duration(seconds: 30);
+
+/// No new camera frame for this long while visible is stale
+/// (frames arrive at 12 fps / native when the pump runs).
+const Duration kFrameStaleAfter = Duration(seconds: 10);
+
+bool isStaleAt(DateTime? stamp, DateTime now, Duration after) =>
+    stamp != null && now.difference(stamp) > after;
+
+/// "8:00 PM" / "8:00:05 PM" wall-clock label for a stale badge.
+String clockLabel(DateTime t, {bool seconds = false}) {
+  final h12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
+  final mm = t.minute.toString().padLeft(2, '0');
+  final ss = seconds ? ':${t.second.toString().padLeft(2, '0')}' : '';
+  return '$h12:$mm$ss ${t.hour < 12 ? 'AM' : 'PM'}';
+}
+
+// ---------------------------------------------------------------------------
 // JSON helpers (host state is untyped; never trust a field's presence/type)
 // ---------------------------------------------------------------------------
 
@@ -3019,7 +3044,14 @@ class _PicketPageState extends State<PicketPage>
       );
     }
     final d = asJson(data);
-    final rows = <Widget>[];
+    final rows = <Widget>[
+      // Staleness vs system time: renders nothing while the
+      // snapshot is fresh, a badge when it ages out.
+      _FeedStaleBanner(
+          generatedAtMs: d['generated_at_ms'] is num
+              ? (d['generated_at_ms'] as num).toInt()
+              : null),
+    ];
     final weather = d['weather'];
     if (weather is Map) {
       final w = asJson(weather);
@@ -3745,6 +3777,45 @@ class _TempGauge extends StatelessWidget {
   }
 }
 
+/// "Stale — last updated …" banner for the Homestead widget,
+/// shown only when the snapshot's generated_at_ms is older
+/// than kFeedStaleAfter against system time. Own 5 s tick:
+/// when the feed wedges no state sends arrive to rebuild us,
+/// which is exactly when the badge must appear.
+class _FeedStaleBanner extends StatefulWidget {
+  const _FeedStaleBanner({required this.generatedAtMs});
+  final int? generatedAtMs;
+  @override State<_FeedStaleBanner> createState() => _FeedStaleBannerState();
+}
+class _FeedStaleBannerState extends State<_FeedStaleBanner> {
+  Timer? _tick;
+  @override void initState() { super.initState();
+    _tick = Timer.periodic(const Duration(seconds: 5),
+        (_) { if (mounted) setState(() {}); }); }
+  @override void dispose() { _tick?.cancel(); super.dispose(); }
+  @override Widget build(BuildContext context) {
+    final ms = widget.generatedAtMs;
+    if (ms == null) return const SizedBox.shrink();
+    final stamp = DateTime.fromMillisecondsSinceEpoch(ms);
+    if (!isStaleAt(stamp, DateTime.now(), kFeedStaleAfter)) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+          color: const Color(0xFF3A2A12).withValues(alpha: 0.92),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+              color: const Color(0xFFF59E0B).withValues(alpha: 0.5))),
+      child: Text(
+          'Stale — last updated ${clockLabel(stamp)}. '
+          'Waiting for Homestead…',
+          style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 13)),
+    );
+  }
+}
+
 /// Mini live camera preview: polls Homestead's binary JPEG
 /// frame endpoint (GET /widgets/camera/frame?id=&seq=) at the
 /// selected frame rate (12 fps = 83ms, Native = ~30fps fetch;
@@ -3774,6 +3845,13 @@ class _CameraPreviewState extends State<_CameraPreview>
     ..connectionTimeout = const Duration(seconds: 2)
     ..idleTimeout = const Duration(seconds: 30);
   Timer? _timer; List<int>? _frame; bool _busy = false; int _seq = -1;
+  // Staleness vs system time (patched 2026-12-25): when the
+  // last NEW frame landed. A fetch hung across hibernate
+  // used to wedge _busy forever; the timeout below plus
+  // this stamp turn that into a labeled stale badge and a
+  // recovered poll instead of last night's frame.
+  DateTime? _lastFrameAt;
+  bool _staleShown = false;
   // Binary endpoint retry gate: an old Homestead 404s the
   // frame route, so fall back to PNG and re-probe binary
   // every few seconds (Homestead may update under us).
@@ -3814,15 +3892,34 @@ class _CameraPreviewState extends State<_CameraPreview>
     if (_busy || !mounted || _paused) return; _busy = true;
     IdleCounters.cameraFetches++;
     try {
-      if (widget.cameraId.isNotEmpty &&
-          !DateTime.now().isBefore(_binaryRetryAt)) {
-        if (await _fetchBinary()) { _busy = false; return; }
-        _binaryRetryAt =
-            DateTime.now().add(const Duration(seconds: 5));
-      }
-      await _fetchPngFallback();
-    } catch (_) { /* Homestead absent: keep last frame */ }
+      // Hard timeout: a connection that died across
+      // sleep/hibernate must not hold _busy forever.
+      await _fetchInner().timeout(const Duration(seconds: 3));
+    } catch (_) { /* Homestead absent/hung: keep last frame */ }
     _busy = false;
+    // Surface/clear the stale badge on the poll tick itself;
+    // no new frame means no setState from the frame path.
+    final stale = _frame != null &&
+        isStaleAt(_lastFrameAt, DateTime.now(), kFrameStaleAfter);
+    if (mounted && stale != _staleShown) {
+      _staleShown = stale;
+      if (stale) widget.onDiag?.call('camera-stale-badge');
+      setState(() {});
+    }
+  }
+  Future<void> _fetchInner() async {
+    if (widget.cameraId.isNotEmpty &&
+        !DateTime.now().isBefore(_binaryRetryAt)) {
+      if (await _fetchBinary()) return;
+      _binaryRetryAt =
+          DateTime.now().add(const Duration(seconds: 5));
+    }
+    await _fetchPngFallback();
+  }
+  void _noteFrame(List<int> bytes) {
+    _lastFrameAt = DateTime.now();
+    _staleShown = false;
+    if (mounted) setState(() => _frame = bytes);
   }
   /// Binary JPEG endpoint. True when handled (200 new frame
   /// or 304 unchanged); false asks for the PNG fallback.
@@ -3852,7 +3949,7 @@ class _CameraPreviewState extends State<_CameraPreview>
     }
     _seq = seq;
     IdleCounters.cameraFrames++;
-    if (mounted) setState(() => _frame = bytes);
+    _noteFrame(bytes);
     return true;
   }
   /// Old-Homestead path: base64 PNG inside /widgets, matched
@@ -3876,7 +3973,7 @@ class _CameraPreviewState extends State<_CameraPreview>
         _seq = seq;
         final bytes = base64Decode(asString(c['frame_png']));
         IdleCounters.cameraFrames++;
-        if (mounted) setState(() => _frame = bytes);
+        _noteFrame(bytes);
       }
     }
   }
@@ -3897,7 +3994,8 @@ class _CameraPreviewState extends State<_CameraPreview>
           child: _frame == null
               ? const Center(child: Text('Waiting for camera frame…',
                   style: TextStyle(color: Colors.white54, fontSize: 12)))
-              : LayoutBuilder(builder: (context, cons) =>
+              : Stack(fit: StackFit.expand, children: <Widget>[
+                  LayoutBuilder(builder: (context, cons) =>
                   Image.memory(Uint8List.fromList(_frame!),
                       fit: BoxFit.contain,
                       // Decode at display size, not camera size:
@@ -3908,7 +4006,24 @@ class _CameraPreviewState extends State<_CameraPreview>
                               MediaQuery.devicePixelRatioOf(context))
                           .round()),
                       gaplessPlayback: true,
-                      filterQuality: FilterQuality.medium)))),
+                      filterQuality: FilterQuality.medium)),
+                  if (_staleShown && _lastFrameAt != null)
+                    Positioned(left: 8, bottom: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: const Color(0xFFF59E0B)
+                                .withValues(alpha: 0.6))),
+                        child: Text(
+                            'Stale — last frame '
+                            '${clockLabel(_lastFrameAt!, seconds: true)}',
+                            style: const TextStyle(
+                                color: Color(0xFFFBBF24), fontSize: 11)),
+                      )),
+                ])),
         ),
       ),
     );

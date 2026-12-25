@@ -54,6 +54,17 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-25 (v1.3.0):** the Homestead widget now checks
+  its data against system time. After sleep/hibernate it could sit
+  showing last night's camera frame and weather with nothing saying
+  so, and a camera fetch hung across hibernate wedged the preview.
+  Stale snapshot/frame badges name the last-update time, fetches time
+  out instead of wedging, resume wakes the feed immediately, and a
+  stale snapshot makes Picket ask Homestead for new data
+  (POST /widgets/refresh) instead of waiting for the full app to be
+  opened. Needs the matching Homestead patch for the timestamp;
+  older Homestead builds simply show no badge.
+
 - **Patched 2026-12-24 (v1.3.0):** removed the
   remaining restart deferral. A detected update now
   downloads, verifies, installs and relaunches right away; the only remaining deferral is a fullscreen

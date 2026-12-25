@@ -677,6 +677,7 @@ fn main() {
             // One client for the thread's life: keep-alive
             // reuse across polls, no per-poll reconnect.
             let client = homestead_client();
+            let mut last_refresh_post: Option<Instant> = None;
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
@@ -690,6 +691,32 @@ fn main() {
                         .get("http://127.0.0.1:18780/widgets?frames=none")
                         .send().ok()
                         .and_then(|r| r.json::<Value>().ok());
+                    // Staleness vs system time (patched
+                    // 2026-12-25): a snapshot stamped >30 s ago
+                    // (pre-hibernate data, pumps suspended)
+                    // means tell the full app we need new
+                    // data instead of waiting for the user to
+                    // open it. Throttled to one ask per 10 s.
+                    let stale = data.as_ref()
+                        .and_then(|d| d["generated_at_ms"].as_i64())
+                        .map(|stamp| {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(
+                                    std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            now - stamp > 30_000
+                        })
+                        .unwrap_or(false);
+                    if stale && last_refresh_post
+                        .map(|t| t.elapsed()
+                            >= Duration::from_secs(10))
+                        .unwrap_or(true) {
+                        last_refresh_post = Some(Instant::now());
+                        let _ = client
+                            .post("http://127.0.0.1:18780/widgets/refresh")
+                            .send();
+                    }
                     let _ = homestead_tx.send(data);
                     // Sleep to the next tick, but an expand
                     // wake cuts it short for an instant refresh.
@@ -1426,6 +1453,16 @@ impl Host {
         self.last_tick_at = Instant::now();
         if tick_gap > Duration::from_secs(90) {
             self.maybe_check_on_resume("wake");
+            // Wake from sleep/hibernate: the Homestead widget
+            // may be showing a pre-sleep snapshot (patched
+            // 2026-12-25). Wake the feed poller for an
+            // immediate refresh instead of waiting out its
+            // tick; the widget's staleness badge covers the
+            // gap until fresh data lands.
+            let _ = self.homestead_wake_tx.send(());
+            self.diag_log(format!(
+                "resume after {}s tick gap: feed wake sent {}",
+                tick_gap.as_secs(), self.counters.line()));
         }
         // Server mode while locked/disconnected: nobody can see
         // the desktop, so only watch for unlock + tray clicks.

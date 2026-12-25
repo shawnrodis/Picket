@@ -5,6 +5,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picket_window/main.dart';
 
 void main() {
+  test('staleness check uses system time, not poll cadence', () {
+    final now = DateTime(2026, 12, 25, 10, 54);
+    // Pre-hibernate frame from last night: stale.
+    expect(isStaleAt(DateTime(2026, 12, 24, 20, 0), now, kFrameStaleAfter),
+        isTrue);
+    expect(isStaleAt(now.subtract(const Duration(seconds: 5)), now,
+        kFrameStaleAfter), isFalse);
+    expect(isStaleAt(null, now, kFeedStaleAfter), isFalse);
+    expect(clockLabel(DateTime(2026, 12, 24, 20, 0)), '8:00 PM');
+    expect(clockLabel(DateTime(2026, 12, 25, 0, 5, 9), seconds: true),
+        '12:05:09 AM');
+  });
+
   test('wheel spring settles without overshoot at any refresh rate', () {
     for (final hz in <int>[60, 165, 240]) {
       final chase = WheelChase(300);
