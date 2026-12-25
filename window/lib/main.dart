@@ -4026,6 +4026,7 @@ class _CameraPreviewState extends State<_CameraPreview>
                 ])),
         ),
       ),
+      ),
     );
   }
 }
