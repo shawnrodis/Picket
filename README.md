@@ -63,7 +63,9 @@ Free and open source (GPL-3.0).
   stale snapshot makes Picket ask Homestead for new data
   (POST /widgets/refresh) instead of waiting for the full app to be
   opened. Needs the matching Homestead patch for the timestamp;
-  older Homestead builds simply show no badge.
+  older Homestead builds simply show no badge. The feed poll is
+  also conditional now (ETag/304): an unchanged snapshot costs a
+  header instead of the full payload.
 
 - **Patched 2026-12-24 (v1.3.0):** removed the
   remaining restart deferral. A detected update now

@@ -678,6 +678,12 @@ fn main() {
             // reuse across polls, no per-poll reconnect.
             let client = homestead_client();
             let mut last_refresh_post: Option<Instant> = None;
+            // Conditional poll (patched 2026-12-25): send
+            // the last ETag back; Homestead answers 304 with
+            // no body when the snapshot is unchanged. Old
+            // Homestead sends no ETag and always 200s.
+            let mut last_etag: Option<String> = None;
+            let mut last_stamp: Option<i64> = None;
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
@@ -687,18 +693,38 @@ fn main() {
                     // snapshot only needs frame_seq/url.
                     // Old Homestead ignores the query and
                     // still sends frame_png (fallback).
-                    let data = client
-                        .get("http://127.0.0.1:18780/widgets?frames=none")
-                        .send().ok()
-                        .and_then(|r| r.json::<Value>().ok());
+                    let mut req = client.get(
+                        "http://127.0.0.1:18780/widgets?frames=none");
+                    if let Some(etag) = &last_etag {
+                        req = req.header("If-None-Match", etag);
+                    }
+                    let resp = req.send().ok();
+                    let not_modified = resp.as_ref()
+                        .map(|r| r.status().as_u16() == 304)
+                        .unwrap_or(false);
+                    let data = if not_modified {
+                        None
+                    } else {
+                        resp.and_then(|r| {
+                            if let Some(etag) = r.headers()
+                                .get("etag")
+                                .and_then(|v| v.to_str().ok()) {
+                                last_etag = Some(etag.to_string());
+                            }
+                            r.json::<Value>().ok()
+                        })
+                    };
+                    if let Some(stamp) = data.as_ref()
+                        .and_then(|d| d["generated_at_ms"].as_i64()) {
+                        last_stamp = Some(stamp);
+                    }
                     // Staleness vs system time (patched
                     // 2026-12-25): a snapshot stamped >30 s ago
                     // (pre-hibernate data, pumps suspended)
                     // means tell the full app we need new
                     // data instead of waiting for the user to
                     // open it. Throttled to one ask per 10 s.
-                    let stale = data.as_ref()
-                        .and_then(|d| d["generated_at_ms"].as_i64())
+                    let stale = last_stamp
                         .map(|stamp| {
                             let now = std::time::SystemTime::now()
                                 .duration_since(
@@ -717,7 +743,11 @@ fn main() {
                             .post("http://127.0.0.1:18780/widgets/refresh")
                             .send();
                     }
-                    let _ = homestead_tx.send(data);
+                    // 304: consumer keeps its last snapshot;
+                    // sending nothing also skips the compare.
+                    if !not_modified {
+                        let _ = homestead_tx.send(data);
+                    }
                     // Sleep to the next tick, but an expand
                     // wake cuts it short for an instant refresh.
                     match homestead_wake_rx.recv_timeout(
