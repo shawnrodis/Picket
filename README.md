@@ -65,7 +65,7 @@ Free and open source (GPL-3.0).
   opened. Needs the matching Homestead patch for the timestamp;
   older Homestead builds simply show no badge. The feed poll is
   also conditional now (ETag/304): an unchanged snapshot costs a
-  header instead of the full payload.
+  header instead of the full payload. A 304 counts as confirmed-current, so unchanged-but-live data no longer trips the stale banner.
 
 - **Patched 2026-12-24 (v1.3.0):** removed the
   remaining restart deferral. A detected update now

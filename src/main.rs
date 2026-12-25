@@ -684,6 +684,7 @@ fn main() {
             // Homestead sends no ETag and always 200s.
             let mut last_etag: Option<String> = None;
             let mut last_stamp: Option<i64> = None;
+            let mut last_data: Option<Value> = None;
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
@@ -718,6 +719,38 @@ fn main() {
                         .and_then(|d| d["generated_at_ms"].as_i64()) {
                         last_stamp = Some(stamp);
                     }
+                    if data.is_some() {
+                        last_data = data.clone();
+                    }
+                    // A 304 means Homestead confirmed the
+                    // snapshot current just now (its stamp
+                    // advances every publish; the etag ignores
+                    // it). Refresh our stamp so neither the
+                    // refresh-ask nor the Dart stale banner
+                    // fires on unchanged-but-live data — the
+                    // false alarm of 2026-12-25, when weather/
+                    // thermostat/car simply had not changed
+                    // since 3:26 PM. Re-send with a bumped
+                    // stamp only once it nears the banner's
+                    // 30 s threshold, to avoid rebuild churn.
+                    let mut resend: Option<Value> = None;
+                    if not_modified {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(
+                                std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        if last_stamp
+                            .map(|stamp| now - stamp > 20_000)
+                            .unwrap_or(false) {
+                            if let Some(mut d) = last_data.clone() {
+                                d["generated_at_ms"] =
+                                    serde_json::json!(now);
+                                resend = Some(d);
+                            }
+                        }
+                        last_stamp = Some(now);
+                    }
                     // Staleness vs system time (patched
                     // 2026-12-25): a snapshot stamped >30 s ago
                     // (pre-hibernate data, pumps suspended)
@@ -745,8 +778,12 @@ fn main() {
                     }
                     // 304: consumer keeps its last snapshot;
                     // sending nothing also skips the compare.
+                    // The occasional stamp-bumped resend above
+                    // keeps the Dart banner honest.
                     if !not_modified {
                         let _ = homestead_tx.send(data);
+                    } else if let Some(d) = resend {
+                        let _ = homestead_tx.send(Some(d));
                     }
                     // Sleep to the next tick, but an expand
                     // wake cuts it short for an instant refresh.
