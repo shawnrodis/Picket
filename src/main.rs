@@ -1088,7 +1088,7 @@ impl Host {
 
     /// Start an update check unless one is already in flight
     /// (that result is fresh enough to chain onto). Triggers:
-    /// launch (fresh opening), periodic (hourly while running,
+    /// launch (fresh opening), periodic (every few minutes while running,
     /// the already-open-apps case), wake, unlock, settings,
     /// manual. Install never waits for a press.
     fn start_update_check(&mut self, trigger: &'static str) {
@@ -1099,11 +1099,13 @@ impl Host {
         }
     }
 
-    /// Bring a check forward (wake/unlock) unless one ran
-    /// recently; the hourly schedule remains the backstop.
+    /// Bring a check forward on wake/unlock: sleep time does
+    /// not advance the monotonic clock, so a check that ran
+    /// minutes before hibernate may be hours stale. Always
+    /// re-check on resume (ETag-conditional, no rate-limit
+    /// cost); the 5-minute schedule is the backstop.
     fn maybe_check_on_resume(&mut self, trigger: &'static str) {
-        if self.update_rx.is_none()
-            && self.last_update_check.elapsed() > Duration::from_secs(600) {
+        if self.update_rx.is_none() {
             self.start_update_check(trigger);
         }
     }
@@ -1601,7 +1603,7 @@ impl Host {
             // jump list, backup) must still run behind the
             // lock: an auto-update restart on the headless
             // server relaunches locked, and waiting for unlock
-            // would delay the launch check to the hourly one.
+            // would delay the launch check to the periodic one.
             self.run_deferred_startup();
             self.refresh_feed_demand();
             self.handle_tray_events();

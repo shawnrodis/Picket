@@ -34,7 +34,7 @@ Free and open source (GPL-3.0).
   across both folders, or choose a file)
 - Multi-monitor aware, tray icon
 - Server mode (tray toggle, off by default): low-power polling, no animations, widgets paused, near-idle while locked
-- Automatic updates: Picket checks on launch and hourly, downloads and verifies in the background, then restarts itself — it waits out a fullscreen game or a drag. Same-version patches count too, and a build that crashes on launch rolls back. Manual Check / Update now / Reinstall buttons are there if you want them
+- Automatic updates: Picket checks on launch and every few minutes while running in the tray, downloads and verifies in the background, then restarts itself — it waits out a fullscreen game or a drag. Same-version patches count too, and a build that crashes on launch rolls back. Manual Check / Update now / Reinstall buttons are there if you want them
 - Optional Homestead widget picket (weather, thermostat, car, mini camera preview)
 
 ## Screenshots

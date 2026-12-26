@@ -1,5 +1,5 @@
-//! Fully automatic updates. Checked on fresh opening, hourly
-//! (jittered) while running, and brought forward on wake/unlock;
+//! Fully automatic updates. Checked on fresh opening, every
+//! few minutes (jittered) while running in the tray, and brought forward on wake/unlock;
 //! failures back off and GitHub rate limits are honoured (ETag
 //! conditional requests, Retry-After / X-RateLimit-Reset). A
 //! newer release — or a same-version patched asset, detected by
@@ -20,13 +20,16 @@ use std::time::Duration;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/shawnrodis/Picket/releases/latest";
 
-/// Steady-state check cadence: hourly, jittered ±10 minutes so
-/// a fleet of installs (main PC + server) does not hit GitHub
-/// in lockstep. Same in server mode — no special handling.
-pub const CHECK_INTERVAL_SECS: u64 = 3600;
-const CHECK_JITTER_SECS: i64 = 600;
+/// Steady-state check cadence: every 5 minutes, jittered
+/// ±1 minute so a fleet of installs (main PC + server) does
+/// not hit GitHub in lockstep. Checks are ETag-conditional
+/// (304s cost no rate limit), so a patch published while the
+/// host sits in the tray is picked up within minutes — never
+/// waiting on Settings being opened. Same in server mode.
+pub const CHECK_INTERVAL_SECS: u64 = 300;
+const CHECK_JITTER_SECS: i64 = 60;
 /// Failure backoff ladder (network down, GitHub error): quick
-/// first retry so a network return is picked up, then hourly.
+/// first retry so a network return is picked up, then backing off.
 const BACKOFF_SECS: [u64; 4] = [300, 900, 1800, 3600];
 const MAX_RETRY_AFTER_SECS: u64 = 6 * 3600;
 
@@ -91,7 +94,7 @@ pub fn update_log(line: String) {
     }
 }
 
-/// Delay until the next automatic check. Success: hourly ±
+/// Delay until the next automatic check. Success: 5 min ±
 /// jitter. Failure: backoff ladder by consecutive failures.
 /// A server-provided retry-after (rate limit) wins when longer,
 /// clamped to [60s, 6h].
@@ -1011,12 +1014,13 @@ mod tests {
     }
 
     #[test]
-    fn scheduling_hourly_jitter_and_backoff() {
-        // Success: hourly, jitter clamped to ±10min.
-        assert_eq!(next_check_delay(0, None, 0).as_secs(), 3600);
-        assert_eq!(next_check_delay(0, None, 600).as_secs(), 4200);
-        assert_eq!(next_check_delay(0, None, -600).as_secs(), 3000);
-        assert_eq!(next_check_delay(0, None, 99999).as_secs(), 4200);
+    fn scheduling_periodic_jitter_and_backoff() {
+        // Success: 5 min, jitter clamped to ±1min — a patch
+        // lands in the tray without Settings being opened.
+        assert_eq!(next_check_delay(0, None, 0).as_secs(), 300);
+        assert_eq!(next_check_delay(0, None, 60).as_secs(), 360);
+        assert_eq!(next_check_delay(0, None, -60).as_secs(), 240);
+        assert_eq!(next_check_delay(0, None, 99999).as_secs(), 360);
         // Failures: 5m, 15m, 30m, then hourly cap.
         assert_eq!(next_check_delay(1, None, 0).as_secs(), 300);
         assert_eq!(next_check_delay(2, None, 0).as_secs(), 900);
@@ -1031,7 +1035,7 @@ mod tests {
             Some(Duration::from_secs(10)), 0).as_secs(), 300);
         assert_eq!(next_check_delay(1,
             Some(Duration::from_secs(999999)), 0).as_secs(), 6 * 3600);
-        assert!(jitter_secs().abs() <= 600);
+        assert!(jitter_secs().abs() <= 60);
     }
 
     #[test]

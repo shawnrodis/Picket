@@ -5639,7 +5639,7 @@ class _SettingsPageState extends State<SettingsPage>
         const SizedBox(height: 16),
         Text(
           'Updates install automatically: checked on launch and '
-          'hourly while running, downloaded in the background, '
+          'every few minutes while running, downloaded in the background, '
           'restarted right away (never mid-game — the download '
           'itself still happens in the background during a '
           'game, and only the restart waits for it to end). '
