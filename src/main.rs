@@ -142,7 +142,7 @@ fn homestead_client() -> reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(2))
-            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_idle_timeout(Duration::from_secs(0)) // no pooled socket survives hibernate (2026-12-26)
             .tcp_keepalive(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new())
@@ -241,7 +241,10 @@ enum MenuKind {
     Recycle,
 }
 
+static DIAG_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 fn diag_write(enabled: bool, line: String) {
+    DIAG_ON.store(enabled, std::sync::atomic::Ordering::Relaxed);
     if !enabled { return; }
     use std::io::Write;
     let path = model::config_dir().join("diagnostics.log");
@@ -685,6 +688,11 @@ fn main() {
             let mut last_etag: Option<String> = None;
             let mut last_stamp: Option<i64> = None;
             let mut last_data: Option<Value> = None;
+            // Fetch-result logging (patched 2026-12-26): the
+            // stale-after-resume report had no fetch lines at
+            // all. Log transitions + a 60 s summary.
+            let mut last_fetch_log: Option<Instant> = None;
+            let mut last_fetch_kind = String::new();
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
@@ -699,7 +707,12 @@ fn main() {
                     if let Some(etag) = &last_etag {
                         req = req.header("If-None-Match", etag);
                     }
-                    let resp = req.send().ok();
+                    let resp_result = req.send();
+                    let fetch_kind = match &resp_result {
+                        Ok(r) => format!("http {}", r.status().as_u16()),
+                        Err(e) => format!("error: {e}"),
+                    };
+                    let resp = resp_result.ok();
                     let not_modified = resp.as_ref()
                         .map(|r| r.status().as_u16() == 304)
                         .unwrap_or(false);
@@ -721,6 +734,24 @@ fn main() {
                     }
                     if data.is_some() {
                         last_data = data.clone();
+                    }
+                    {
+                        let stamp_age = last_stamp.map(|t| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64 - t)
+                                .unwrap_or(-1)
+                        }).unwrap_or(-1);
+                        let kind = format!("{fetch_kind} stamp_age_ms={stamp_age}");
+                        if kind != last_fetch_kind
+                            || last_fetch_log.map(|t| t.elapsed()
+                                >= Duration::from_secs(60)).unwrap_or(true) {
+                            diag_write(
+                                DIAG_ON.load(std::sync::atomic::Ordering::Relaxed),
+                                format!("homestead feed fetch {kind}"));
+                            last_fetch_kind = kind;
+                            last_fetch_log = Some(Instant::now());
+                        }
                     }
                     // A 304 means Homestead confirmed the
                     // snapshot current just now (its stamp
@@ -772,9 +803,16 @@ fn main() {
                             >= Duration::from_secs(10))
                         .unwrap_or(true) {
                         last_refresh_post = Some(Instant::now());
-                        let _ = client
+                        let refresh = client
                             .post("http://127.0.0.1:18780/widgets/refresh")
                             .send();
+                        diag_write(
+                            DIAG_ON.load(std::sync::atomic::Ordering::Relaxed),
+                            format!("homestead feed stale: refresh ask {}",
+                                match &refresh {
+                                    Ok(r) => format!("http {}", r.status().as_u16()),
+                                    Err(e) => format!("error: {e}"),
+                                }));
                     }
                     // 304: consumer keeps its last snapshot;
                     // sending nothing also skips the compare.
