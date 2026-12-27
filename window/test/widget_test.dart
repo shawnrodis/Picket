@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:picket_window/main.dart';
 
 void main() {
+  sendLogTests();
   test('staleness check uses system time, not poll cadence', () {
     final now = DateTime(2026, 12, 25, 10, 54);
     // Pre-hibernate frame from last night: stale.
@@ -437,5 +438,30 @@ void main() {
     // then drain its 500ms batch timer before teardown.
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(milliseconds: 600));
+  });
+}
+
+void sendLogTests() {
+  test('send log url keeps newest lines within budget', () {
+    final log = List.generate(
+        500, (i) => '2026-12-27 event number $i with some detail text')
+        .join('\n');
+    final url = sendLogIssueUrl(log, '1.3.0');
+    expect(url.length, lessThanOrEqualTo(6000));
+    expect(url,
+        startsWith('https://github.com/shawnrodis/Picket/issues/new?title='));
+    expect(url, contains('event%20number%20499'));
+    expect(url, isNot(contains('event%20number%200%20')));
+    expect(url, contains('newest%20lines%20only'));
+  });
+
+  test('send log url redacts again and handles empty', () {
+    final url = sendLogIssueUrl(
+        r'login token=abc123 from 192.168.1.50 at C:\Users\someone\file',
+        '1.3.0');
+    expect(url, isNot(contains('abc123')));
+    expect(url, isNot(contains('192.168')));
+    expect(url, isNot(contains('someone')));
+    expect(sendLogIssueUrl('', '1.3.0'), contains('log%20is%20empty'));
   });
 }

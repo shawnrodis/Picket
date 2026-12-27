@@ -1051,6 +1051,81 @@ String sanitizeDiagLine(String line) {
   return s;
 }
 
+// "Send log" (Settings > About): a prefilled GitHub issue draft
+// opened in the browser. The app uploads nothing and holds no
+// token — the user reviews the draft and submits it themselves.
+// The log rides in the URL, so only the newest lines that fit a
+// conservative length budget go in, with a second redaction
+// pass (credentials, camera URLs, UNC hosts) on top of the
+// write-time sanitizing.
+final _sendSecretRe = RegExp(
+    r'(password|passwd|token|secret|authorization|api[_-]?key)[^\s]*',
+    caseSensitive: false);
+final _sendRtspRe = RegExp(r'rtsp://[^\s"'
+    "'"
+    r']+',
+    caseSensitive: false);
+final _sendUserinfoRe = RegExp(r'://[^/\s:@]+:[^/\s@]+@');
+final _sendUncRe = RegExp(r'\\\\[^\\/\s]+\\');
+
+String _sanitizeForSend(String line) {
+  var s = sanitizeDiagLine(line);
+  s = s.replaceAllMapped(_sendSecretRe, (m) => '${m.group(1)}=<redacted>');
+  s = s.replaceAll(_sendRtspRe, 'rtsp://[redacted]');
+  s = s.replaceAll(_sendUserinfoRe, '://[redacted]@');
+  s = s.replaceAll(_sendUncRe, r'\\<host>\');
+  return s.replaceAll('```', "'''");
+}
+
+/// Prefilled new-issue URL carrying the tail of [log]. The
+/// encoded URL never exceeds 6000 characters — safe for every
+/// browser/handler in the chain, still dozens of log lines.
+String sendLogIssueUrl(String log, String version) {
+  const maxUrl = 6000;
+  final base = 'https://github.com/shawnrodis/Picket/issues/new'
+      '?title=${Uri.encodeComponent('Log report (Picket $version)')}'
+      '&body=';
+  String body(String tail, bool truncated) =>
+      'What happened:\n\n\n---\n'
+      'Picket $version\n'
+      'OS: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n\n'
+      'Diagnostics log${truncated ? ' (newest lines only — Copy log in Settings grabs the full log)' : ''}:\n'
+      '```\n$tail\n```\n';
+  final lines = log
+      .split('\n')
+      .map(_sanitizeForSend)
+      .toList();
+  if (lines.isEmpty || (lines.length == 1 && lines.single.isEmpty)) {
+    lines
+      ..clear()
+      ..add('(log is empty)');
+  }
+  final kept = <String>[];
+  var truncated = false;
+  for (final line in lines.reversed) {
+    final trial = <String>[line, ...kept].join('\n');
+    if (base.length + Uri.encodeComponent(body(trial, true)).length <=
+        maxUrl) {
+      kept.insert(0, line);
+    } else {
+      truncated = true;
+      if (kept.isEmpty) {
+        // One line alone overflows: keep its tail.
+        var tail = line;
+        while (tail.isNotEmpty &&
+            base.length + Uri.encodeComponent(body(tail, true)).length >
+                maxUrl) {
+          tail = tail.substring(tail.length ~/ 8 + 1);
+        }
+        return '$base${Uri.encodeComponent(body(tail, true))}';
+      }
+      break;
+    }
+  }
+  if (kept.length < lines.length) truncated = true;
+  return '$base${Uri.encodeComponent(body(kept.join('\n'), truncated))}';
+}
+
 String _downloadsDir = '';
 String _appVersion = '1.3.0';
 String _windowMode = 'picket';
@@ -4860,6 +4935,22 @@ class _SettingsPageState extends State<SettingsPage>
     }
   }
 
+  /// Open a prefilled GitHub issue draft with the log tail.
+  /// Draft only: reviewing and submitting happen in the
+  /// browser, by the user — nothing uploads from here.
+  Future<void> _sendDiagnostics() async {
+    await flushDiagLog();
+    var text = '';
+    try {
+      text = await File(diagnosticsLogPath()).readAsString();
+    } catch (_) {}
+    diagLog('${DateTime.now().toIso8601String()} send-log '
+        'issue draft opened');
+    _action('openUrl', <String, dynamic>{
+      'url': sendLogIssueUrl(text, _appVersion),
+    });
+  }
+
   Future<void> _screenshotAll() async {
     final original = _tab;
     diagLog('${DateTime.now().toIso8601String()} capture-all start '
@@ -5807,7 +5898,17 @@ class _SettingsPageState extends State<SettingsPage>
             _button('Copy log',
                 () => unawaited(_copyDiagnostics()),
                 icon: Icons.copy_outlined),
+            _button('Send log',
+                () => unawaited(_sendDiagnostics()),
+                icon: Icons.outgoing_mail),
           ],
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'Send log opens a prefilled GitHub issue with the newest '
+          'log lines for you to review and submit — nothing is '
+          'sent automatically.',
+          style: TextStyle(fontSize: 12.5, color: _muted),
         ),
       ]),
       _card('Donations', <Widget>[

@@ -168,13 +168,30 @@ pub fn write_status(last_result: &str, tag: &str,
         }).to_string());
 }
 
+/// Short fingerprint (name@updated digest=prefix) for log
+/// lines: identifies the exact build without a huge line.
+pub fn fingerprint_short(fp: &str) -> String {
+    let parts: Vec<&str> = fp.split('|').collect();
+    if parts.len() == 4 {
+        let digest = parts[3].trim_start_matches("sha256:");
+        format!("{}@{} digest={}", parts[0], parts[2],
+            &digest[..digest.len().min(12)])
+    } else if fp.is_empty() {
+        "none recorded".to_string()
+    } else {
+        fp.chars().take(80).collect()
+    }
+}
+
 pub fn status_line() -> String {
     let text = read_marker("update-status.json");
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         return format!(
-            "fleet status version=v{} last_result={} tag={} \
-             last_check_epoch={}",
+            "fleet status version=v{} build={} fingerprint={} \
+             last_result={} tag={} last_check_epoch={}",
             v["version"].as_str().unwrap_or(VERSION),
+            crate::crash::BUILD_STAMP,
+            fingerprint_short(&read_marker("installed-update.txt")),
             v["last_result"].as_str().unwrap_or("?"),
             v["tag"].as_str().unwrap_or("?"),
             v["last_check_epoch"].as_i64().unwrap_or(0));
@@ -981,6 +998,15 @@ pub fn apply_rollback_mode() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fingerprint_short_names_asset_and_digest() {
+        assert_eq!(
+            fingerprint_short(
+                "Picket-Setup-v1.3.0.exe|123|2026-12-27T00:00:00Z|sha256:abcdef0123456789"),
+            "Picket-Setup-v1.3.0.exe@2026-12-27T00:00:00Z digest=abcdef012345");
+        assert_eq!(fingerprint_short(""), "none recorded");
+    }
+
     #[test]
     fn version_compare() {
         assert!(!is_newer("v0.1.0", "0.1.0"));

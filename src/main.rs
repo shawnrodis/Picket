@@ -257,6 +257,77 @@ fn diag_write(enabled: bool, line: String) {
     }
 }
 
+/// OS name + version/build for the startup line (bare
+/// consts::OS says "windows", not which build). Best-effort.
+fn os_version_string() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let read = |name: &str| -> Option<String> {
+            let mut cmd = std::process::Command::new("reg");
+            cmd.args(["query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "/v", name]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let out = cmd.output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines().find_map(|l| {
+                let rest = l.trim().strip_prefix(name)?.trim_start();
+                let rest = rest.strip_prefix("REG_SZ")
+                    .or_else(|| rest.strip_prefix("REG_DWORD"))?.trim();
+                (!rest.is_empty()).then(|| rest.to_string())
+            })
+        };
+        let product = read("ProductName").unwrap_or_else(|| "Windows".into());
+        let build = read("CurrentBuild").unwrap_or_default();
+        let ubr_raw = read("UBR").unwrap_or_default();
+        let ubr = u32::from_str_radix(ubr_raw.trim_start_matches("0x"), 16)
+            .map(|v| v.to_string()).unwrap_or(ubr_raw);
+        let display = read("DisplayVersion").unwrap_or_default();
+        return format!("{product} {display} build {build}.{ubr}")
+            .split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    #[allow(unreachable_code)]
+    std::env::consts::OS.to_string()
+}
+
+/// GPU name + driver via WMI, off-thread from deferred
+/// startup: the renderer (Flutter/Impeller) does not expose
+/// its adapter to Dart, and smoothness reports need the GPU.
+fn log_gpu_async(enabled: bool) {
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command",
+            "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name) driver=$($_.DriverVersion)\" }"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let line = match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let gpus: Vec<&str> = text.lines()
+                    .map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+                if gpus.is_empty() {
+                    "gpu: none reported".to_string()
+                } else {
+                    format!("gpu: {}", gpus.join("; "))
+                }
+            }
+            Ok(out) => format!(
+                "gpu: probe failed exit_code={:?}", out.status.code()),
+            Err(e) => format!(
+                "gpu: probe failed error={} code={:?}",
+                e.kind(), e.raw_os_error()),
+        };
+        diag_write(enabled, line);
+    });
+}
+
 /// Keep diagnostics.log shareable: past 1 MB, roll to
 /// diagnostics.log.old (one generation). Checked every 64
 /// writes so the hot path stays a counter bump.
@@ -318,6 +389,8 @@ struct Host {
     peek_until: Option<Instant>,
     show_settings: bool,
     quitting: bool,
+    /// Why the session is ending, for the session-end line.
+    quit_reason: &'static str,
     tray: Option<tray_icon::TrayIcon>,
     #[cfg(windows)]
     tray_server_item: Option<tray_icon::menu::CheckMenuItem>,
@@ -929,6 +1002,7 @@ fn main() {
         peek_until: None,
         show_settings: !tray_boot,
         quitting: false,
+        quit_reason: "unknown",
         tray,
         #[cfg(windows)]
         tray_server_item: _tray_server_item,
@@ -997,16 +1071,21 @@ fn main() {
         updater::status_line(),
         host.cfg.server_mode));
     host.diag_log(format!(
-        "startup: Picket {} build={} os={} arch={} command={command} \
+        "session start: Picket {} build={} os={} os_version=\"{}\" \
+         arch={} pid={} command={command} \
          tray_boot={tray_boot} first_launch={first_launch} fences={} \
          widgets={} rules={} page={} hidden={} ui_scale={:.3} \
+         dpi_scale={:.3} monitors={} \
          diagnostics={} homestead_widgets={} desktop_items={}",
         updater::VERSION, crash::BUILD_STAMP,
-        std::env::consts::OS, std::env::consts::ARCH,
+        std::env::consts::OS, os_version_string(),
+        std::env::consts::ARCH, std::process::id(),
         host.cfg.fences.len(),
         host.cfg.fences.iter().filter(|f| f.widget).count(),
         host.cfg.rules.len(), host.cfg.page, host.cfg.hidden,
-        host.cfg.ui_scale, host.cfg.diagnostics_enabled,
+        host.cfg.ui_scale,
+        win::dpi_scale_at(0.0, 0.0), win::work_areas().len(),
+        host.cfg.diagnostics_enabled,
         host.cfg.homestead_widgets, host.desktop_items.len()));
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
@@ -1033,6 +1112,12 @@ fn post_camera_setting(tx: std::sync::mpsc::Sender<Option<Value>>, body: Value) 
 
 impl Host {
     fn shutdown(&mut self) {
+        // Session end: a start with no matching end means
+        // crash/kill/power loss.
+        self.diag_log(format!(
+            "session end: reason={} uptime={}s fences={} hidden={}",
+            self.quit_reason, self.startup.elapsed().as_secs(),
+            self.cfg.fences.len(), self.cfg.hidden));
         // Kill AND wait: an update helper installs as soon as
         // this process exits, and a lingering window process
         // would lock window\ files under the installer.
@@ -1144,6 +1229,7 @@ impl Host {
             self.dirty_last_change = None;
         }
         self.start_update_check("launch");
+        log_gpu_async(self.cfg.diagnostics_enabled);
         self.diag_log(format!(
             "startup deferred done at {}ms {}",
             self.startup.elapsed().as_millis(),
@@ -1207,7 +1293,9 @@ impl Host {
         }
         updater::update_log(format!(
             "update download start tag={} size={} force={force} \
-             (background, no press needed)", info.tag, info.size));
+             fingerprint={} (background, no press needed)",
+            info.tag, info.size,
+            updater::fingerprint_short(&info.fingerprint)));
         self.status = format!("Downloading update {}...", info.tag);
         self.state_dirty = true;
         self.download_force = force;
@@ -1270,6 +1358,7 @@ impl Host {
         match updater::launch_install(&staged, relaunch) {
             Ok(()) => {
                 self.status = "Restarting to finish update...".into();
+                self.quit_reason = "update-install";
                 self.quitting = true;
             }
             Err(e) => {
@@ -1318,12 +1407,13 @@ impl Host {
                             updater::update_log(format!(
                                 "update check trigger={} result={} tag={} \
                                  current=v{} not_modified={not_modified} \
-                                 next_check_in={}s",
+                                 fingerprint={} next_check_in={}s",
                                 self.update_trigger,
                                 if downgrade { "older-release-refused" }
                                 else if info.offer { "update-offered" }
                                 else { "up-to-date" },
                                 info.tag, updater::VERSION,
+                                updater::fingerprint_short(&info.fingerprint),
                                 delay.as_secs()));
                             if downgrade {
                                 if manual {
@@ -1550,7 +1640,10 @@ impl Host {
                 self.mark_dirty();
             }
             Some(5) => self.open_settings(),
-            Some(6) => self.quitting = true,
+            Some(6) => {
+                self.quit_reason = "desktop-menu-quit";
+                self.quitting = true;
+            }
             _ => {}
         }
     }
@@ -1608,7 +1701,10 @@ impl Host {
                         self.set_server_mode(on);
                     }
                     "settings" => self.open_settings(),
-                    "quit" => self.quitting = true,
+                    "quit" => {
+                        self.quit_reason = "tray-quit";
+                        self.quitting = true;
+                    }
                     _ => {}
                 }
             }
@@ -2697,7 +2793,10 @@ impl Host {
             // Second launch / jump-list task on this instance.
             match ty {
                 "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.mark_dirty(); }
-                "quit" => self.quitting = true,
+                "quit" => {
+                    self.quit_reason = "command-quit";
+                    self.quitting = true;
+                }
                 // Boot relaunch while already running: stay in tray.
                 "tray" => {}
                 _ => self.open_settings(),

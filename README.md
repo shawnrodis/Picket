@@ -146,8 +146,11 @@ Free and open source (GPL-3.0).
   Check for updates / Update now / Reinstall buttons stay as a
   fallback and bypass the quiet deferrals. Every
   check/download/install/restart/rollback is logged once in
-  diagnostics.log with a fleet status line (version, last
-  check result). Install v1.2.0 once by hand; after that, updates
+  diagnostics.log with a fleet status line (version, build,
+  update fingerprint, last check result). Settings → About →
+  Send log opens a prefilled GitHub issue with the newest
+  sanitized log lines — you review and submit it yourself;
+  nothing uploads automatically. Install v1.2.0 once by hand; after that, updates
   arrive untouched.
 - **Patched 2026-12-24:** the loose Recycle Bin abides by a
   grid - drag it anywhere and on release it settles onto a
