@@ -687,6 +687,14 @@ fn main() {
             // Homestead sends no ETag and always 200s.
             let mut last_etag: Option<String> = None;
             let mut last_stamp: Option<i64> = None;
+            // Stamp on the last snapshot actually SENT to Dart.
+            // Kept separate from last_stamp (patched
+            // 2026-12-26): refreshing last_stamp on every 304
+            // meant the >20 s resend below never fired, so the
+            // Dart stale banner kept the pre-hide stamp forever
+            // while the host log showed a fresh 2 s stamp age.
+            let mut sent_stamp: Option<i64> = None;
+            let mut last_200: Option<Instant> = None;
             let mut last_data: Option<Value> = None;
             // Fetch-result logging (patched 2026-12-26): the
             // stale-after-resume report had no fetch lines at
@@ -734,6 +742,8 @@ fn main() {
                     }
                     if data.is_some() {
                         last_data = data.clone();
+                        sent_stamp = last_stamp;
+                        last_200 = Some(Instant::now());
                     }
                     {
                         let stamp_age = last_stamp.map(|t| {
@@ -771,13 +781,14 @@ fn main() {
                                 std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as i64)
                             .unwrap_or(0);
-                        if last_stamp
+                        if sent_stamp
                             .map(|stamp| now - stamp > 20_000)
                             .unwrap_or(false) {
                             if let Some(mut d) = last_data.clone() {
                                 d["generated_at_ms"] =
                                     serde_json::json!(now);
                                 resend = Some(d);
+                                sent_stamp = Some(now);
                             }
                         }
                         last_stamp = Some(now);
@@ -798,7 +809,16 @@ fn main() {
                             now - stamp > 30_000
                         })
                         .unwrap_or(false);
-                    if stale && last_refresh_post
+                    // A long 304 streak with no content change
+                    // can also mean upstream froze (camera seq
+                    // and snapshot identical) — ask Homestead to
+                    // refresh anyway, at the same 10 s throttle. A
+                    // healthy unchanged feed just gets a cheap
+                    // demand stamp.
+                    let frozen = not_modified && last_200
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(false);
+                    if (stale || frozen) && last_refresh_post
                         .map(|t| t.elapsed()
                             >= Duration::from_secs(10))
                         .unwrap_or(true) {

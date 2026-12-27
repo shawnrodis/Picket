@@ -54,6 +54,14 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-26 (v1.3.0):** the Homestead widget's stale
+  banner now clears while Homestead sits hidden in the tray.
+  The host refreshed its own stamp on every 304, so the
+  stamp-bumped resend to the panel never fired and the banner
+  kept the pre-hide time; sent-stamp tracking fixes that, and a
+  long 304 streak now also asks Homestead to refresh in case
+  upstream froze.
+
 - **Patched 2026-12-25 (v1.3.0):** the Homestead widget now checks
   its data against system time. After sleep/hibernate it could sit
   showing last night's camera frame and weather with nothing saying
