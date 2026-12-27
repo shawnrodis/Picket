@@ -54,6 +54,16 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-27 (v1.3.0):** icons no longer all
+  re-extract every ten minutes. A cached icon now carries the
+  timestamp and size of the shortcut and of the file its
+  artwork came from (the shortcut's target or icon file), so
+  unchanged icons serve from cache and only a changed or
+  replaced target re-extracts — within about half a minute
+  instead of up to ten. Same icon quality and sizes, no UI
+  change; the diagnostics log's icon hit/miss counts show it
+  working.
+
 - **Patched 2026-12-26 (v1.3.0):** the Homestead widget's stale
   banner now clears while Homestead sits hidden in the tray.
   The host refreshed its own stamp on every 304, so the

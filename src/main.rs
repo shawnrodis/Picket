@@ -61,6 +61,9 @@ struct IdleCounters {
     icon_hits: std::sync::atomic::AtomicU64,
     icon_misses: std::sync::atomic::AtomicU64,
     icon_invalidations: std::sync::atomic::AtomicU64,
+    /// Misses that replaced a cached icon (its stamp moved),
+    /// as opposed to first-ever extractions.
+    icon_reextracts: std::sync::atomic::AtomicU64,
     portal_hits: std::sync::atomic::AtomicU64,
     config_writes: std::sync::atomic::AtomicU64,
     config_marks_coalesced: std::sync::atomic::AtomicU64,
@@ -72,6 +75,7 @@ impl IdleCounters {
             "counters feed_polls={} feed_wakes={} state_builds={} \
              state_sends={} rolled_skipped={} settings_skipped={} \
              icon_hits={} icon_misses={} icon_invalidated={} \
+             icon_reextracted={} \
              portal_hits={} config_writes={} config_coalesced={}",
             self.feed_polls.load(R), self.feed_wakes.load(R),
             self.state_builds.load(R), self.state_sends.load(R),
@@ -79,6 +83,7 @@ impl IdleCounters {
             self.settings_builds_skipped.load(R),
             self.icon_hits.load(R), self.icon_misses.load(R),
             self.icon_invalidations.load(R),
+            self.icon_reextracts.load(R),
             self.portal_hits.load(R), self.config_writes.load(R),
             self.config_marks_coalesced.load(R))
     }
@@ -419,12 +424,14 @@ struct Host {
     last_screen: String,
     pending_screen: Option<(String, Instant)>,
     win_d_was_down: bool,
-    /// path -> (file stamp, cached PNG path); a stamp change
-    /// (mtime/size) invalidates instead of serving stale art.
-    icon_cache: HashMap<PathBuf, (String, String)>,
-    /// Icons re-extract on initial load (empty cache) and every
-    /// 10 minutes after, so an app update that changes its icon
-    /// shows up without restarting Picket.
+    /// path -> cached icon + the stamps it was extracted
+    /// under; a stamp change (item or icon source mtime/size)
+    /// invalidates instead of serving stale art.
+    icon_cache: HashMap<PathBuf, IconCacheEntry>,
+    /// Periodic icon stamp check (10 min; hourly in Server
+    /// mode). Unchanged icons serve from cache — the check
+    /// only forces a state build so stamps get compared and
+    /// the hit/miss counts land in the log.
     last_icon_refresh: Instant,
     respawn_after: HashMap<String, Instant>,
     pending_combine: Option<(u64, u64, f32, f32, f32, f32)>,
@@ -489,10 +496,36 @@ struct Host {
         (Instant, Option<std::time::SystemTime>, Vec<PathBuf>)>,
 }
 
-/// Invalidation stamp for an item's icon: mtime + size.
-/// Shell pseudo-paths (Recycle Bin variants) have no file;
-/// their full/empty keys already separate the artwork.
-fn file_stamp(path: &PathBuf) -> String {
+/// One cached icon: the extracted PNG plus what it was
+/// extracted under. `sources` are the files the artwork came
+/// from (a shortcut's target / icon location, a .url's
+/// IconFile, the bin's registered icon); resolved once when
+/// the entry is stored, then only stat'ed per check.
+struct IconCacheEntry {
+    own_stamp: String,
+    sources: Vec<(PathBuf, i32)>,
+    source_stamp: String,
+    /// When the source stamp was last compared. Source files
+    /// are stat'ed at most every ICON_SOURCE_CHECK_SECS: a
+    /// shortcut target on a sleeping network share must not
+    /// stall every 2-second state build, and a changed target
+    /// still lands within half a minute (the old blanket
+    /// re-extract took up to ten).
+    source_checked: Instant,
+    png: String,
+}
+
+/// How often a cached icon's source files get re-stat'ed.
+const ICON_SOURCE_CHECK_SECS: u64 = 30;
+
+fn source_check_due(elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(ICON_SOURCE_CHECK_SECS)
+}
+
+/// Invalidation stamp for a file: mtime + size. Shell
+/// pseudo-paths (Recycle Bin variants) have no file of their
+/// own; their artwork is covered by the source stamp.
+fn file_stamp(path: &std::path::Path) -> String {
     if path.to_string_lossy().starts_with("shell:") {
         return "shell".to_string();
     }
@@ -507,6 +540,25 @@ fn file_stamp(path: &PathBuf) -> String {
         }
         Err(_) => "missing".to_string(),
     }
+}
+
+/// Combined stamp over an icon's source files: path + index
+/// + mtime/size each, so a retargeted shortcut, a replaced
+/// executable, or a swapped icon file all move it. Internal
+/// only — never logged (it contains user paths).
+fn source_stamp(sources: &[(PathBuf, i32)]) -> String {
+    sources.iter()
+        .map(|(p, i)| format!("{}#{i}@{}", p.to_string_lossy(),
+                              file_stamp(p)))
+        .collect::<Vec<_>>().join(";")
+}
+
+/// A cached icon is fresh only while both the item itself
+/// and every file its artwork came from are unchanged.
+fn icon_entry_fresh(entry: &IconCacheEntry, own_stamp: &str,
+                    current_source_stamp: &str) -> bool {
+    entry.own_stamp == own_stamp
+        && entry.source_stamp == current_source_stamp
 }
 
 /// Disk-cache filename for an extracted icon. Includes the
@@ -1909,19 +1961,37 @@ impl Host {
             self.win_d_was_down = d;
         }
         self.handle_tray_events();
-        // Same cadence: drop cached icons so they re-extract.
-        // An app update can change its icon while its shortcut
-        // (path/mtime/size) stays identical; without this the
-        // old artwork stuck for the whole session. Content-
-        // hashed filenames make a changed icon a new path, so
-        // the windows re-decode instead of serving their cache.
+        // Icon stamp check on the old refresh cadence, but no
+        // blanket re-extract: cached icons carry the mtime +
+        // size of the item and of the files their artwork came
+        // from (shortcut target, icon location), and every
+        // state build compares them — an app update that
+        // changes its icon under an untouched shortcut
+        // invalidates that one icon on the next build, while
+        // unchanged icons keep serving from cache. This tick
+        // just forces a build (rolled pickets included) so the
+        // comparison happens and the counts land in the log.
         if self.last_icon_refresh.elapsed() > Duration::from_secs(if self.cfg.server_mode { 3600 } else { 600 }) {
             self.last_icon_refresh = Instant::now();
-            self.icon_cache.clear();
+            // One exception: a shortcut whose target/icon
+            // source could not be resolved has nothing to
+            // stamp, so its cached (possibly generic) icon
+            // retries on this cadence instead of sticking for
+            // the session. Normally zero entries.
+            let before = self.icon_cache.len();
+            self.icon_cache.retain(|path, entry| {
+                let ext = path.extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                !(entry.sources.is_empty()
+                    && (ext == "lnk" || ext == "url"))
+            });
+            let unresolved = before - self.icon_cache.len();
             self.state_dirty = true;
             self.diag_log(format!(
-                "icon refresh: re-extracting cached icons {}",
-                self.counters.line()));
+                "icon refresh check: unchanged icons served \
+                 from cache, unresolved_shortcuts_retried={} {}",
+                unresolved, self.counters.line()));
         }
         if self.last_scan.elapsed() > Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
             self.last_scan = Instant::now();
@@ -2366,40 +2436,62 @@ impl Host {
     }
 
     fn icon_png(&mut self, path: &PathBuf) -> String {
-        // Stamp = mtime+size of the item itself. A changed
-        // shortcut/app invalidates immediately instead of
-        // serving stale art until the 10-minute refresh
-        // (which stays as the backstop for a target whose
-        // icon changed under an untouched .lnk).
-        let stamp = file_stamp(path);
-        if let Some((cached_stamp, p)) = self.icon_cache.get(path) {
-            if *cached_stamp == stamp {
+        // Fresh = item stamp (mtime+size) AND source stamp
+        // (the shortcut target / icon file the artwork came
+        // from) both unchanged. A replaced executable under an
+        // untouched shortcut invalidates on the next state
+        // build; everything unchanged serves from cache, with
+        // no periodic re-extract. Source paths are resolved
+        // once per entry (shortcut resolution is itself
+        // cached), so a hit costs a few stats, not a COM load
+        // or a shell extraction. The Recycle Bin re-resolves
+        // per check: its source is a registry value, and
+        // switching the bin icon in settings must invalidate
+        // like a file change.
+        let own_stamp = file_stamp(path);
+        let mut reextract = false;
+        if let Some(entry) = self.icon_cache.get_mut(path) {
+            let due = source_check_due(entry.source_checked.elapsed());
+            let fresh = entry.own_stamp == own_stamp && (!due || {
+                let current = if path.to_string_lossy()
+                    .starts_with("shell:") {
+                    source_stamp(&win::icon_sources(path))
+                } else {
+                    source_stamp(&entry.sources)
+                };
+                icon_entry_fresh(entry, &own_stamp, &current)
+            });
+            if fresh {
+                if due { entry.source_checked = Instant::now(); }
                 self.counters.icon_hits.fetch_add(
                     1, std::sync::atomic::Ordering::Relaxed);
-                return p.clone();
+                return entry.png.clone();
             }
             self.counters.icon_invalidations.fetch_add(
                 1, std::sync::atomic::Ordering::Relaxed);
             self.icon_cache.remove(path);
+            reextract = true;
         }
         self.counters.icon_misses.fetch_add(
             1, std::sync::atomic::Ordering::Relaxed);
+        if reextract {
+            self.counters.icon_reextracts.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut out = String::new();
+        // Resolve sources before extracting so the stamps
+        // stored describe the files the artwork came from.
+        let sources = win::icon_sources(path);
+        let src_stamp = source_stamp(&sources);
         if let Some((w, h, rgba)) = win::file_icon_rgba(path) {
-            // Key on path + mtime + size + the extracted pixels:
-            // a retargeted shortcut re-extracts, and so does an
-            // app whose icon changed under an unchanged shortcut
-            // (the pixels differ, so the filename differs and no
-            // cache layer can serve the old artwork). icons-v2:
+            // Key on path + item stamp + source stamp + the
+            // extracted pixels: changed artwork gets a new
+            // filename, so no cache layer (ours, the windows'
+            // image cache) can serve the old art. icons-v2:
             // v1 cached generic document icons for .lnk files
             // before COM init was added.
-            let meta = std::fs::metadata(path).ok();
-            let stamp = meta.as_ref().map(|m| {
-                let secs = m.modified().ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()).unwrap_or(0);
-                format!("{}|{}|{}", path.to_string_lossy(), secs, m.len())
-            }).unwrap_or_else(|| path.to_string_lossy().to_string());
+            let stamp = format!("{}|{}|{}",
+                path.to_string_lossy(), own_stamp, src_stamp);
             let name = icon_file_name(&stamp, &rgba);
             let dir = model::config_dir().join("icons-v2");
             let _ = std::fs::create_dir_all(&dir);
@@ -2420,8 +2512,13 @@ impl Host {
         // Never cache a failure: a transient shell hiccup would
         // otherwise stick for the whole session.
         if !out.is_empty() {
-            self.icon_cache.insert(
-                path.clone(), (stamp, out.clone()));
+            self.icon_cache.insert(path.clone(), IconCacheEntry {
+                own_stamp,
+                sources,
+                source_stamp: src_stamp,
+                source_checked: Instant::now(),
+                png: out.clone(),
+            });
         }
         out
     }
@@ -3944,7 +4041,75 @@ mod scale_tests {
 
 #[cfg(test)]
 mod icon_tests {
-    use super::icon_file_name;
+    use super::{file_stamp, icon_entry_fresh, icon_file_name,
+                source_check_due, source_stamp, IconCacheEntry};
+    use std::path::PathBuf;
+
+    #[test]
+    fn source_stamp_tracks_target_changes() {
+        // A shortcut whose target is replaced (new size, same
+        // shortcut) must move the source stamp; an untouched
+        // target must not, or every check would re-extract.
+        let dir = std::env::temp_dir()
+            .join(format!("picket-icon-stamp-test-{}",
+                          std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("app.exe");
+        std::fs::write(&target, b"v1").unwrap();
+        let sources = vec![(target.clone(), 0)];
+        let before = source_stamp(&sources);
+        assert_eq!(before, source_stamp(&sources));
+        std::fs::write(&target, b"v2-longer").unwrap();
+        assert_ne!(before, source_stamp(&sources));
+        // A different icon index or source path is a
+        // different stamp even at the same file version.
+        assert_ne!(source_stamp(&sources),
+                   source_stamp(&[(target.clone(), 1)]));
+        // Missing target appearing later moves the stamp too.
+        let missing = vec![(dir.join("later.exe"), 0)];
+        let missing_stamp = source_stamp(&missing);
+        std::fs::write(dir.join("later.exe"), b"x").unwrap();
+        assert_ne!(missing_stamp, source_stamp(&missing));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_fresh_only_when_item_and_sources_unchanged() {
+        let entry = IconCacheEntry {
+            own_stamp: "100.0|10".into(),
+            sources: vec![(PathBuf::from("app.exe"), 0)],
+            source_stamp: "app.exe#0@100.0|999".into(),
+            source_checked: std::time::Instant::now(),
+            png: "cached.png".into(),
+        };
+        assert!(icon_entry_fresh(&entry, "100.0|10",
+                                 "app.exe#0@100.0|999"));
+        // Shortcut itself rewritten (retargeted).
+        assert!(!icon_entry_fresh(&entry, "200.0|10",
+                                  "app.exe#0@100.0|999"));
+        // Target replaced under an untouched shortcut.
+        assert!(!icon_entry_fresh(&entry, "100.0|10",
+                                  "app.exe#0@200.0|999"));
+        // Same stamp text, different source file.
+        assert!(!icon_entry_fresh(&entry, "100.0|10",
+                                  "other.exe#0@100.0|999"));
+    }
+
+    #[test]
+    fn source_checks_are_throttled() {
+        use std::time::Duration;
+        assert!(!source_check_due(Duration::from_secs(2)));
+        assert!(!source_check_due(Duration::from_secs(29)));
+        assert!(source_check_due(Duration::from_secs(30)));
+        assert!(source_check_due(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn file_stamp_missing_vs_present() {
+        let missing = PathBuf::from("picket-no-such-file-xyz.exe");
+        assert_eq!(file_stamp(&missing), "missing");
+        assert_ne!(file_stamp(&std::env::temp_dir()), "missing");
+    }
 
     #[test]
     fn changed_artwork_gets_new_filename() {

@@ -190,35 +190,47 @@ pub fn is_shell_folder_target(target: &str, args: &str) -> bool {
         || a.starts_with("/root") || a.contains(" /root"))
 }
 
-struct LnkInfo { target: String, args: String, pidl_is_folder: bool }
+struct LnkInfo {
+    target: String,
+    args: String,
+    pidl_is_folder: bool,
+    /// Explicit IconLocation (file, index); empty file = none.
+    icon_file: String,
+    icon_index: i32,
+}
 
 fn lnk_info(p: &Path) -> Option<LnkInfo> {
     // Rule routing asks about every desktop .lnk on every state
-    // build; cache by path + mtime so COM loads happen once.
+    // build; cache by path + mtime + size so COM loads happen
+    // once per version of the shortcut.
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    type Cached = Option<(String, String, bool, String, i32)>;
     static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf,
-        (Option<std::time::SystemTime>, Option<(String, String, bool)>)>>> =
+        (Option<(std::time::SystemTime, u64)>, Cached)>>> =
         OnceLock::new();
-    let mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let stamp = std::fs::metadata(p)
+        .and_then(|m| m.modified().map(|t| (t, m.len()))).ok();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let unpack = |v: Cached| v.map(|(target, args, f, icon_file, icon_index)|
+        LnkInfo { target, args, pidl_is_folder: f, icon_file, icon_index });
     if let Ok(map) = cache.lock() {
         if let Some((t, v)) = map.get(p) {
-            if *t == mtime {
-                return v.clone().map(|(target, args, f)|
-                    LnkInfo { target, args, pidl_is_folder: f });
+            if *t == stamp {
+                return unpack(v.clone());
             }
         }
     }
     #[cfg(windows)]
     let fresh = unsafe { imp::lnk_info(p) }
-        .map(|i| (i.target, i.args, i.pidl_is_folder));
+        .map(|i| (i.target, i.args, i.pidl_is_folder,
+                  i.icon_file, i.icon_index));
     #[cfg(not(windows))]
-    let fresh: Option<(String, String, bool)> = None;
+    let fresh: Cached = None;
     if let Ok(mut map) = cache.lock() {
-        map.insert(p.to_path_buf(), (mtime, fresh.clone()));
+        map.insert(p.to_path_buf(), (stamp, fresh.clone()));
     }
-    fresh.map(|(target, args, f)| LnkInfo { target, args, pidl_is_folder: f })
+    unpack(fresh)
 }
 
 pub fn shortcut_target(p: &Path) -> Option<String> {
@@ -261,6 +273,75 @@ pub fn file_icon_rgba(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
     unsafe { imp::file_icon_rgba(p) }
     #[cfg(not(windows))]
     { let _ = p; None }
+}
+
+/// IconFile=/IconIndex= out of a .url file's text.
+pub fn parse_url_icon(text: &str) -> Option<(String, i32)> {
+    let (mut file, mut index) = (String::new(), 0i32);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("IconFile=") {
+            file = v.trim().into();
+        }
+        if let Some(v) = line.strip_prefix("IconIndex=") {
+            index = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if file.is_empty() { None } else { Some((file, index)) }
+}
+
+/// Files an item's icon artwork actually comes from, as
+/// (file, icon index) — the icon cache stamps these (mtime +
+/// size) so a replaced target or icon file re-extracts while
+/// an untouched shortcut keeps serving its cached icon.
+/// Plain files/folders return empty: their own stamp is the
+/// whole story. Shortcut resolution is cached by shortcut
+/// stamp (see lnk_info), so this is a stat, not a COM load,
+/// on repeat calls.
+pub fn icon_sources(p: &Path) -> Vec<(std::path::PathBuf, i32)> {
+    let mut out: Vec<(std::path::PathBuf, i32)> = Vec::new();
+    let push = |file: &str, index: i32, out: &mut Vec<_>| {
+        let file = file.trim();
+        if file.is_empty()
+            || file.starts_with("::{") || file.starts_with("shell:") {
+            return;
+        }
+        let entry = (std::path::PathBuf::from(file), index);
+        if !out.contains(&entry) { out.push(entry); }
+    };
+    if p.to_string_lossy().starts_with("shell:RecycleBinFolder") {
+        #[cfg(windows)]
+        {
+            let full = p.to_string_lossy().contains("#full");
+            for (file, index) in unsafe { imp::recycle_icon_sources(full) } {
+                push(&file.to_string_lossy(), index, &mut out);
+            }
+        }
+        return out;
+    }
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "lnk" => {
+            if let Some(info) = lnk_info(p) {
+                // Extraction tries the explicit icon location
+                // first, then the target; stamp both so either
+                // changing re-extracts.
+                push(&info.icon_file, info.icon_index, &mut out);
+                push(&info.target, 0, &mut out);
+            }
+        }
+        "url" => {
+            if let Some((file, index)) = std::fs::read_to_string(p).ok()
+                .and_then(|t| parse_url_icon(&t)) {
+                #[cfg(windows)]
+                let file = unsafe { imp::expand_env(&file) };
+                push(&file, index, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 pub enum DesktopEvent {
@@ -326,7 +407,7 @@ mod imp {
 
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
-    unsafe fn expand_env(s: &str) -> String {
+    pub unsafe fn expand_env(s: &str) -> String {
         use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
         let src = wide(s);
         let mut buf = vec![0u16; 1024];
@@ -407,6 +488,16 @@ mod imp {
         let target = read(&|buf| link.GetPath(buf,
             std::ptr::null_mut(), SLGP_RAWPATH.0 as u32));
         let args = read(&|buf| link.GetArguments(buf));
+        let mut icon_index: i32 = 0;
+        let icon_file = {
+            let mut buf = vec![0u16; 1024];
+            if link.GetIconLocation(&mut buf, &mut icon_index).is_err() {
+                String::new()
+            } else {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                expand_env(&String::from_utf16_lossy(&buf[..end]))
+            }
+        };
         let mut pidl_is_folder = false;
         if let Ok(pidl) = link.GetIDList() {
             if !pidl.is_null() {
@@ -422,21 +513,43 @@ mod imp {
                 CoTaskMemFree(Some(pidl as *const _));
             }
         }
-        Some(super::LnkInfo { target, args, pidl_is_folder })
+        Some(super::LnkInfo { target, args, pidl_is_folder,
+                              icon_file, icon_index })
     }
 
     /// .url files carry IconFile=/IconIndex= as plain text.
     unsafe fn url_icon(p: &Path) -> Option<(usize, usize, Vec<u8>)> {
         let text = std::fs::read_to_string(p).ok()?;
-        let (mut file, mut index) = (String::new(), 0i32);
-        for line in text.lines() {
-            let line = line.trim();
-            if let Some(v) = line.strip_prefix("IconFile=") { file = v.trim().into(); }
-            if let Some(v) = line.strip_prefix("IconIndex=") {
-                index = v.trim().parse().unwrap_or(0);
+        let (file, index) = super::parse_url_icon(&text)?;
+        icon_from_location(&file, index)
+    }
+
+    /// Files recycle_bin_icon may draw from, for cache
+    /// stamping: the registered DefaultIcon locations (either
+    /// root — extraction tries per-user first) plus the
+    /// imageres fallback. Re-read per check so switching the
+    /// bin icon in settings invalidates like a file change.
+    pub unsafe fn recycle_icon_sources(
+        full: bool,
+    ) -> Vec<(std::path::PathBuf, i32)> {
+        let value = if full { "full" } else { "empty" };
+        let mut out = Vec::new();
+        for (root, sub) in [
+            (windows::Win32::System::Registry::HKEY_CURRENT_USER,
+             r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon"),
+            (windows::Win32::System::Registry::HKEY_CLASSES_ROOT,
+             r"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon"),
+        ] {
+            if let Some(loc) = reg_string(root, sub, value) {
+                let (file, index) = super::parse_icon_location(&loc);
+                out.push((std::path::PathBuf::from(expand_env(&file)),
+                          index));
             }
         }
-        icon_from_location(&file, index)
+        out.push((std::path::PathBuf::from(
+            expand_env(r"%SystemRoot%\System32\imageres.dll")),
+            if full { -54 } else { -55 }));
+        out
     }
 
     /// The Recycle Bin's native full/empty artwork. Explorer
@@ -1608,7 +1721,7 @@ pub fn class_chain_is_desktop(chain: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{class_chain_is_desktop, is_shell_folder_target,
-                parse_icon_location, select_arg};
+                parse_icon_location, parse_url_icon, select_arg};
 
     #[test]
     fn select_arg_quotes_path() {
@@ -1654,6 +1767,16 @@ mod tests {
         // A comma inside the path is not an index separator.
         assert_eq!(parse_icon_location(r"C:\My, Icons\bin.ico,2"),
                    (r"C:\My, Icons\bin.ico".to_string(), 2));
+    }
+    #[test]
+    fn url_icons_parse() {
+        let text = "[InternetShortcut]\nURL=https://example.com\n\
+                    IconFile=C:\\Icons\\site.ico\nIconIndex=2\n";
+        assert_eq!(parse_url_icon(text),
+                   Some((r"C:\Icons\site.ico".to_string(), 2)));
+        // No IconFile: the shell default, nothing to stamp.
+        assert_eq!(parse_url_icon("[InternetShortcut]\nURL=x\n"), None);
+        assert_eq!(parse_url_icon("IconFile=\nIconIndex=1\n"), None);
     }
     #[test]
     fn desktop_chains_match() {
