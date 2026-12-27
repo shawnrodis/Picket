@@ -173,7 +173,14 @@ class Host {
                   state.value = asJson(decoded);
                 }
               } catch (_) {
-                // Ignore a malformed line; the next state supersedes it.
+                // Malformed state line: log throttled, the next
+                // state supersedes it.
+                final now = DateTime.now().millisecondsSinceEpoch;
+                if (now - _lastMalformedLogMs > 60000) {
+                  _lastMalformedLogMs = now;
+                  diagLogSync('host state malformed line ignored '
+                      'bytes=${line.length}');
+                }
               }
             }
             newline = text.indexOf('\n');
@@ -182,12 +189,20 @@ class Host {
             ..clear()
             ..write(text);
         },
-        onDone: () => exit(0),
-        onError: (Object _) => exit(0),
+        onDone: () {
+          diagLogSync('host connection closed mode=$mode id=$id; exiting');
+          exit(0);
+        },
+        onError: (Object e) {
+          diagLogSync('host connection error mode=$mode id=$id: $e; exiting');
+          exit(0);
+        },
         cancelOnError: true,
       );
-    } catch (_) {
-      // Host is not there (or went away before we connected): nothing to show.
+    } catch (e) {
+      // Host is not there (or went away before we connected):
+      // nothing to show, but leave evidence.
+      diagLogSync('host connect FAILED mode=$mode id=$id: $e; exiting');
       exit(0);
     }
   }
@@ -229,13 +244,28 @@ void main(List<String> args) {
       port = int.tryParse(arg.substring('--port='.length)) ?? 0;
     } else if (arg.startsWith('--id=')) {
       id = int.tryParse(arg.substring('--id='.length)) ?? 0;
+    } else if (arg.startsWith('--downloads=')) {
+      // Real Downloads from the host (known folder, may be D:).
+      _downloadsDir = arg.substring('--downloads='.length);
+    } else if (arg.startsWith('--version=')) {
+      _appVersion = arg.substring('--version='.length);
     }
   }
+  _windowMode = mode;
+  _windowId = id;
+  installCrashHandlers();
+  diagLog('${DateTime.now().toIso8601String()} startup: window '
+      'mode=$mode id=$id version=$_appVersion '
+      'os=${Platform.operatingSystem}');
   final host = Host();
   if (port > 0) {
     unawaited(host.connect(port, mode, id));
   }
-  runApp(PicketRoot(mode: mode, host: host));
+  runZonedGuarded(
+    () => runApp(PicketRoot(mode: mode, host: host)),
+    (Object error, StackTrace stack) =>
+        writeCrashReport('zone', error, stack),
+  );
 }
 
 class PicketRoot extends StatelessWidget {
@@ -991,11 +1021,107 @@ Future<void> flushDiagLog() async {
 }
 
 void diagLog(String line) {
-  _diagPending.add(line);
+  _diagPending.add(sanitizeDiagLine(line));
   _diagFlushTimer ??= Timer(const Duration(milliseconds: 500), () {
     _diagFlushTimer = null;
     unawaited(flushDiagLog());
   });
+}
+
+/// Synchronous diagnostics write for paths about to exit.
+void diagLogSync(String line) {
+  try {
+    final file = File(diagnosticsLogPath());
+    file.parent.createSync(recursive: true);
+    file.writeAsStringSync(
+        '${DateTime.now().toIso8601String()} ${sanitizeDiagLine(line)}\n',
+        mode: FileMode.append, flush: true);
+  } catch (_) {}
+}
+
+/// No usernames/home paths or IPs in diagnostics.
+/// Patterns compiled once: this runs on every log line.
+final _diagUserPathRe = RegExp(r'([\\/]Users[\\/])[^\\/\s]+');
+final _diagIpv4Re = RegExp(r'\b(\d{1,3}\.){3}\d{1,3}\b');
+
+String sanitizeDiagLine(String line) {
+  var s = line.replaceAll(_diagUserPathRe, r'$1[user]');
+  s = s.replaceAllMapped(_diagIpv4Re,
+      (m) => m.group(0) == '127.0.0.1' ? m.group(0)! : '[ip]');
+  return s;
+}
+
+String _downloadsDir = '';
+String _appVersion = '1.3.0';
+String _windowMode = 'picket';
+int _windowId = 0;
+int _lastMalformedLogMs = 0;
+bool _crashHandlersInstalled = false;
+
+void installCrashHandlers() {
+  if (_crashHandlersInstalled) return;
+  _crashHandlersInstalled = true;
+  final previous = FlutterError.onError;
+  FlutterError.onError = (FlutterErrorDetails details) {
+    writeCrashReport('flutter', details.exception, details.stack);
+    previous?.call(details);
+  };
+  ui.PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    writeCrashReport('platform', error, stack);
+    // Not handled: original crash/respawn behaviour stands.
+    return false;
+  };
+}
+
+/// Timestamped crash report in the real Downloads folder
+/// (host-supplied known-folder path; USERPROFILE fallback),
+/// never overwriting, plus a diagnostics line naming the file.
+void writeCrashReport(String kind, Object error, StackTrace? stack) {
+  try {
+    var dir = _downloadsDir;
+    if (dir.isEmpty) {
+      final profile = Platform.environment['USERPROFILE'] ?? '';
+      dir = profile.isEmpty
+          ? Directory.systemTemp.path
+          : '$profile\\Downloads';
+    }
+    Directory(dir).createSync(recursive: true);
+    final now = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final stamp = '${now.year}${two(now.month)}${two(now.day)}-'
+        '${two(now.hour)}${two(now.minute)}${two(now.second)}-'
+        '${now.millisecond.toString().padLeft(3, '0')}';
+    File? file;
+    for (var n = 0; n < 100; n++) {
+      final name = n == 0
+          ? 'Picket-crash-$stamp.log'
+          : 'Picket-crash-$stamp-$n.log';
+      final candidate = File('$dir\\$name');
+      if (!candidate.existsSync()) {
+        file = candidate;
+        break;
+      }
+    }
+    if (file == null) return;
+    var tail = '';
+    try {
+      final lines = File(diagnosticsLogPath()).readAsLinesSync();
+      tail = lines.skip(lines.length > 200 ? lines.length - 200 : 0)
+          .join('\n');
+    } catch (_) {}
+    final body = 'Picket crash report\n'
+        'time: ${now.toIso8601String()}\n'
+        'version: $_appVersion\n'
+        'os: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n'
+        'kind: $kind\n'
+        'window: mode=$_windowMode id=$_windowId\n'
+        'detail: ${sanitizeDiagLine(error.toString())}\n'
+        '\nstack:\n${sanitizeDiagLine(stack?.toString() ?? '(none)')}\n'
+        '\nrecent diagnostics log:\n${sanitizeDiagLine(tail)}\n';
+    file.writeAsStringSync(body, flush: true);
+    diagLogSync('crash: $kind — report written to '
+        'Downloads/${file.uri.pathSegments.last}');
+  } catch (_) {}
 }
 
 class DiagSession {
@@ -4701,7 +4827,7 @@ class _SettingsPageState extends State<SettingsPage>
         final path = '$downloads$sep$fileName';
         await File(path).writeAsBytes(png, flush: true);
         diagLog('${DateTime.now().toIso8601String()} capture '
-            'section=${name ?? 'current'} saved $path '
+            'section=${name ?? 'current'} saved Downloads/$fileName '
             '(${png.length} bytes) ${image.width}x${image.height}');
         return true;
       }

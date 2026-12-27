@@ -305,22 +305,34 @@ pub fn write_atomic(path: &Path, contents: &str) -> bool {
 
 impl Config {
     pub fn load() -> Self {
-        let mut cfg: Self = std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut cfg: Self = match std::fs::read_to_string(config_path()) {
+            Ok(s) => match serde_json::from_str(&s) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // Never fail silently into defaults: that
+                    // looks like every picket vanished.
+                    crate::updater::update_log(format!(
+                        "config: existing config.json did not parse ({e}) — starting from defaults, file left untouched"));
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        };
         for f in cfg.fences.iter_mut()
             .chain(cfg.layouts.values_mut().flatten()) {
             f.h = expanded_height(f.h);
         }
         cfg
     }
-    pub fn save(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            // Atomic via tmp+fsync+rename: an auto-update
-            // restart (or a crash) mid-save must never
-            // truncate the layout.
-            write_atomic(&config_path(), &s);
+    pub fn save(&self) -> bool {
+        match serde_json::to_string_pretty(self) {
+            Ok(s) => {
+                // Atomic via tmp+fsync+rename: an auto-update
+                // restart (or a crash) mid-save must never
+                // truncate the layout.
+                write_atomic(&config_path(), &s)
+            }
+            Err(_) => false,
         }
     }
     /// Daily layout backup, keep most recent 7.
@@ -331,8 +343,13 @@ impl Config {
         self.last_backup_day = today.clone();
         let dir = config_dir().join("Backups");
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("layout-{today}.xml")),
-            crate::import::export_xml(self));
+        let backup_ok = std::fs::write(
+            dir.join(format!("layout-{today}.xml")),
+            crate::import::export_xml(self)).is_ok();
+        crate::updater::update_log(format!(
+            "layout backup daily {} fences={}",
+            if backup_ok { "written" } else { "FAILED" },
+            self.fences.len()));
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             files.sort();

@@ -1,4 +1,11 @@
 fn main() {
+    // Build stamp for startup/crash diagnostics: same version,
+    // different patch builds must be tellable apart.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0);
+    println!("cargo:rustc-env=PICKET_BUILD_STAMP={stamp}");
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

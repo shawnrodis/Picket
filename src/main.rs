@@ -8,6 +8,7 @@
 //! Flutter windows are bog-standard and scroll at refresh
 //! rate. Settings kept its sections/aesthetics, in Flutter.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod crash;
 mod geom;
 mod import;
 mod model;
@@ -248,10 +249,25 @@ fn diag_write(enabled: bool, line: String) {
     if !enabled { return; }
     use std::io::Write;
     let path = model::config_dir().join("diagnostics.log");
+    rotate_diag_log(&path);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(path) {
         let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f");
-        let _ = writeln!(f, "{ts} host {line}");
+        let _ = writeln!(f, "{ts} host {}", crash::sanitize(&line));
+    }
+}
+
+/// Keep diagnostics.log shareable: past 1 MB, roll to
+/// diagnostics.log.old (one generation). Checked every 64
+/// writes so the hot path stays a counter bump.
+pub fn rotate_diag_log(path: &std::path::Path) {
+    static WRITES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 != 0 {
+        return;
+    }
+    if std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::rename(path, path.with_extension("log.old"));
     }
 }
 
@@ -311,6 +327,9 @@ struct Host {
     last_lock_check: Instant,
     tray_rx: Option<std::sync::mpsc::Receiver<String>>,
     dirty: bool,
+    /// Settings changed since the last config flush, logged
+    /// once per flush (slider bursts coalesce to final values).
+    pending_setting_changes: std::collections::BTreeMap<String, String>,
     last_scan: Instant,
     /// Desktop-folder mtime stamp at the last full listing
     /// + when that listing ran (see model::desktop_rescan_due).
@@ -462,6 +481,7 @@ fn window_exe() -> PathBuf {
 }
 
 fn main() {
+    crash::install();
     let startup = Instant::now();
     if updater::apply_update_mode() { return; }
     if updater::apply_rollback_mode() { return; }
@@ -916,6 +936,7 @@ fn main() {
         last_lock_check: Instant::now() - Duration::from_secs(10),
         tray_rx,
         dirty: false,
+        pending_setting_changes: std::collections::BTreeMap::new(),
         last_scan: Instant::now(),
         last_scan_stamp: None,
         last_full_scan: Instant::now(),
@@ -975,6 +996,18 @@ fn main() {
         "{} server_mode={}",
         updater::status_line(),
         host.cfg.server_mode));
+    host.diag_log(format!(
+        "startup: Picket {} build={} os={} arch={} command={command} \
+         tray_boot={tray_boot} first_launch={first_launch} fences={} \
+         widgets={} rules={} page={} hidden={} ui_scale={:.3} \
+         diagnostics={} homestead_widgets={} desktop_items={}",
+        updater::VERSION, crash::BUILD_STAMP,
+        std::env::consts::OS, std::env::consts::ARCH,
+        host.cfg.fences.len(),
+        host.cfg.fences.iter().filter(|f| f.widget).count(),
+        host.cfg.rules.len(), host.cfg.page, host.cfg.hidden,
+        host.cfg.ui_scale, host.cfg.diagnostics_enabled,
+        host.cfg.homestead_widgets, host.desktop_items.len()));
     while !host.quitting {
         // Tray icon callbacks arrive as window messages on this
         // thread; pump or right-click does nothing.
@@ -1030,9 +1063,20 @@ impl Host {
     /// Write config now (quit, drag end, bin drop, session
     /// lock): points where the user expects persistence to
     /// already have happened.
-    fn flush_config(&mut self, _reason: &str) {
+    fn flush_config(&mut self, reason: &str) {
         if !self.dirty { return; }
-        self.cfg.save();
+        let saved = self.cfg.save();
+        if !self.pending_setting_changes.is_empty() {
+            let changes: Vec<String> = self.pending_setting_changes
+                .iter().map(|(k, v)| format!("{k}={v}")).collect();
+            self.pending_setting_changes.clear();
+            self.diag_log(format!(
+                "settings changed: {} (flush={reason} saved={saved})",
+                changes.join(" ")));
+        } else if !saved {
+            self.diag_log(format!(
+                "config save FAILED (flush={reason}) — layout may not persist"));
+        }
         self.counters.config_writes.fetch_add(
             1, std::sync::atomic::Ordering::Relaxed);
         self.dirty = false;
@@ -1555,6 +1599,7 @@ impl Host {
             while let Ok(id) = rx.try_recv() { ids.push(id); }
             if !ids.is_empty() { self.state_dirty = true; }
             for id in ids {
+                self.diag_log(format!("tray action {id}"));
                 match id.as_str() {
                     "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
                     "toggle" => { self.cfg.hidden = !self.cfg.hidden; self.mark_dirty(); }
@@ -2042,7 +2087,13 @@ impl Host {
         let mut cmd = std::process::Command::new(&exe);
         cmd.args([format!("--mode={mode}"),
                   format!("--port={}", self.port),
-                  format!("--id={id}")])
+                  format!("--id={id}"),
+                  // Real Downloads (known folder) + version, so
+                  // the window process can write its own crash
+                  // report there before any state arrives.
+                  format!("--downloads={}",
+                      win::downloads_dir().to_string_lossy()),
+                  format!("--version={}", updater::VERSION)])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -2055,11 +2106,15 @@ impl Host {
         match cmd.spawn()
         {
             Ok(proc) => {
+                self.diag_log(format!(
+                    "window spawn {key} pid={}", proc.id()));
                 self.children.insert(key.to_string(), ChildWin {
                     proc, writer: None, last_state: String::new(),
                 });
             }
             Err(e) => {
+                self.diag_log(format!(
+                    "window spawn {key} FAILED ({e}); respawn in 5s"));
                 self.status = format!("Could not start picket window ({}): {e}",
                     exe.display());
                 self.respawn_after.insert(key.to_string(),
@@ -2078,9 +2133,13 @@ impl Host {
     fn sync_windows(&mut self) {
         let keys: Vec<String> = self.children.keys().cloned().collect();
         for key in keys {
-            let exited = self.children.get_mut(&key)
-                .map(|c| matches!(c.proc.try_wait(), Ok(Some(_))))
-                .unwrap_or(false);
+            let exit_status = self.children.get_mut(&key)
+                .and_then(|c| c.proc.try_wait().ok().flatten());
+            if let Some(status) = exit_status {
+                self.diag_log(format!(
+                    "window exit {key} status={status}"));
+            }
+            let exited = exit_status.is_some();
             if exited {
                 self.children.remove(&key);
                 if key == "settings" {
@@ -3113,6 +3172,9 @@ impl Host {
                 let i = v["index"].as_u64().unwrap_or(u64::MAX) as usize;
                 if let Some(r) = self.cfg.rules.get_mut(i) {
                     r.enabled = v["enabled"].as_bool().unwrap_or(true);
+                    let enabled = r.enabled;
+                    self.pending_setting_changes.insert(
+                        format!("rule[{i}].enabled"), enabled.to_string());
                     self.mark_dirty();
                 }
             }
@@ -3190,6 +3252,16 @@ impl Host {
             }
             _ => return,
         }
+        // Record for the once-per-flush settings line. Values
+        // are toggles/numbers/enums only — no paths or titles.
+        let shown = match val {
+            Value::Bool(x) => x.to_string(),
+            Value::Number(x) => x.to_string(),
+            Value::String(x) => x.clone(),
+            Value::Array(a) => format!("[{} values]", a.len()),
+            _ => "?".to_string(),
+        };
+        self.pending_setting_changes.insert(key.to_string(), shown);
         self.mark_dirty();
     }
 
@@ -3225,9 +3297,16 @@ impl Host {
                 if let Some(path) = win::pick_backup_file(true,
                     &model::config_dir().join("Backups")) {
                     match std::fs::write(&path, import::export_xml(&self.cfg)) {
-                        Ok(()) => self.status =
-                            format!("Backup exported to {}.", path.display()),
-                        Err(e) => self.status = format!("Export failed: {e}"),
+                        Ok(()) => {
+                            self.diag_log(format!(
+                                "layout export ok fences={}", self.cfg.fences.len()));
+                            self.status =
+                                format!("Backup exported to {}.", path.display());
+                        }
+                        Err(e) => {
+                            self.diag_log(format!("layout export FAILED ({e})"));
+                            self.status = format!("Export failed: {e}");
+                        }
                     }
                 }
             }
@@ -3242,17 +3321,25 @@ impl Host {
                     } else if let Ok(cfg) = serde_json::from_str::<Config>(&s) {
                         self.cfg = cfg;
                         self.mark_dirty();
+                        self.diag_log(format!(
+                            "layout restore ok fences={}", self.cfg.fences.len()));
                         self.status = "Layout restored.".into();
+                    } else {
+                        self.diag_log("layout restore FAILED (unreadable backup)".into());
                     }
                 }
             }
             "clearAll" => {
+                self.diag_log(format!(
+                    "layout clearAll fences={} -> 0", self.cfg.fences.len()));
                 self.cfg.fences.clear();
                 self.mark_dirty();
                 self.status = "All pickets cleared.".into();
             }
             "autogroup" => {
                 self.cfg.fences = model::auto_group_fences();
+                self.diag_log(format!(
+                    "layout autogroup fences={}", self.cfg.fences.len()));
                 self.desktop_items = model::desktop_items();
                 self.first_launch = false;
                 self.status = "Desktop icons grouped by the default rules.".into();
@@ -3316,6 +3403,10 @@ impl Host {
                 }
                 self.desktop_items = model::desktop_items();
                 self.mark_dirty();
+                self.diag_log(format!(
+                    "rules applied rules={} fences={} desktop_items={}",
+                    self.cfg.rules.len(), self.cfg.fences.len(),
+                    self.desktop_items.len()));
                 self.status = "Rules applied.".into();
             }
             "checkUpdate" => {
@@ -3559,6 +3650,9 @@ impl Host {
     }
 
     fn after_import(&mut self, notes: Vec<String>) {
+        self.diag_log(format!(
+            "layout import fences={} notes={}",
+            self.cfg.fences.len(), notes.len()));
         self.enforce_no_overlap();
         self.desktop_items = model::desktop_items();
         self.status = notes.join(" ");

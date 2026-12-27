@@ -87,10 +87,11 @@ pub fn update_log(line: String) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(crate::model::config_dir());
     let path = marker("diagnostics.log");
+    crate::rotate_diag_log(&path);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(path) {
         let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f");
-        let _ = writeln!(f, "{ts} host {line}");
+        let _ = writeln!(f, "{ts} host {}", crate::crash::sanitize(&line));
     }
 }
 
@@ -887,7 +888,7 @@ fn helper_log(config_dir: &std::path::Path, line: String) {
         .create(true).append(true)
         .open(config_dir.join("diagnostics.log")) {
         let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f");
-        let _ = writeln!(f, "{ts} host {line}");
+        let _ = writeln!(f, "{ts} host {}", crate::crash::sanitize(&line));
     }
 }
 
@@ -1177,7 +1178,7 @@ pub fn apply_update_mode() -> bool {
                 .open(dir.join("diagnostics.log")) {
                 let ts = chrono::Local::now()
                     .format("%Y-%m-%dT%H:%M:%S%.6f");
-                let _ = writeln!(f, "{ts} host {line}");
+                let _ = writeln!(f, "{ts} host {}", crate::crash::sanitize(&line));
             }
         }
     };
