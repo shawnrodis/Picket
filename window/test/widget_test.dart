@@ -520,7 +520,8 @@ void sendLogTests() {
     expect(find.text('Updater: up to date'), findsOneWidget);
     await tester.tap(find.text('Check for updates'));
     await tester.pump();
-    await tester.tap(find.text('Working…'), warnIfMissed: false);
+    await tester.tap(find.text('Working…').first,
+        warnIfMissed: false);
     await tester.pump();
     final sent = host.sentWithoutSocket
         .where((Json e) =>
