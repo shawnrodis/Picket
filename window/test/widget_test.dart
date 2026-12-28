@@ -463,5 +463,15 @@ void sendLogTests() {
     expect(url, isNot(contains('192.168')));
     expect(url, isNot(contains('someone')));
     expect(sendLogIssueUrl('', '1.3.0'), contains('log%20is%20empty'));
+    final big = List.generate(
+        5000, (i) => 'line $i some diagnostics text here').join('\n');
+    final copied = diagnosticsCopyText(big,
+        now: DateTime(2026, 12, 28, 11, 0));
+    expect(copied, startsWith('Picket diagnostics (copied '));
+    expect(copied, contains('newest '));
+    expect(copied, contains('line 4999'));
+    expect(copied, isNot(contains('line 0 ')));
+    expect(copied.length, lessThan(24500));
+    expect(diagnosticsCopyText(''), '');
   });
 }

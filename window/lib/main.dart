@@ -1080,6 +1080,25 @@ String _sanitizeForSend(String line) {
 /// Prefilled new-issue URL carrying the tail of [log]. The
 /// encoded URL never exceeds 6000 characters — safe for every
 /// browser/handler in the chain, still dozens of log lines.
+/// Newest ~24k chars for Copy log, whole lines, with a
+/// copied-at header. Copying the whole log put the newest
+/// lines at the tail, where paste targets truncate — every
+/// paste showed the oldest head.
+String diagnosticsCopyText(String log, {DateTime? now}) {
+  if (log.isEmpty) return '';
+  final lines = log.split('\n');
+  var start = lines.length;
+  var chars = 0;
+  while (start > 0 && chars + lines[start - 1].length + 1 <= 24000) {
+    start--;
+    chars += lines[start].length + 1;
+  }
+  final kept = lines.length - start;
+  return 'Picket diagnostics (copied '
+      '${(now ?? DateTime.now()).toIso8601String()}, newest $kept of '
+      '${lines.length} lines)\n${lines.sublist(start).join('\n')}';
+}
+
 String sendLogIssueUrl(String log, String version) {
   const maxUrl = 6000;
   final base = 'https://github.com/shawnrodis/Picket/issues/new'
@@ -1089,7 +1108,7 @@ String sendLogIssueUrl(String log, String version) {
       'What happened:\n\n\n---\n'
       'Picket $version\n'
       'OS: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n\n'
-      'Diagnostics log${truncated ? ' (newest lines only — Copy log in Settings grabs the full log)' : ''}:\n'
+      'Diagnostics log${truncated ? ' (newest lines only)' : ''}:\n'
       '```\n$tail\n```\n';
   final lines = log
       .split('\n')
@@ -4927,8 +4946,11 @@ class _SettingsPageState extends State<SettingsPage>
   /// then return to the section the user was on.
   Future<void> _copyDiagnostics() async {
     try {
-      final text = await File(diagnosticsLogPath()).readAsString();
-      await Clipboard.setData(ClipboardData(text: text));
+      await flushDiagLog();
+      final raw = await File(diagnosticsLogPath()).readAsString();
+      final text = diagnosticsCopyText(raw);
+      await Clipboard.setData(ClipboardData(
+          text: text.isEmpty ? 'No diagnostics log yet.' : text));
     } catch (_) {
       await Clipboard.setData(
           const ClipboardData(text: 'No diagnostics log yet.'));

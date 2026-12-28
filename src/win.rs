@@ -2,7 +2,9 @@
 //! logic builds and tests anywhere.
 use std::path::Path;
 
-pub fn open_path(p: &Path) {
+pub fn open_path(p: &Path, trigger: &str) {
+    crate::spawnlog::log_spawn(None, &p.to_string_lossy(), &[],
+        "ShellExecuteW verb=open SW_SHOWNORMAL", trigger, false);
     #[cfg(windows)]
     unsafe {
         use windows::core::PCWSTR;
@@ -27,7 +29,10 @@ pub fn select_arg(p: &Path) -> String {
 /// shortcut, its target's location (what Explorer's own "Open
 /// file location" does); shell-folder shortcuts and plain
 /// files/folders select themselves.
-pub fn open_file_location(p: &Path) {
+pub fn open_file_location(p: &Path, trigger: &str) {
+    crate::spawnlog::log_spawn(None, "explorer.exe",
+        &["/select,<path>"], "ShellExecuteW verb=open SW_SHOWNORMAL",
+        trigger, false);
     let is_lnk = p.extension()
         .map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false);
     let target = if is_lnk {
@@ -58,7 +63,9 @@ pub fn open_file_location(p: &Path) {
 }
 
 /// Windows Properties dialog for the item.
-pub fn properties_path(p: &Path) {
+pub fn properties_path(p: &Path, trigger: &str) {
+    crate::spawnlog::log_spawn(None, &p.to_string_lossy(), &[],
+        "ShellExecuteW verb=properties SW_SHOWNORMAL", trigger, false);
     #[cfg(windows)]
     unsafe {
         use windows::core::PCWSTR;
@@ -128,7 +135,10 @@ pub fn register_jump_list() {
     unsafe { imp::register_jump_list() }
 }
 
-pub fn open_recycle_bin() {
+pub fn open_recycle_bin(trigger: &str) {
+    crate::spawnlog::log_spawn(None, "explorer.exe",
+        &["shell:RecycleBinFolder"],
+        "ShellExecuteW verb=open SW_SHOWNORMAL", trigger, false);
     // ShellExecute on "shell:RecycleBinFolder" silently does
     // nothing; Explorer is what resolves shell: locations.
     #[cfg(windows)]

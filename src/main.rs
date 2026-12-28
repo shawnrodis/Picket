@@ -12,6 +12,7 @@ mod crash;
 mod geom;
 mod import;
 mod model;
+mod spawnlog;
 mod updater;
 mod win;
 
@@ -277,7 +278,13 @@ fn os_version_string() -> String {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             }
-            let out = cmd.output().ok()?;
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let child = cmd.spawn().ok()?;
+            spawnlog::log_spawn(Some(child.id()), "reg.exe",
+                &["query", "HKLM\\...\\CurrentVersion", "/v", name],
+                "create_no_window", "os-version-probe", false);
+            let out = child.wait_with_output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
             text.lines().find_map(|l| {
                 let rest = l.trim().strip_prefix(name)?.trim_start();
@@ -312,7 +319,16 @@ fn log_gpu_async(enabled: bool) {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let line = match cmd.output() {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let spawned = cmd.spawn();
+        if let Ok(child) = &spawned {
+            spawnlog::log_spawn(Some(child.id()), "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-Command",
+                  "<script gpu-probe>"],
+                "create_no_window", "gpu-probe", false);
+        }
+        let line = match spawned.and_then(|c| c.wait_with_output()) {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let gpus: Vec<&str> = text.lines()
@@ -1852,7 +1868,7 @@ impl Host {
                     self.desktop_menu_action(cmd, x, y)
                 }
                 MenuKind::Recycle => match cmd {
-                    Some(1) => win::open_recycle_bin(),
+                    Some(1) => win::open_recycle_bin("recycle-menu"),
                     Some(2) => {
                         win::empty_recycle_bin();
                         self.recycle_cache = None;
@@ -2272,6 +2288,15 @@ impl Host {
         match cmd.spawn()
         {
             Ok(proc) => {
+                spawnlog::log_spawn(Some(proc.id()),
+                    &exe.to_string_lossy(),
+                    &[&format!("--mode={mode}"),
+                      &format!("--port={}", self.port),
+                      &format!("--id={id}"),
+                      "--downloads=<path>",
+                      &format!("--version={}", updater::VERSION)],
+                    "create_no_window",
+                    &format!("window-spawn:{key}"), false);
                 self.diag_log(format!(
                     "window spawn {key} pid={}", proc.id()));
                 self.children.insert(key.to_string(), ChildWin {
@@ -2279,6 +2304,10 @@ impl Host {
                 });
             }
             Err(e) => {
+                spawnlog::log_spawn(None, &exe.to_string_lossy(),
+                    &[&format!("--mode={mode}"), &format!("--id={id}")],
+                    "create_no_window FAILED",
+                    &format!("window-spawn:{key}"), false);
                 self.diag_log(format!(
                     "window spawn {key} FAILED ({e}); respawn in 5s"));
                 self.status = format!("Could not start picket window ({}): {e}",
@@ -2302,6 +2331,11 @@ impl Host {
             let exit_status = self.children.get_mut(&key)
                 .and_then(|c| c.proc.try_wait().ok().flatten());
             if let Some(status) = exit_status {
+                let child_pid = self.children.get(&key)
+                    .map(|c| c.proc.id());
+                spawnlog::log_spawn(child_pid, "picket_window.exe",
+                    &[], &format!("exit_status={status}"),
+                    &format!("window-exit:{key}"), false);
                 self.diag_log(format!(
                     "window exit {key} status={status}"));
             }
@@ -2860,7 +2894,7 @@ impl Host {
                 }
                 "openRecycle" => {
                     self.diag_log("bin open".into());
-                    win::open_recycle_bin();
+                    win::open_recycle_bin("recycle-open");
                 }
                 "emptyRecycle" => {
                     self.diag_log("bin empty".into());
@@ -3115,7 +3149,7 @@ impl Host {
             "properties" => {
                 let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
                 if !path.as_os_str().is_empty() {
-                    win::properties_path(&path);
+                    win::properties_path(&path, "item-properties");
                 }
             }
             "deleteItem" => {
@@ -3170,7 +3204,7 @@ impl Host {
                 if !path.as_os_str().is_empty() {
                     self.diag_log(format!(
                         "open file location path={}", path.display()));
-                    win::open_file_location(&path);
+                    win::open_file_location(&path, "open-file-location");
                 }
             }
             "open" => {
@@ -3183,7 +3217,7 @@ impl Host {
                     && v["navigate"].as_bool().unwrap_or(true) {
                     self.portal_nav.insert(id, path);
                 } else {
-                    win::open_path(&path);
+                    win::open_path(&path, "item-open");
                 }
             }
             _ => {}
@@ -3469,7 +3503,7 @@ impl Host {
                     let _ = std::fs::create_dir_all(model::config_dir());
                     let _ = std::fs::write(&path, "No diagnostics yet.\n");
                 }
-                win::open_path(&path);
+                win::open_path(&path, "open-diagnostics-log");
             }
             "importLatest" => {
                 let notes = import::apply_import(&mut self.cfg,
@@ -3658,7 +3692,7 @@ impl Host {
             "openUrl" => {
                 let url = v["url"].as_str().unwrap_or("");
                 if url.starts_with("https://") {
-                    win::open_path(&PathBuf::from(url));
+                    win::open_path(&PathBuf::from(url), "open-url");
                 }
             }
             "captureDesktopAll" => {

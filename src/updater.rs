@@ -662,7 +662,13 @@ pub fn launch_install(staged: &StagedUpdate, relaunch_arg: &str)
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        cmd.spawn().map_err(|e| e.to_string())?;
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        crate::spawnlog::log_spawn(Some(child.id()),
+            &helper.to_string_lossy(),
+            &["--apply-update", &std::process::id().to_string(),
+              "<path>/installer", "<path>", "<path>/Picket.exe",
+              relaunch_arg],
+            "create_no_window", "update-helper-spawn", false);
         return Ok(());
     }
     #[cfg(not(windows))]
@@ -889,7 +895,12 @@ pub fn launch_rollback(relaunch_arg: &str) -> Result<(), String> {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        cmd.spawn().map_err(|e| e.to_string())?;
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        crate::spawnlog::log_spawn(Some(child.id()),
+            &helper.to_string_lossy(),
+            &["--apply-rollback", &std::process::id().to_string(),
+              "<path>", "<path>", "<path>/Picket.exe", relaunch_arg],
+            "create_no_window", "update-rollback-helper-spawn", false);
         return Ok(());
     }
     #[cfg(not(windows))]
@@ -930,8 +941,14 @@ fn spawn_relaunch(exe: &str, relaunch: &str,
         cmd.creation_flags(0x0800_0000);
     }
     match cmd.spawn() {
-        Ok(_) => helper_log(config_dir,
-            format!("update relaunch spawned arg={relaunch}")),
+        Ok(child) => {
+            crate::spawnlog::log_spawn(Some(child.id()), exe,
+                &[relaunch], "create_no_window",
+                "update-helper-relaunch", false);
+            helper_log(config_dir,
+                format!("update relaunch spawned pid={} arg={relaunch}",
+                    child.id()));
+        }
         Err(e) => helper_log(config_dir,
             format!("update relaunch FAILED: {e}")),
     }
@@ -952,6 +969,11 @@ pub fn apply_rollback_mode() -> bool {
         (args.get(2), args.get(3), args.get(4), args.get(5),
          args.get(6), args.get(7)) else { return true };
     let config = PathBuf::from(configdir);
+    helper_log(&config, format!(
+        "helper start app=Picket pid={} parent_pid={pid} \
+         exe=picket-update-helper.exe args=[--apply-rollback] \
+         flags=create_no_window trigger=update-rollback-helper",
+        std::process::id()));
     if !wait_for_pid(pid) {
         helper_log(&config,
             "update rollback aborted: host still running after 60s".into());
@@ -992,6 +1014,9 @@ pub fn apply_rollback_mode() -> bool {
             "update ROLLBACK FAILED: {e}; relaunching as-is")),
     }
     spawn_relaunch(exe, relaunch, &config);
+    helper_log(&config, format!(
+        "helper exit app=Picket pid={} mode=rollback",
+        std::process::id()));
     true
 }
 
@@ -1208,6 +1233,11 @@ pub fn apply_update_mode() -> bool {
             }
         }
     };
+    log(format!(
+        "helper start app=Picket pid={} parent_pid={pid} \
+         exe=picket-update-helper.exe args=[--apply-update] \
+         flags=create_no_window trigger=update-helper",
+        std::process::id()));
     // Wait for the old host to exit (max 60s). Its shutdown
     // kills the picket/settings window processes first, so the
     // install folder is unlocked when we get here.
@@ -1227,9 +1257,58 @@ pub fn apply_update_mode() -> bool {
         return true;
     }
     std::thread::sleep(Duration::from_secs(1));
-    let ok = std::process::Command::new(installer)
-        .arg("/S").arg(format!("/D={instdir}"))
-        .status().map(|s| s.success()).unwrap_or(false);
+    let ok = {
+        let mut cmd = std::process::Command::new(installer);
+        cmd.arg("/S").arg(format!("/D={instdir}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                crate::spawnlog::log_spawn(Some(child.id()), installer,
+                    &["/S", "/D=<path>"], "create_no_window",
+                    "update-helper-installer", false);
+                // Heartbeat while it runs: a hang shows as
+                // heartbeats with no exit line, naming the pid.
+                let started = std::time::Instant::now();
+                let mut last_beat = started;
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            log(format!(
+                                "installer exit code={:?} pid={}",
+                                st.code(), child.id()));
+                            break st.success();
+                        }
+                        Ok(None) => {
+                            if last_beat.elapsed().as_secs() >= 15 {
+                                last_beat = std::time::Instant::now();
+                                log(format!(
+                                    "heartbeat installer pid={} elapsed_s={}",
+                                    child.id(),
+                                    started.elapsed().as_secs()));
+                            }
+                            std::thread::sleep(
+                                Duration::from_millis(200));
+                        }
+                        Err(e) => {
+                            log(format!("installer wait FAILED: {e}"));
+                            break false;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                log(format!("installer spawn FAILED: {e}"));
+                false
+            }
+        }
+    };
     if ok {
         let _ = std::fs::rename(pending, marker);
         let _ = std::fs::remove_file(installer);
@@ -1283,9 +1362,17 @@ pub fn apply_update_mode() -> bool {
         cmd.creation_flags(0x0800_0000);
     }
     match cmd.spawn() {
-        Ok(_) => log(format!("update relaunch spawned arg={relaunch}")),
+        Ok(child) => {
+            crate::spawnlog::log_spawn(Some(child.id()), exe,
+                &[relaunch], "create_no_window",
+                "update-helper-relaunch", false);
+            log(format!("update relaunch spawned pid={} arg={relaunch}",
+                child.id()));
+        }
         Err(e) => log(format!("update relaunch FAILED: {e}")),
     }
+    log(format!("helper exit app=Picket pid={} mode=update ok={ok}",
+        std::process::id()));
     true
 }
 
