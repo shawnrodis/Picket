@@ -533,4 +533,37 @@ void sendLogTests() {
         matching: find.byType(OutlinedButton)));
     expect(reinstall.onPressed, isNull);
   });
+
+  test('nav/action logging throttle and mismatch warning', () {
+    expect(
+        shouldLogNavAction(
+            lastKey: 'nav:About', lastMs: 1000, key: 'nav:About', nowMs: 1500),
+        isFalse);
+    expect(
+        shouldLogNavAction(
+            lastKey: 'nav:About', lastMs: 1000, key: 'nav:About', nowMs: 2000),
+        isTrue);
+    expect(
+        shouldLogNavAction(
+            lastKey: 'nav:About', lastMs: 1000, key: 'nav:Layout', nowMs: 1001),
+        isTrue);
+    expect(
+        navMismatchWarning(
+            selectedIndex: 1,
+            tabTitles: const ['Welcome', 'About'],
+            contentTitles: const ['Welcome', 'About']),
+        isNull);
+    expect(
+        navMismatchWarning(
+            selectedIndex: 1,
+            tabTitles: const ['Welcome', 'About'],
+            contentTitles: const ['Welcome']),
+        contains('no content page'));
+    expect(
+        navMismatchWarning(
+            selectedIndex: 5,
+            tabTitles: const ['Welcome'],
+            contentTitles: const ['Welcome']),
+        contains('outside'));
+  });
 }

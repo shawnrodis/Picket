@@ -76,6 +76,11 @@ Free and open source (GPL-3.0).
   so a double-click cannot retrigger them; a staged/deferred
   update keeps Check/Reinstall locked while Restart now stays
   available, and the unlock reason is shown and logged.
+  Settings tab enters, button hits, setting hits, and host
+  action outcomes are logged throttled and sanitized (names
+  and keys only, never values or paths), and an unknown tab,
+  action, or setting key warns as a mismatch instead of
+  failing silently.
 
 - **Patched 2026-12-27 (v1.3.0):** icons no longer all
   re-extract every ten minutes. A cached icon now carries the

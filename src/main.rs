@@ -3605,7 +3605,8 @@ impl Host {
                 }
             }
             "action" => self.settings_action(v),
-            _ => {}
+            other => self.diag_log(format!(
+                "WARNING: settings event mismatch: unknown type={other}")),
         }
     }
 
@@ -3676,7 +3677,11 @@ impl Host {
                     }
                 }
             }
-            _ => return,
+            _ => {
+                self.diag_log(format!(
+                    "WARNING: setting mismatch: unknown key={key}"));
+                return;
+            }
         }
         // Record for the once-per-flush settings line. Values
         // are toggles/numbers/enums only — no paths or titles.
@@ -3692,7 +3697,10 @@ impl Host {
     }
 
     fn settings_action(&mut self, v: &Value) {
-        match v["name"].as_str().unwrap_or("") {
+        let action_name = v["name"].as_str().unwrap_or("").to_string();
+        let status_before = self.status.clone();
+        let mut known = true;
+        match action_name.as_str() {
             "openDiagnostics" => {
                 let path = model::config_dir().join("diagnostics.log");
                 if !path.exists() {
@@ -3974,7 +3982,18 @@ impl Host {
                     }
                 }
             }
-            _ => {}
+            _ => known = false,
+        }
+        // Button outcome: known/unknown plus the status the
+        // action left behind (sanitized by diag_write, status
+        // strings carry no paths by construction).
+        if known {
+            self.diag_log(format!(
+                "action result: {action_name} ok status_changed={} status={:?}",
+                self.status != status_before, self.status));
+        } else {
+            self.diag_log(format!(
+                "WARNING: action mismatch: unknown action={action_name}"));
         }
     }
 

@@ -1051,6 +1051,39 @@ String sanitizeDiagLine(String line) {
   return s;
 }
 
+/// Navigation/action outcome logging throttle: an identical
+/// line inside the window is suppressed (double-tap, capture
+/// sweep), a different line always logs. Pure for tests.
+bool shouldLogNavAction({
+  required String lastKey,
+  required int lastMs,
+  required String key,
+  required int nowMs,
+  int windowMs = 1000,
+}) {
+  if (key != lastKey) return true;
+  return nowMs - lastMs >= windowMs;
+}
+
+/// Warning when a selected tab has no matching content page
+/// (or is out of range) — the tab/content mismatch that would
+/// otherwise show Welcome under another label silently.
+String? navMismatchWarning({
+  required int selectedIndex,
+  required List<String> tabTitles,
+  required List<String> contentTitles,
+}) {
+  if (selectedIndex < 0 || selectedIndex >= tabTitles.length) {
+    return 'nav mismatch: selected tab $selectedIndex '
+        'outside 0..${tabTitles.length - 1}';
+  }
+  final title = tabTitles[selectedIndex];
+  if (!contentTitles.contains(title)) {
+    return 'nav mismatch: tab "$title" has no content page';
+  }
+  return null;
+}
+
 // "Send log" (Settings > About): a prefilled GitHub issue draft
 // opened in the browser. The app uploads nothing and holds no
 // token — the user reviews the draft and submits it themselves.
@@ -4815,6 +4848,8 @@ class _SettingsPageState extends State<SettingsPage>
   bool _updateSawBusy = false;
   String _updateTerminalAtPress = '';
   Timer? _updatePressTimer;
+  String _lastNavLogKey = '';
+  int _lastNavLogMs = 0;
 
   @override
   void initState() {
@@ -4853,7 +4888,15 @@ class _SettingsPageState extends State<SettingsPage>
     if (!_tabRestored && widget.state != null) {
       _tabRestored = true;
       final tab = asInt(_state['restoreTab'], 0);
-      if (tab > 0 && tab < kSettingsTabs.length) _tab = tab;
+      if (tab > 0 && tab < kSettingsTabs.length) {
+        _tab = tab;
+        _navActionLog('nav:${kSettingsTabs[tab].title}',
+            'nav enter: ${kSettingsTabs[tab].title} (source=restore)');
+      } else if (tab != 0) {
+        diagLog('${DateTime.now().toIso8601String()} WARNING: '
+            'nav mismatch: restore tab $tab outside '
+            '0..${kSettingsTabs.length - 1}');
+      }
     }
   }
   final GlobalKey _shotKey = GlobalKey();
@@ -4888,11 +4931,68 @@ class _SettingsPageState extends State<SettingsPage>
   double _cfgDouble(String key, double fallback) =>
       asDouble(_config[key], fallback);
 
-  void _set(String key, Object? value) => widget.host.send(
-        <String, dynamic>{'type': 'set', 'key': key, 'value': value},
-      );
+  void _set(String key, Object? value) {
+    // Key only, never the value: values can be paths/titles.
+    _navActionLog('set:$key',
+        'setting hit: $key (screen=${kSettingsTabs[_tab].title})');
+    widget.host.send(
+      <String, dynamic>{'type': 'set', 'key': key, 'value': value},
+    );
+  }
+
+  // Screen enter / button hit logging, throttled and sanitized
+  // (diagLog redacts user paths and IPs).
+  void _navActionLog(String key, String line) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!shouldLogNavAction(
+        lastKey: _lastNavLogKey,
+        lastMs: _lastNavLogMs,
+        key: key,
+        nowMs: nowMs)) {
+      return;
+    }
+    _lastNavLogKey = key;
+    _lastNavLogMs = nowMs;
+    diagLog('${DateTime.now().toIso8601String()} $line');
+  }
+
+  void _selectTab(int index, String source) {
+    final warning = navMismatchWarning(
+      selectedIndex: index,
+      tabTitles: kSettingsTabs.map((t) => t.title).toList(),
+      contentTitles: const <String>[
+        'Personalization', 'Folder Portals', 'Peek', 'Hide',
+        'Rollup', 'Tabs', 'Pages', 'Rules', 'Layout', 'About',
+        'Welcome',
+      ],
+    );
+    if (warning != null) {
+      diagLog('${DateTime.now().toIso8601String()} WARNING: '
+          '$warning (source=$source)');
+      return;
+    }
+    final from = kSettingsTabs[_tab].title;
+    final to = kSettingsTabs[index].title;
+    _navActionLog(
+        'nav:$to', 'nav enter: $from -> $to (source=$source)');
+    setState(() => _tab = index);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _tab != index) {
+        diagLog('${DateTime.now().toIso8601String()} WARNING: '
+            'nav mismatch: selected $to but '
+            '${kSettingsTabs[_tab].title} is showing '
+            '(source=$source)');
+      }
+    });
+  }
 
   void _action(String name, [Map<String, dynamic>? extra]) {
+    // Name and extra keys only: values can carry paths/URLs.
+    _navActionLog(
+        'action:$name',
+        'button hit: $name '
+        '(screen=${kSettingsTabs[_tab].title}'
+        '${extra == null || extra.isEmpty ? '' : ', keys=${extra.keys.join(',')}'})');
     widget.host.send(<String, dynamic>{
       'type': 'action',
       'name': name,
@@ -5033,7 +5133,7 @@ class _SettingsPageState extends State<SettingsPage>
     var saved = 0;
     for (var i = 0; i < kSettingsTabs.length; i++) {
       if (!mounted) return;
-      setState(() => _tab = i);
+      _selectTab(i, 'capture-all');
       await WidgetsBinding.instance.endOfFrame;
       // Let the section lay out and paint before capturing.
       await Future<void>.delayed(const Duration(milliseconds: 150));
@@ -5183,7 +5283,14 @@ class _SettingsPageState extends State<SettingsPage>
       {IconData? icon, bool enabled = true}) {
     return FilledButton.icon(
       style: FilledButton.styleFrom(backgroundColor: kAccent),
-      onPressed: enabled ? onPressed : null,
+      onPressed: enabled
+          ? () {
+              _navActionLog('button:$label',
+                  'button hit: $label '
+                  '(screen=${kSettingsTabs[_tab].title})');
+              onPressed();
+            }
+          : null,
       icon: icon == null ? const SizedBox.shrink() : Icon(icon, size: 16),
       label: Text(label),
     );
@@ -5196,7 +5303,14 @@ class _SettingsPageState extends State<SettingsPage>
         foregroundColor: _text,
         side: BorderSide(color: _border),
       ),
-      onPressed: enabled ? onPressed : null,
+      onPressed: enabled
+          ? () {
+              _navActionLog('button:$label',
+                  'button hit: $label '
+                  '(screen=${kSettingsTabs[_tab].title})');
+              onPressed();
+            }
+          : null,
       icon: icon == null ? const SizedBox.shrink() : Icon(icon, size: 16),
       label: Text(label),
     );
@@ -6196,7 +6310,7 @@ class _SettingsPageState extends State<SettingsPage>
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 2),
                   child: InkWell(
-                    onTap: () => setState(() => _tab = i),
+                    onTap: () => _selectTab(i, 'sidebar'),
                     borderRadius: BorderRadius.circular(8),
                     child: Container(
                       height: 34,
