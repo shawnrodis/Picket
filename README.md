@@ -69,7 +69,13 @@ Free and open source (GPL-3.0).
   logged as unknown), a manual check during an in-flight
   check logs that it joined it instead of queueing a second
   request, and a draft/prerelease answer is refused outright.
-  No behavior or UI change.
+  Check for updates, Reinstall / patch, and Update now now
+  lock (disabled, with progress) from the first press or the
+  start of an automatic check/download until a terminal state
+  — up to date, failed, timed out, or restarting to install —
+  so a double-click cannot retrigger them; a staged/deferred
+  update keeps Check/Reinstall locked while Restart now stays
+  available, and the unlock reason is shown and logged.
 
 - **Patched 2026-12-27 (v1.3.0):** icons no longer all
   re-extract every ten minutes. A cached icon now carries the

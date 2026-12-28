@@ -474,4 +474,62 @@ void sendLogTests() {
     expect(copied.length, lessThan(24500));
     expect(diagnosticsCopyText(''), '');
   });
+
+  testWidgets('updater buttons lock while busy and on press',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1000, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Map<String, dynamic> state(bool busy) => <String, dynamic>{
+          'type': 'state',
+          'config': <String, dynamic>{
+            'fences': <dynamic>[], 'rules': <dynamic>[],
+            'opacity': 0.55, 'tint': <int>[10, 10, 14],
+            'titlebar_tint': <int>[5, 5, 8], 'icon_size': 40,
+            'corner_radius': 10, 'light_theme': false,
+            'hidden': false, 'page': 0,
+          },
+          'status': busy ? 'Checking...' : '',
+          'version': '1.3.0', 'firstLaunch': false,
+          'hasBackup': false, 'backups': <dynamic>[],
+          'update': null, 'updateBusy': busy,
+          'updateNowBusy': busy,
+          'updateProgress': busy ? 'Checking for updates...' : '',
+          'updateTerminal': busy ? '' : 'up to date',
+          'configDir': r'C:\Users\test\AppData\Roaming\Picket',
+        };
+    final host = Host();
+    host.state.value = state(true);
+    await tester.pumpWidget(PicketRoot(mode: 'settings', host: host));
+    await tester.pump();
+    await tester.tap(find.text('About'));
+    await tester.pump();
+    // Host-busy: both updater buttons disabled, progress shown.
+    for (final label in ['Check for updates', 'Reinstall / patch']) {
+      final button = tester.widget<OutlinedButton>(find.ancestor(
+          of: find.text(label), matching: find.byType(OutlinedButton)));
+      expect(button.onPressed, isNull, reason: label);
+    }
+    expect(find.text('Checking for updates...'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsWidgets);
+
+    // Unlocked with a terminal reason, then a press locks in
+    // the same frame and a double-click sends only once.
+    host.state.value = state(false);
+    await tester.pump();
+    expect(find.text('Updater: up to date'), findsOneWidget);
+    await tester.tap(find.text('Check for updates'));
+    await tester.pump();
+    await tester.tap(find.text('Working…'), warnIfMissed: false);
+    await tester.pump();
+    final sent = host.sentWithoutSocket
+        .where((Json e) =>
+            e['type'] == 'action' && e['name'] == 'checkUpdate')
+        .length;
+    expect(sent, 1);
+    final reinstall = tester.widget<OutlinedButton>(find.ancestor(
+        of: find.text('Reinstall / patch'),
+        matching: find.byType(OutlinedButton)));
+    expect(reinstall.onPressed, isNull);
+  });
 }

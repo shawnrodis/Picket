@@ -4808,6 +4808,13 @@ class _SettingsPageState extends State<SettingsPage>
     with WidgetsBindingObserver {
   int _tab = 0;
   bool _tabRestored = false;
+  // Optimistic updater-button lock: set in the same frame as
+  // the press, cleared when the host reports a terminal state
+  // (or, if the host never reports busy, after a timeout).
+  String _updatePressed = '';
+  bool _updateSawBusy = false;
+  String _updateTerminalAtPress = '';
+  Timer? _updatePressTimer;
 
   @override
   void initState() {
@@ -4830,6 +4837,19 @@ class _SettingsPageState extends State<SettingsPage>
   @override
   void didUpdateWidget(SettingsPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_updatePressed.isNotEmpty) {
+      final busy = asBool(_state['updateBusy'], false) ||
+          asBool(_state['updateNowBusy'], false);
+      final terminal = asString(_state['updateTerminal']);
+      if (busy) _updateSawBusy = true;
+      if ((_updateSawBusy && !busy) ||
+          (terminal.isNotEmpty &&
+              terminal != _updateTerminalAtPress)) {
+        _updatePressed = '';
+        _updateSawBusy = false;
+        _updatePressTimer?.cancel();
+      }
+    }
     if (!_tabRestored && widget.state != null) {
       _tabRestored = true;
       final tab = asInt(_state['restoreTab'], 0);
@@ -4880,6 +4900,38 @@ class _SettingsPageState extends State<SettingsPage>
     });
   }
 
+  bool get _updaterLocked =>
+      _updatePressed.isNotEmpty ||
+      asBool(_state['updateBusy'], false);
+  bool get _updateNowLocked =>
+      _updatePressed.isNotEmpty ||
+      asBool(_state['updateNowBusy'], false);
+  String get _updaterProgress {
+    final host = asString(_state['updateProgress']);
+    if (host.isNotEmpty) return host;
+    return _updatePressed.isNotEmpty ? 'Working…' : '';
+  }
+
+  // Lock first, then send: the buttons disable in this frame,
+  // so a double-click cannot send the action twice. The host
+  // dedupes too, in case a press was already in flight.
+  void _updaterAction(String name) {
+    if (_updaterLocked && name != 'updateNow') return;
+    if (name == 'updateNow' && _updateNowLocked) return;
+    setState(() {
+      _updatePressed = name;
+      _updateSawBusy = false;
+      _updateTerminalAtPress = asString(_state['updateTerminal']);
+    });
+    _updatePressTimer?.cancel();
+    _updatePressTimer = Timer(const Duration(seconds: 45), () {
+      if (mounted && !_updateSawBusy) {
+        setState(() => _updatePressed = '');
+      }
+    });
+    _action(name);
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -4887,6 +4939,7 @@ class _SettingsPageState extends State<SettingsPage>
     _groupTitle.dispose();
     _ruleName.dispose();
     _ruleFence.dispose();
+    _updatePressTimer?.cancel();
     super.dispose();
   }
 
@@ -5127,22 +5180,23 @@ class _SettingsPageState extends State<SettingsPage>
   }
 
   Widget _primaryButton(String label, VoidCallback onPressed,
-      {IconData? icon}) {
+      {IconData? icon, bool enabled = true}) {
     return FilledButton.icon(
       style: FilledButton.styleFrom(backgroundColor: kAccent),
-      onPressed: onPressed,
+      onPressed: enabled ? onPressed : null,
       icon: icon == null ? const SizedBox.shrink() : Icon(icon, size: 16),
       label: Text(label),
     );
   }
 
-  Widget _button(String label, VoidCallback onPressed, {IconData? icon}) {
+  Widget _button(String label, VoidCallback onPressed,
+      {IconData? icon, bool enabled = true}) {
     return OutlinedButton.icon(
       style: OutlinedButton.styleFrom(
         foregroundColor: _text,
         side: BorderSide(color: _border),
       ),
-      onPressed: onPressed,
+      onPressed: enabled ? onPressed : null,
       icon: icon == null ? const SizedBox.shrink() : Icon(icon, size: 16),
       label: Text(label),
     );
@@ -5907,10 +5961,20 @@ class _SettingsPageState extends State<SettingsPage>
           spacing: 10,
           runSpacing: 8,
           children: <Widget>[
-            _button('Check for updates', () => _action('checkUpdate'),
-                icon: Icons.system_update_outlined),
-            _button('Reinstall / patch', () => _action('reinstall'),
-                icon: Icons.build_outlined),
+            _button(
+                _updaterLocked && _updatePressed == 'checkUpdate'
+                    ? 'Working…'
+                    : 'Check for updates',
+                () => _updaterAction('checkUpdate'),
+                icon: Icons.system_update_outlined,
+                enabled: !_updaterLocked),
+            _button(
+                _updaterLocked && _updatePressed == 'reinstall'
+                    ? 'Working…'
+                    : 'Reinstall / patch',
+                () => _updaterAction('reinstall'),
+                icon: Icons.build_outlined,
+                enabled: !_updaterLocked),
             _button('Capture all sections',
                 () => unawaited(_screenshotAll()),
                 icon: Icons.photo_library_outlined),
@@ -5925,6 +5989,27 @@ class _SettingsPageState extends State<SettingsPage>
                 icon: Icons.outgoing_mail),
           ],
         ),
+        if (_updaterLocked) ...<Widget>[
+          const SizedBox(height: 10),
+          Row(children: <Widget>[
+            const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2)),
+            const SizedBox(width: 8),
+            Expanded(
+                child: Text(_updaterProgress,
+                    style: TextStyle(fontSize: 12.5, color: _muted))),
+          ]),
+          const SizedBox(height: 4),
+          const LinearProgressIndicator(),
+        ] else if (asString(_state['updateTerminal']).isNotEmpty) ...<Widget>[
+          const SizedBox(height: 8),
+          Text(
+            'Updater: ${asString(_state['updateTerminal'])}',
+            style: TextStyle(fontSize: 12.5, color: _muted),
+          ),
+        ],
         const SizedBox(height: 8),
         Text(
           'Send log opens a prefilled GitHub issue with the newest '
@@ -6010,7 +6095,7 @@ class _SettingsPageState extends State<SettingsPage>
     // to the status line below the fold at the page bottom.
     // Show progress/failure in the banner itself.
     final status = asString(_state['status']);
-    final busy = asBool(update['busy'], false);
+    final busy = _updaterLocked || asBool(update['busy'], false);
     final showStatus = status.isNotEmpty &&
         (busy ||
             status.contains('failed') ||
@@ -6055,13 +6140,21 @@ class _SettingsPageState extends State<SettingsPage>
           ),
           // Fallback only: install is automatic by default.
           // Pressing acts now (bypasses the fullscreen deferral).
+          if (_updateNowLocked) ...<Widget>[
+            const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2)),
+            const SizedBox(width: 8),
+          ],
           _primaryButton(
-            phase == 'downloading'
+            _updateNowLocked
                 ? 'Working…'
                 : (phase == 'staged' || phase == 'deferred'
                     ? 'Restart now'
                     : 'Update now'),
-            phase == 'downloading' ? () {} : () => _action('updateNow'),
+            () => _updaterAction('updateNow'),
+            enabled: !_updateNowLocked,
           ),
         ],
       ),

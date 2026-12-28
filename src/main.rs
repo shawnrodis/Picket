@@ -420,6 +420,41 @@ pub fn rotate_diag_log_at(path: &std::path::Path, max_bytes: u64) {
     }
 }
 
+/// Updater-button lock state, pure for tests. Check/Reinstall
+/// lock from the first press (or the start of an automatic
+/// check/download) until a terminal state; a staged/deferred
+/// update is not terminal, so they stay locked, while Restart
+/// now stays available as the force path. Update now locks
+/// while checking/downloading so a double-click cannot
+/// retrigger it.
+#[derive(Debug, PartialEq)]
+struct UpdaterLock {
+    buttons_locked: bool,
+    update_now_locked: bool,
+    phase: &'static str,
+    progress: &'static str,
+}
+
+fn updater_lock(checking: bool, pending: bool, downloading: bool,
+                staged: bool, deferred: bool) -> UpdaterLock {
+    if downloading {
+        UpdaterLock { buttons_locked: true, update_now_locked: true,
+            phase: "downloading", progress: "Downloading update..." }
+    } else if checking || pending {
+        UpdaterLock { buttons_locked: true, update_now_locked: true,
+            phase: "checking", progress: "Checking for updates..." }
+    } else if staged {
+        UpdaterLock { buttons_locked: true, update_now_locked: false,
+            phase: if deferred { "deferred" } else { "staged" },
+            progress: if deferred {
+                "Update ready - waiting for a quiet moment"
+            } else { "Update ready - restarting when idle" } }
+    } else {
+        UpdaterLock { buttons_locked: false, update_now_locked: false,
+            phase: "idle", progress: "" }
+    }
+}
+
 struct Host {
     cfg: Config,
     desktop_items: Vec<PathBuf>,
@@ -450,6 +485,8 @@ struct Host {
     next_update_check: Instant,
     /// Last deferral reason logged, so a long game logs once.
     defer_logged: Option<&'static str>,
+    /// Terminal reason the updater buttons last unlocked.
+    update_terminal: String,
     /// Earliest retry after a failed helper launch.
     restart_retry_after: Instant,
     last_tick_at: Instant,
@@ -1115,6 +1152,7 @@ fn main() {
         next_update_check: Instant::now()
             + Duration::from_secs(updater::CHECK_INTERVAL_SECS),
         defer_logged: None,
+        update_terminal: String::new(),
         restart_retry_after: Instant::now(),
         last_tick_at: Instant::now(),
         last_heartbeat: Instant::now(),
@@ -1372,13 +1410,31 @@ impl Host {
             self.counters.line()));
     }
 
+    fn updater_lock(&self) -> UpdaterLock {
+        updater_lock(self.update_rx.is_some(),
+            self.pending_install.is_some(),
+            self.download_rx.is_some(), self.staged.is_some(),
+            self.defer_logged.is_some())
+    }
+
+    fn unlock_updater(&mut self, reason: &str) {
+        self.update_terminal = reason.to_string();
+        self.diag_log(format!(
+            "updater buttons unlocked reason={reason}"));
+        self.state_dirty = true;
+    }
+
     /// Start an update check unless one is already in flight
     /// (that result is fresh enough to chain onto). Triggers:
     /// launch (fresh opening), periodic (every few minutes while running,
     /// the already-open-apps case), wake, unlock, settings,
     /// manual. Install never waits for a press.
     fn start_update_check(&mut self, trigger: &'static str) {
-        if self.update_rx.is_none() {
+        if self.download_rx.is_some() || self.staged.is_some() {
+            self.diag_log(format!(
+                "update check deduped trigger={trigger} phase={}",
+                self.updater_lock().phase));
+        } else if self.update_rx.is_none() {
             self.last_update_check = Instant::now();
             self.update_trigger = trigger;
             self.update_rx = Some(updater::check_async());
@@ -1432,7 +1488,11 @@ impl Host {
     /// hand-forced reinstall) build, unless it is already
     /// downloading or already staged.
     fn start_download(&mut self, info: updater::UpdateInfo, force: bool) {
-        if self.download_rx.is_some() { return; }
+        if self.download_rx.is_some() {
+            self.diag_log(
+                "update download deduped: download in progress".into());
+            return;
+        }
         if self.staged.as_ref()
             .map(|st| st.fingerprint == info.fingerprint && !force)
             .unwrap_or(false) {
@@ -1443,6 +1503,7 @@ impl Host {
              fingerprint={} (background, no press needed)",
             info.tag, info.size,
             updater::fingerprint_short(&info.fingerprint)));
+        self.update_terminal.clear();
         self.status = format!("Downloading update {}...", info.tag);
         self.state_dirty = true;
         self.download_force = force;
@@ -1512,6 +1573,8 @@ impl Host {
                 updater::update_log(format!(
                     "update restart launch FAILED tag={}: {e}; \
                      retrying in 300s, staged update kept", staged.tag));
+                self.update_terminal = format!(
+                    "restart launch failed: {e}; staged update kept");
                 self.status = format!("Update restart failed: {e}");
                 self.state_dirty = true;
                 self.restart_retry_after =
@@ -1598,6 +1661,17 @@ impl Host {
                             } else if manual {
                                 self.status = "You're up to date.".into();
                             }
+                            if downgrade {
+                                self.unlock_updater(
+                                    "latest release is older, no downgrade");
+                            } else if info.suppressed_rollback
+                                && pending != Some(true) {
+                                self.unlock_updater(
+                                    "rolled-back build suppressed");
+                            } else if !info.offer
+                                && pending != Some(true) {
+                                self.unlock_updater("up to date");
+                            }
                             self.update = Some(info);
                         }
                         updater::CheckOutcome::Failed {
@@ -1621,6 +1695,8 @@ impl Host {
                                     .unwrap_or_else(|| "unknown".into()),
                                 updater::last_success_epoch(),
                                 delay.as_secs()));
+                            self.unlock_updater(
+                                "check failed, will retry automatically");
                             if manual {
                                 self.status =
                                     "Update check failed - will retry \
@@ -1648,6 +1724,8 @@ impl Host {
                              failures={} retry_in={}s",
                             self.update_trigger, self.update_failures,
                             delay.as_secs()));
+                        self.unlock_updater(
+                            "check timed out, will retry automatically");
                         if self.status.starts_with("Checking") {
                             self.status = "Update check timed out - \
                                 will retry automatically.".into();
@@ -1657,6 +1735,9 @@ impl Host {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_rx = None;
+                    self.pending_install = None;
+                    self.pending_since = None;
+                    self.unlock_updater("check worker disconnected");
                 }
             }
         }
@@ -1695,6 +1776,8 @@ impl Host {
                         "update download FAILED reason={e} failures={} \
                          retry_in={}s (next check re-downloads)",
                         self.update_failures, delay.as_secs()));
+                    self.unlock_updater(
+                        "download failed, will retry automatically");
                     self.status =
                         "Update download failed - will retry \
                          automatically.".into();
@@ -1702,6 +1785,7 @@ impl Host {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.download_rx = None;
+                    self.unlock_updater("download worker disconnected");
                 }
             }
         }
@@ -2929,10 +3013,16 @@ impl Host {
                 (has, names)
             }
         };
+        let lock = self.updater_lock();
         json!({
             "type": "state",
             "config": serde_json::to_value(&self.cfg).unwrap_or(Value::Null),
             "status": self.status,
+            "updateBusy": lock.buttons_locked,
+            "updateNowBusy": lock.update_now_locked,
+            "updatePhase": lock.phase,
+            "updateProgress": lock.progress,
+            "updateTerminal": self.update_terminal,
             "version": updater::VERSION,
             "firstLaunch": self.first_launch,
             "hasBackup": has_backup,
@@ -2954,10 +3044,7 @@ impl Host {
                         "downloading"
                     } else if u.offer { "available" }
                     else { "none" },
-                "busy": self.pending_install.is_some()
-                    || self.download_rx.is_some()
-                    || self.status.starts_with("Checking")
-                    || self.status.starts_with("Downloading"),
+                "busy": lock.buttons_locked,
             })),
             "fleet": {
                 "status": updater::status_line(),
@@ -3749,9 +3836,17 @@ impl Host {
                 self.status = "Rules applied.".into();
             }
             "checkUpdate" => {
-                // Manual fallback; automatic checks run anyway.
-                self.start_update_check("manual");
-                self.status = "Checking...".into();
+                if self.updater_lock().buttons_locked {
+                    self.diag_log(format!(
+                        "checkUpdate deduped phase={}",
+                        self.updater_lock().phase));
+                    self.status = self.updater_lock().progress.into();
+                } else {
+                    self.update_terminal.clear();
+                    self.start_update_check("manual");
+                    self.status = "Checking...".into();
+                }
+                self.state_dirty = true;
             }
             // Banner "Update now" fallback: never required (the
             // automatic path downloads, stages, and restarts on
@@ -3765,10 +3860,12 @@ impl Host {
                     self.update.as_ref().map(|u| u.offer).unwrap_or(false)));
                 if self.staged.is_some() {
                     self.attempt_staged_restart(true);
-                } else if self.download_rx.is_some() {
-                    self.status =
-                        "Downloading update - it will restart \
-                         itself when ready.".into();
+                } else if self.updater_lock().update_now_locked {
+                    self.diag_log(format!(
+                        "updateNow deduped phase={}",
+                        self.updater_lock().phase));
+                    self.status = self.updater_lock().progress.into();
+                    self.state_dirty = true;
                 } else {
                     match self.update.clone() {
                         Some(info) if info.offer
@@ -3787,11 +3884,20 @@ impl Host {
                 }
             }
             "reinstall" => {
-                self.diag_log("reinstall clicked".into());
-                self.pending_install = Some(true);
-                self.pending_since = Some(Instant::now());
-                self.start_update_check("manual");
-                self.status = "Checking for latest build...".into();
+                if self.updater_lock().buttons_locked {
+                    self.diag_log(format!(
+                        "reinstall deduped phase={}",
+                        self.updater_lock().phase));
+                    self.status = self.updater_lock().progress.into();
+                } else {
+                    self.diag_log("reinstall clicked".into());
+                    self.update_terminal.clear();
+                    self.pending_install = Some(true);
+                    self.pending_since = Some(Instant::now());
+                    self.start_update_check("manual");
+                    self.status = "Checking for latest build...".into();
+                }
+                self.state_dirty = true;
             }
             "peek" => self.peek_until = Some(Instant::now() + Duration::from_secs(3)),
             "toggleHidden" => {
@@ -4146,6 +4252,30 @@ fn parse_screen_key(key: &str) -> Option<(f32, f32, f32)> {
     };
     let (w, h) = res.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?, dpi))
+}
+
+#[cfg(test)]
+mod updater_lock_tests {
+    use super::updater_lock;
+
+    #[test]
+    fn updater_buttons_lock_until_terminal() {
+        let idle = updater_lock(false, false, false, false, false);
+        assert!(!idle.buttons_locked && !idle.update_now_locked);
+        for lock in [
+            updater_lock(true, false, false, false, false),
+            updater_lock(false, true, false, false, false),
+            updater_lock(false, false, true, false, false),
+        ] {
+            assert!(lock.buttons_locked && lock.update_now_locked);
+            assert!(!lock.progress.is_empty());
+        }
+        for deferred in [false, true] {
+            let lock = updater_lock(false, false, false, true, deferred);
+            assert!(lock.buttons_locked);
+            assert!(!lock.update_now_locked);
+        }
+    }
 }
 
 #[cfg(test)]
