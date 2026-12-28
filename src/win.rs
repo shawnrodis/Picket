@@ -2,6 +2,20 @@
 //! logic builds and tests anywhere.
 use std::path::Path;
 
+/// Is this process running elevated (admin token)? None when
+/// the probe itself fails — the startup line says "unknown"
+/// rather than guessing.
+pub fn is_elevated() -> Option<bool> {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "shell32")]
+        extern "system" { fn IsUserAnAdmin() -> i32; }
+        return Some(IsUserAnAdmin() != 0);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 pub fn open_path(p: &Path, trigger: &str) {
     crate::spawnlog::log_spawn(None, &p.to_string_lossy(), &[],
         "ShellExecuteW verb=open SW_SHOWNORMAL", trigger, false);

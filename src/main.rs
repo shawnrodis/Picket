@@ -250,17 +250,64 @@ enum MenuKind {
 
 static DIAG_ON: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
-fn diag_write(enabled: bool, line: String) {
-    DIAG_ON.store(enabled, std::sync::atomic::Ordering::Relaxed);
-    if !enabled { return; }
+
+/// Repeat throttle for identical diagnostic lines: the same
+/// line inside 60s is counted, not re-written, and the count
+/// is flushed ahead of the next different line. Pure decision
+/// so it can be tested without the clock or the file.
+#[derive(Default)]
+struct RepeatThrottle {
+    last: String,
+    suppressed: u64,
+}
+impl RepeatThrottle {
+    /// Returns (write_this_line, suppressed_to_flush_first).
+    fn decide(&mut self, line: &str, within_window: bool)
+        -> (bool, u64) {
+        if within_window && line == self.last {
+            self.suppressed += 1;
+            return (false, 0);
+        }
+        let flush = self.suppressed;
+        self.suppressed = 0;
+        self.last = line.to_string();
+        (true, flush)
+    }
+}
+
+fn write_diag_line(line: &str) {
     use std::io::Write;
     let path = model::config_dir().join("diagnostics.log");
     rotate_diag_log(&path);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true).append(true).open(path) {
         let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f");
-        let _ = writeln!(f, "{ts} host {}", crash::sanitize(&line));
+        let _ = writeln!(f, "{ts} host {}", crash::sanitize(line));
     }
+}
+
+fn diag_write(enabled: bool, line: String) {
+    DIAG_ON.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if !enabled { return; }
+    static THROTTLE: std::sync::Mutex<
+        Option<(RepeatThrottle, Instant)>> =
+        std::sync::Mutex::new(None);
+    let (write, flush) = {
+        let mut g = THROTTLE.lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (state, at) = g.get_or_insert_with(
+            || (RepeatThrottle::default(), Instant::now()));
+        let within = at.elapsed() < Duration::from_secs(60);
+        let out = state.decide(&line, within);
+        if out.0 { *at = Instant::now(); }
+        out
+    };
+    if flush > 0 {
+        write_diag_line(&format!(
+            "diagnostics repeat throttle: {flush} identical \
+             line(s) suppressed in the last minute"));
+    }
+    if write { write_diag_line(&line); }
 }
 
 /// OS name + version/build for the startup line (bare
@@ -349,17 +396,27 @@ fn log_gpu_async(enabled: bool) {
     });
 }
 
-/// Keep diagnostics.log shareable: past 1 MB, roll to
-/// diagnostics.log.old (one generation). Checked every 64
-/// writes so the hot path stays a counter bump.
+/// Hard bound for diagnostics.log: 1 MiB, one backup.
+pub const DIAG_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Keep diagnostics.log bounded: at 1 MiB, roll to
+/// diagnostics.log.old (one generation). The old backup is
+/// deleted first — a plain rename over an existing backup
+/// fails on Windows, which left the log growing unbounded
+/// after the first rotation. Checked on every write (one
+/// stat next to the open/write that follows anyway), so no
+/// writer — host, updater, or helper — can outgrow the bound
+/// by more than its own line.
 pub fn rotate_diag_log(path: &std::path::Path) {
-    static WRITES: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 64 != 0 {
-        return;
-    }
-    if std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::rename(path, path.with_extension("log.old"));
+    rotate_diag_log_at(path, DIAG_MAX_BYTES);
+}
+
+pub fn rotate_diag_log_at(path: &std::path::Path, max_bytes: u64) {
+    if std::fs::metadata(path)
+        .map(|m| m.len() >= max_bytes).unwrap_or(false) {
+        let backup = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(path, &backup);
     }
 }
 
@@ -396,6 +453,7 @@ struct Host {
     /// Earliest retry after a failed helper launch.
     restart_retry_after: Instant,
     last_tick_at: Instant,
+    last_heartbeat: Instant,
     started_at: Instant,
     /// New build must stay up 20s to prove healthy; repeated
     /// early deaths roll back to the previous version.
@@ -1059,6 +1117,7 @@ fn main() {
         defer_logged: None,
         restart_retry_after: Instant::now(),
         last_tick_at: Instant::now(),
+        last_heartbeat: Instant::now(),
         started_at: Instant::now(),
         health_pending: matches!(health,
             updater::HealthAction::Pending { .. }),
@@ -1140,14 +1199,17 @@ fn main() {
         host.cfg.server_mode));
     host.diag_log(format!(
         "session start: Picket {} build={} os={} os_version=\"{}\" \
-         arch={} pid={} command={command} \
+         arch={} elevated={} pid={} command={command} \
          tray_boot={tray_boot} first_launch={first_launch} fences={} \
          widgets={} rules={} page={} hidden={} ui_scale={:.3} \
          dpi_scale={:.3} monitors={} \
          diagnostics={} homestead_widgets={} desktop_items={}",
         updater::VERSION, crash::BUILD_STAMP,
         std::env::consts::OS, os_version_string(),
-        std::env::consts::ARCH, std::process::id(),
+        std::env::consts::ARCH,
+        win::is_elevated().map(|b| b.to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        std::process::id(),
         host.cfg.fences.len(),
         host.cfg.fences.iter().filter(|f| f.widget).count(),
         host.cfg.rules.len(), host.cfg.page, host.cfg.hidden,
@@ -1189,10 +1251,16 @@ impl Host {
         // Kill AND wait: an update helper installs as soon as
         // this process exits, and a lingering window process
         // would lock window\ files under the installer.
-        for (_, mut c) in self.children.drain() {
+        let mut exit_lines = Vec::new();
+        for (key, mut c) in self.children.drain() {
+            let pid = c.proc.id();
             let _ = c.proc.kill();
-            let _ = c.proc.wait();
+            let code = c.proc.wait().ok().and_then(|s| s.code());
+            exit_lines.push(format!(
+                "window exit {key} pid={pid} context=shutdown \
+                 exit_code={code:?}"));
         }
+        for line in exit_lines { self.diag_log(line); }
         win::set_desktop_icons_visible(true);
         self.flush_config("quit");
     }
@@ -1314,6 +1382,17 @@ impl Host {
             self.last_update_check = Instant::now();
             self.update_trigger = trigger;
             self.update_rx = Some(updater::check_async());
+        } else {
+            // Manual refresh while a check is in flight joins
+            // that check (its result is the freshest possible)
+            // instead of queueing a second GitHub request.
+            self.diag_log(format!(
+                "update check deduped trigger={trigger} \
+                 in_flight_trigger={} catalog_age_s={}",
+                self.update_trigger,
+                updater::catalog_age_secs()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".into())));
         }
     }
 
@@ -1475,13 +1554,18 @@ impl Host {
                             updater::update_log(format!(
                                 "update check trigger={} result={} tag={} \
                                  current=v{} not_modified={not_modified} \
-                                 fingerprint={} next_check_in={}s",
+                                 fingerprint={} catalog_age_s={} \
+                                 last_success_epoch={} next_check_in={}s",
                                 self.update_trigger,
                                 if downgrade { "older-release-refused" }
                                 else if info.offer { "update-offered" }
                                 else { "up-to-date" },
                                 info.tag, updater::VERSION,
                                 updater::fingerprint_short(&info.fingerprint),
+                                updater::catalog_age_secs()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "unknown".into()),
+                                updater::last_success_epoch(),
                                 delay.as_secs()));
                             if downgrade {
                                 if manual {
@@ -1528,9 +1612,15 @@ impl Host {
                             updater::update_log(format!(
                                 "update check trigger={} result=failed \
                                  reason={reason} failures={} \
-                                 retry_in={}s",
+                                 catalog_age_s={} \
+                                 last_success_epoch={} retry_in={}s",
                                 self.update_trigger,
-                                self.update_failures, delay.as_secs()));
+                                self.update_failures,
+                                updater::catalog_age_secs()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "unknown".into()),
+                                updater::last_success_epoch(),
+                                delay.as_secs()));
                             if manual {
                                 self.status =
                                     "Update check failed - will retry \
@@ -1827,6 +1917,25 @@ impl Host {
         // restart behind the lock, pickets restore together on
         // unlock. Nothing special to press on the server.
         self.update_tick();
+        // Hourly heartbeat: a long tray/server session with no
+        // transitions still proves the host loop is alive and
+        // names its state, so a silent stretch in the log is
+        // distinguishable from a wedged process.
+        if self.last_heartbeat.elapsed() >= Duration::from_secs(3600) {
+            self.last_heartbeat = Instant::now();
+            updater::update_log(format!(
+                "heartbeat uptime_s={} hidden={} server_mode={} \
+                 session_idle={} staged={} update_failures={} \
+                 catalog_age_s={} last_success_epoch={} {}",
+                self.startup.elapsed().as_secs(), self.cfg.hidden,
+                self.cfg.server_mode, self.session_idle,
+                self.staged.is_some(), self.update_failures,
+                updater::catalog_age_secs()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                updater::last_success_epoch(),
+                self.counters.line()));
+        }
         if self.session_idle {
             // Deferred startup (launch update check, registry,
             // jump list, backup) must still run behind the
@@ -4037,6 +4146,50 @@ fn parse_screen_key(key: &str) -> Option<(f32, f32, f32)> {
     };
     let (w, h) = res.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?, dpi))
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::{rotate_diag_log_at, RepeatThrottle};
+
+    #[test]
+    fn rotation_deletes_old_backup_first() {
+        let dir = std::env::temp_dir()
+            .join(format!("picket-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("diagnostics.log");
+        let backup = dir.join("diagnostics.log.old");
+        // Under the bound: untouched.
+        std::fs::write(&log, b"small").unwrap();
+        rotate_diag_log_at(&log, 1024);
+        assert!(log.exists() && !backup.exists());
+        // At the bound with a backup already present (the
+        // Windows rename-over-existing failure): backup is
+        // replaced, log starts fresh.
+        std::fs::write(&backup, b"previous generation").unwrap();
+        std::fs::write(&log, vec![b'x'; 1024]).unwrap();
+        rotate_diag_log_at(&log, 1024);
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(&backup).unwrap().len(), 1024);
+        // Second rotation keeps exactly one generation.
+        std::fs::write(&log, vec![b'y'; 2048]).unwrap();
+        rotate_diag_log_at(&log, 1024);
+        assert_eq!(std::fs::read(&backup).unwrap(), vec![b'y'; 2048]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeat_throttle_counts_identical_lines() {
+        let mut t = RepeatThrottle::default();
+        assert_eq!(t.decide("a", true), (true, 0));
+        assert_eq!(t.decide("a", true), (false, 0));
+        assert_eq!(t.decide("a", true), (false, 0));
+        // A different line flushes the suppressed count.
+        assert_eq!(t.decide("b", true), (true, 2));
+        // Same line after the window writes again.
+        assert_eq!(t.decide("b", false), (true, 0));
+    }
 }
 
 #[cfg(test)]

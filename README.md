@@ -54,6 +54,23 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-28 (v1.3.0):** diagnostics.log is now
+  hard-bounded at 1 MiB with one backup (the old backup is
+  deleted before rotating — renaming over it failed on
+  Windows, so the log could grow unbounded after the first
+  rotation), and every writer including the update helper
+  rotates. Identical repeated lines throttle to a count,
+  the session-start line names whether the host is elevated,
+  window processes log their exit code on shutdown, and a
+  long tray/server session logs an hourly heartbeat. Update
+  checks now log the release catalog's age and when it last
+  answered successfully (a failed or rate-limited check no
+  longer erases that, and an unknown rate-limit reset is
+  logged as unknown), a manual check during an in-flight
+  check logs that it joined it instead of queueing a second
+  request, and a draft/prerelease answer is refused outright.
+  No behavior or UI change.
+
 - **Patched 2026-12-27 (v1.3.0):** icons no longer all
   re-extract every ten minutes. A cached icon now carries the
   timestamp and size of the shortcut and of the file its

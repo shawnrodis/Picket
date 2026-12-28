@@ -159,13 +159,43 @@ pub fn now_epoch() -> i64 {
 pub fn write_status(last_result: &str, tag: &str,
                     next_check_in_secs: u64) {
     let _ = std::fs::create_dir_all(crate::model::config_dir());
+    // A failed check must not erase when the catalog last
+    // answered: last_success_epoch only moves on success, so
+    // "how stale is what we know" survives a rate-limit or
+    // offline stretch instead of reading as freshly checked.
+    let prev: Option<serde_json::Value> =
+        serde_json::from_str(&read_marker("update-status.json")).ok();
+    let prev_success = prev.as_ref()
+        .and_then(|v| v["last_success_epoch"].as_i64()).unwrap_or(0);
+    let last_success = if last_result == "check-failed" {
+        prev_success
+    } else {
+        now_epoch()
+    };
     let _ = std::fs::write(marker("update-status.json"),
         serde_json::json!({
             "version": VERSION,
             "last_check_epoch": now_epoch(),
+            "last_success_epoch": last_success,
             "last_result": last_result, "tag": tag,
             "next_check_in_secs": next_check_in_secs,
         }).to_string());
+}
+
+/// When the release catalog last answered successfully
+/// (epoch seconds, 0 = never / unknown).
+pub fn last_success_epoch() -> i64 {
+    serde_json::from_str::<serde_json::Value>(
+        &read_marker("update-status.json")).ok()
+        .and_then(|v| v["last_success_epoch"].as_i64())
+        .unwrap_or(0)
+}
+
+/// Age of the cached release catalog, if one was ever fetched.
+pub fn catalog_age_secs() -> Option<i64> {
+    let fetched = read_cache()?.fetched_epoch;
+    if fetched <= 0 { return None; }
+    Some((now_epoch() - fetched).max(0))
 }
 
 /// Short fingerprint (name@updated digest=prefix) for log
@@ -188,13 +218,15 @@ pub fn status_line() -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
         return format!(
             "fleet status version=v{} build={} fingerprint={} \
-             last_result={} tag={} last_check_epoch={}",
+             last_result={} tag={} last_check_epoch={} \
+             last_success_epoch={}",
             v["version"].as_str().unwrap_or(VERSION),
             crate::crash::BUILD_STAMP,
             fingerprint_short(&read_marker("installed-update.txt")),
             v["last_result"].as_str().unwrap_or("?"),
             v["tag"].as_str().unwrap_or("?"),
-            v["last_check_epoch"].as_i64().unwrap_or(0));
+            v["last_check_epoch"].as_i64().unwrap_or(0),
+            v["last_success_epoch"].as_i64().unwrap_or(0));
     }
     format!("fleet status version=v{VERSION} last_result=never-checked")
 }
@@ -269,6 +301,7 @@ pub fn check_async() -> Receiver<CheckOutcome> {
 }
 
 struct CachedRelease {
+    fetched_epoch: i64,
     etag: String,
     tag: String,
     installer_url: String,
@@ -282,6 +315,7 @@ fn read_cache() -> Option<CachedRelease> {
     let v: serde_json::Value =
         serde_json::from_str(&read_marker("update-check-cache.json")).ok()?;
     Some(CachedRelease {
+        fetched_epoch: v["fetched_epoch"].as_i64().unwrap_or(0),
         etag: v["etag"].as_str()?.to_string(),
         tag: v["tag"].as_str()?.to_string(),
         installer_url: v["installer_url"].as_str()?.to_string(),
@@ -296,6 +330,7 @@ fn write_cache(c: &CachedRelease) {
     let _ = std::fs::create_dir_all(crate::model::config_dir());
     let _ = std::fs::write(marker("update-check-cache.json"),
         serde_json::json!({
+            "fetched_epoch": c.fetched_epoch,
             "etag": c.etag, "tag": c.tag,
             "installer_url": c.installer_url, "size": c.size,
             "fingerprint": c.fingerprint, "digest": c.digest,
@@ -381,17 +416,40 @@ fn check() -> CheckOutcome {
         // GitHub rate limit. Re-evaluate the cached asset so a
         // pending patch offer survives.
         return match cache {
-            Some(c) => CheckOutcome::Info {
-                info: evaluate(&c.tag, c.installer_url, c.size,
-                               c.fingerprint, c.digest, c.changelog),
-                not_modified: true,
-            },
-            None => fail("HTTP 304 without cache".into(), None),
+            Some(c) => {
+                // A 304 is the catalog confirming itself current
+                // just now: refresh its age, keep the ETag.
+                write_cache(&CachedRelease {
+                    fetched_epoch: now_epoch(),
+                    etag: c.etag.clone(), tag: c.tag.clone(),
+                    installer_url: c.installer_url.clone(),
+                    size: c.size, fingerprint: c.fingerprint.clone(),
+                    digest: c.digest.clone(),
+                    changelog: c.changelog.clone(),
+                });
+                CheckOutcome::Info {
+                    info: evaluate(&c.tag, c.installer_url, c.size,
+                                   c.fingerprint, c.digest, c.changelog),
+                    not_modified: true,
+                }
+            }
+            None => fail(
+                "HTTP 304 without cache catalog_state=unknown".into(),
+                None),
         };
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         let ra = retry_after(resp.headers());
-        return fail(format!("GitHub rate limit (HTTP {})", status.as_u16()), ra);
+        // No Retry-After / X-RateLimit-Reset means the reset
+        // time is unknown (and a bare 403 may not be a rate
+        // limit at all): say so instead of implying a known
+        // wait; the failure backoff ladder still applies.
+        return fail(format!(
+            "GitHub HTTP {} catalog_state=unknown \
+             rate_limit_reset={}",
+            status.as_u16(),
+            ra.map(|d| format!("{}s", d.as_secs()))
+                .unwrap_or_else(|| "unknown".into())), ra);
     }
     if !status.is_success() {
         return fail(format!("GitHub HTTP {}", status.as_u16()),
@@ -403,6 +461,14 @@ fn check() -> CheckOutcome {
         Ok(v) => v,
         Err(e) => return fail(format!("bad release JSON: {}", trim_err(&e)), None),
     };
+    if v["draft"].as_bool().unwrap_or(false)
+        || v["prerelease"].as_bool().unwrap_or(false) {
+        // /releases/latest should never return these; if it
+        // ever does, a draft/prerelease is never installed.
+        return fail(format!(
+            "release {} is draft/prerelease, refused",
+            v["tag_name"].as_str().unwrap_or("?")), None);
+    }
     let Some(tag) = v["tag_name"].as_str().map(|s| s.to_string()) else {
         return fail("release has no tag".into(), None);
     };
@@ -426,6 +492,7 @@ fn check() -> CheckOutcome {
     let changelog = changelog_summary(
         v["body"].as_str().unwrap_or_default());
     write_cache(&CachedRelease {
+        fetched_epoch: now_epoch(),
         etag, tag: tag.clone(), installer_url: url.clone(),
         size, fingerprint: fingerprint.clone(), digest: digest.clone(),
         changelog: changelog.clone(),
@@ -912,9 +979,10 @@ pub fn launch_rollback(relaunch_arg: &str) -> Result<(), String> {
 
 fn helper_log(config_dir: &std::path::Path, line: String) {
     use std::io::Write;
+    let path = config_dir.join("diagnostics.log");
+    crate::rotate_diag_log(&path);
     if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true).append(true)
-        .open(config_dir.join("diagnostics.log")) {
+        .create(true).append(true).open(path) {
         let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.6f");
         let _ = writeln!(f, "{ts} host {}", crate::crash::sanitize(&line));
     }
@@ -1224,9 +1292,10 @@ pub fn apply_update_mode() -> bool {
     let log = |line: String| {
         use std::io::Write;
         if let Some(dir) = PathBuf::from(marker).parent() {
+            let path = dir.join("diagnostics.log");
+            crate::rotate_diag_log(&path);
             if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true).append(true)
-                .open(dir.join("diagnostics.log")) {
+                .create(true).append(true).open(path) {
                 let ts = chrono::Local::now()
                     .format("%Y-%m-%dT%H:%M:%S%.6f");
                 let _ = writeln!(f, "{ts} host {}", crate::crash::sanitize(&line));
