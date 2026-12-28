@@ -180,6 +180,7 @@ void main() {
     expect(find.text('Version 1.0.0'), findsOneWidget);
     expect(find.text('Venmo @Shawn-Rodis'), findsOneWidget);
     expect(find.text(r'Cash App $ShawnRodis'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 600));
   });
 
   testWidgets('titlebar tap pins picket open', (WidgetTester tester) async {
@@ -532,6 +533,8 @@ void sendLogTests() {
         of: find.text('Reinstall / patch'),
         matching: find.byType(OutlinedButton)));
     expect(reinstall.onPressed, isNull);
+    // Flush the diagnostics batch timer.
+    await tester.pump(const Duration(milliseconds: 600));
   });
 
   test('nav/action logging throttle and mismatch warning', () {
