@@ -134,7 +134,7 @@ void main() {
 
   testWidgets('settings renders sidebar and About tab',
       (WidgetTester tester) async {
-    tester.view.physicalSize = const Size(1000, 800);
+    tester.view.physicalSize = const Size(1000, 1400);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
 
@@ -178,10 +178,6 @@ void main() {
     await tester.tap(find.text('About'));
     await tester.pump();
     expect(find.text('Version 1.0.0'), findsOneWidget);
-    // About grew a Save-log button (2026-12-28); Donations
-    // now sits below the fold at this viewport height.
-    await tester.scrollUntilVisible(
-        find.text('Venmo @Shawn-Rodis'), 200);
     expect(find.text('Venmo @Shawn-Rodis'), findsOneWidget);
     expect(find.text(r'Cash App $ShawnRodis'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 600));
