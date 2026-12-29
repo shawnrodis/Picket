@@ -72,7 +72,14 @@ Free and open source (GPL-3.0).
   records autostart/persistence outcomes, the installer
   cache location, and a clear warning if the window exe
   goes missing beside the host (what a quarantine looks
-  like from inside). No feature removed; same v1.3.0,
+  like from inside). Diagnostics also save to Downloads
+  like crash reports do: a timestamped
+  Picket-diagnostics-…log copy is written automatically
+  (at most once a day per cause) when the window exe is
+  missing or an update install fails, and Settings →
+  About has Save log to Downloads for a manual copy —
+  sanitized and bounded either way. No feature removed;
+  same v1.3.0,
   installer replaced in place.
 
 - **Patched 2026-12-28 (v1.3.0):** diagnostics.log is now

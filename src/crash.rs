@@ -176,6 +176,82 @@ fn write_report_inner(kind: &str, detail: &str) -> Option<String> {
     Some(name)
 }
 
+/// Export a diagnostics copy to the user's Downloads folder
+/// (known folder via dirs/win::downloads_dir — never a
+/// hardcoded path), treated like a crash report: timestamped
+/// `Picket-diagnostics-<stamp>-<reason>.log`, sanitized,
+/// bounded to the newest 500 lines, never overwriting.
+/// Automatic exports (missing exe / quarantine suspected,
+/// update failure) throttle to one per reason per day via a
+/// marker in the config dir, so a persistent fault does not
+/// fill Downloads on every launch; manual export always
+/// writes. Returns the file name for the log/status line.
+pub fn export_diagnostics(reason: &str, automatic: bool)
+    -> Option<String>
+{
+    let now = chrono::Local::now();
+    if automatic {
+        let marker = crate::model::config_dir()
+            .join(format!("diag-export-{reason}.txt"));
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            if let Ok(last) = text.trim().parse::<i64>() {
+                if now.timestamp() - last < 24 * 3600 {
+                    return None;
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(
+            crate::model::config_dir());
+        let _ = std::fs::write(&marker,
+            now.timestamp().to_string());
+    }
+    let dir = report_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let stamp = format!("{}-{:03}",
+        now.format("%Y%m%d-%H%M%S"),
+        now.timestamp_subsec_millis());
+    let mut path = None;
+    for n in 0..100u32 {
+        let name = if n == 0 {
+            format!("Picket-diagnostics-{stamp}-{reason}.log")
+        } else {
+            format!("Picket-diagnostics-{stamp}-{reason}-{n}.log")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() { path = Some(candidate); break; }
+    }
+    let path = path?;
+    let text = std::fs::read_to_string(
+        crate::model::config_dir().join("diagnostics.log"))
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(500);
+    let mut body = String::new();
+    body.push_str("Picket diagnostics export\n");
+    body.push_str(&format!("time: {}\n",
+        now.format("%Y-%m-%d %H:%M:%S%.3f %:z")));
+    body.push_str(&format!("version: {}\n",
+        env!("CARGO_PKG_VERSION")));
+    body.push_str(&format!("build: {BUILD_STAMP}\n"));
+    body.push_str(&format!("reason: {reason}\n"));
+    body.push_str(&format!(
+        "log: newest {} of {} lines (sanitized)\n\n",
+        lines.len() - start, lines.len()));
+    for line in &lines[start..] {
+        body.push_str(&sanitize(line));
+        body.push('\n');
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true).create_new(true).open(&path).ok()?;
+    f.write_all(body.as_bytes()).ok()?;
+    let _ = f.sync_all();
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    crate::updater::update_log(format!(
+        "diagnostics export reason={reason} \
+         automatic={automatic} written to Downloads/{name}"));
+    Some(name)
+}
+
 /// Install the panic hook once, chaining the previous hook.
 pub fn install() {
     if INSTALLED.swap(true, Ordering::SeqCst) {

@@ -1439,6 +1439,8 @@ pub fn apply_update_mode() -> bool {
                 }
             }
         }
+        let _ = crate::crash::export_diagnostics(
+            "update-failure", true);
         log(format!(
             "update install FAILED installer={installer}; staged cleared, \
              backup_restored={restored}, relaunching previous build, \

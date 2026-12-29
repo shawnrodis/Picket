@@ -1447,6 +1447,8 @@ impl Host {
                          quarantine; reinstall from the GitHub \
                          release if pickets do not appear"
                         .into());
+                    let _ = crash::export_diagnostics(
+                        "missing-window-exe", true);
                 }
             }
         }
@@ -3760,6 +3762,22 @@ impl Host {
         let status_before = self.status.clone();
         let mut known = true;
         match action_name.as_str() {
+            "exportDiagnostics" => {
+                match crash::export_diagnostics("manual", false) {
+                    Some(name) => {
+                        self.status = format!(
+                            "Diagnostics saved to Downloads/{name}");
+                        self.diag_log(format!(
+                            "diagnostics export manual \
+                             file=Downloads/{name}"));
+                    }
+                    None => {
+                        self.status =
+                            "Could not save diagnostics to \
+                             Downloads".into();
+                    }
+                }
+            }
             "openDiagnostics" => {
                 let path = model::config_dir().join("diagnostics.log");
                 if !path.exists() {
