@@ -580,7 +580,7 @@ fn download_and_stage(info: &UpdateInfo, force: bool)
     let bytes = resp.bytes()
         .map_err(|e| format!("download: {}", trim_err(&e)))?;
     verify_bytes(&bytes, info.size, &info.digest)?;
-    // Stage via .part + rename so a crash mid-write can never
+    // Stage via .download + rename so a crash mid-write can never
     // leave a truncated installer that looks staged. Cache
     // lives in LocalAppData under the installer's real release
     // name (patched 2026-12-28; was Temp\\Picket-Setup-update
@@ -589,7 +589,7 @@ fn download_and_stage(info: &UpdateInfo, force: bool)
     let cache = update_cache_dir();
     let _ = std::fs::create_dir_all(&cache);
     let installer = cache.join(format!("Picket-Setup-{}.exe", info.tag));
-    let part = cache.join(format!("Picket-Setup-{}.exe.part", info.tag));
+    let part = cache.join(format!("Picket-Setup-{}.exe.download", info.tag));
     update_log(format!(
         "update installer cache dir=LocalAppData\\Picket\\updates \
          file=Picket-Setup-{}.exe bytes={}", info.tag, bytes.len()));

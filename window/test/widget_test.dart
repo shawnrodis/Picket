@@ -178,6 +178,10 @@ void main() {
     await tester.tap(find.text('About'));
     await tester.pump();
     expect(find.text('Version 1.0.0'), findsOneWidget);
+    // About grew a Save-log button (2026-12-28); Donations
+    // now sits below the fold at this viewport height.
+    await tester.scrollUntilVisible(
+        find.text('Venmo @Shawn-Rodis'), 200);
     expect(find.text('Venmo @Shawn-Rodis'), findsOneWidget);
     expect(find.text(r'Cash App $ShawnRodis'), findsOneWidget);
     await tester.pump(const Duration(milliseconds: 600));
