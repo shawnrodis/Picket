@@ -581,9 +581,18 @@ fn download_and_stage(info: &UpdateInfo, force: bool)
         .map_err(|e| format!("download: {}", trim_err(&e)))?;
     verify_bytes(&bytes, info.size, &info.digest)?;
     // Stage via .part + rename so a crash mid-write can never
-    // leave a truncated installer that looks staged.
-    let installer = std::env::temp_dir().join("Picket-Setup-update.exe");
-    let part = std::env::temp_dir().join("Picket-Setup-update.exe.part");
+    // leave a truncated installer that looks staged. Cache
+    // lives in LocalAppData under the installer's real release
+    // name (patched 2026-12-28; was Temp\\Picket-Setup-update
+    // .exe — download-and-exec from Temp under a made-up name
+    // is a Defender heuristic staple).
+    let cache = update_cache_dir();
+    let _ = std::fs::create_dir_all(&cache);
+    let installer = cache.join(format!("Picket-Setup-{}.exe", info.tag));
+    let part = cache.join(format!("Picket-Setup-{}.exe.part", info.tag));
+    update_log(format!(
+        "update installer cache dir=LocalAppData\\Picket\\updates \
+         file=Picket-Setup-{}.exe bytes={}", info.tag, bytes.len()));
     std::fs::write(&part, &bytes).map_err(|e| format!("stage write: {e}"))?;
     let _ = std::fs::remove_file(&installer);
     std::fs::rename(&part, &installer)
@@ -710,7 +719,9 @@ pub fn launch_install(staged: &StagedUpdate, relaunch_arg: &str)
         // window open (field failure 2026-12-19). Instead copy
         // this exe to temp and relaunch it in --apply-update
         // mode; it waits for us, installs, relaunches.
-        let helper = std::env::temp_dir().join("picket-update-helper.exe");
+        let cache = update_cache_dir();
+        let _ = std::fs::create_dir_all(&cache);
+        let helper = cache.join("PicketUpdateHelper.exe");
         std::fs::copy(&exe, &helper).map_err(|e| e.to_string())?;
         let mut cmd = std::process::Command::new(&helper);
         cmd.arg("--apply-update")
@@ -721,7 +732,7 @@ pub fn launch_install(staged: &StagedUpdate, relaunch_arg: &str)
             .arg(marker("staged-update.json"))
             .arg(relaunch_arg)
             .arg(backup_dir())
-            .current_dir(std::env::temp_dir())
+            .current_dir(&cache)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -780,6 +791,14 @@ fn needs_baseline(current: &str, latest: &str, installed: &str) -> bool {
 
 pub fn backup_dir() -> PathBuf {
     marker("update-backup")
+}
+
+/// Where downloaded installers and the update helper live:
+/// %LOCALAPPDATA%\Picket\updates (real names, not Temp).
+pub fn update_cache_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| crate::model::config_dir())
+        .join("Picket").join("updates")
 }
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path)
@@ -946,7 +965,9 @@ pub fn launch_rollback(relaunch_arg: &str) -> Result<(), String> {
     {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let install_dir = exe.parent().ok_or("no install dir")?.to_path_buf();
-        let helper = std::env::temp_dir().join("picket-update-helper.exe");
+        let cache = update_cache_dir();
+        let _ = std::fs::create_dir_all(&cache);
+        let helper = cache.join("PicketUpdateHelper.exe");
         std::fs::copy(&exe, &helper).map_err(|e| e.to_string())?;
         let mut cmd = std::process::Command::new(&helper);
         cmd.arg("--apply-rollback")
@@ -954,7 +975,7 @@ pub fn launch_rollback(relaunch_arg: &str) -> Result<(), String> {
             .arg(backup_dir()).arg(&install_dir).arg(&exe)
             .arg(crate::model::config_dir())
             .arg(relaunch_arg)
-            .current_dir(std::env::temp_dir())
+            .current_dir(&cache)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1039,7 +1060,7 @@ pub fn apply_rollback_mode() -> bool {
     let config = PathBuf::from(configdir);
     helper_log(&config, format!(
         "helper start app=Picket pid={} parent_pid={pid} \
-         exe=picket-update-helper.exe args=[--apply-rollback] \
+         exe=PicketUpdateHelper.exe args=[--apply-rollback] \
          flags=create_no_window trigger=update-rollback-helper",
         std::process::id()));
     if !wait_for_pid(pid) {
@@ -1304,7 +1325,7 @@ pub fn apply_update_mode() -> bool {
     };
     log(format!(
         "helper start app=Picket pid={} parent_pid={pid} \
-         exe=picket-update-helper.exe args=[--apply-update] \
+         exe=PicketUpdateHelper.exe args=[--apply-update] \
          flags=create_no_window trigger=update-helper",
         std::process::id()));
     // Wait for the old host to exit (max 60s). Its shutdown

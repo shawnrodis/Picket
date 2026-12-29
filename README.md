@@ -54,6 +54,27 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-28 (v1.3.0):** I hardened Picket
+  against antivirus false positives after Defender
+  quarantined a sibling app. Picket.exe and the installer
+  now carry a proper version resource (product, publisher,
+  version) and an asInvoker manifest instead of being
+  anonymous unsigned binaries. Start with Windows is a
+  visible Startup-folder shortcut now, not a registry
+  Run-key value rewritten on every launch (the old value
+  is removed on upgrade), and it is only rewritten when
+  it actually changes. The startup OS-version probe reads
+  the registry directly instead of spawning reg.exe four
+  times, and the GPU probe uses DXGI instead of a hidden
+  PowerShell WMI query. Downloaded update installers and
+  the update helper live in LocalAppData\\Picket\\updates
+  under their real names instead of Temp. The log now
+  records autostart/persistence outcomes, the installer
+  cache location, and a clear warning if the window exe
+  goes missing beside the host (what a quarantine looks
+  like from inside). No feature removed; same v1.3.0,
+  installer replaced in place.
+
 - **Patched 2026-12-28 (v1.3.0):** diagnostics.log is now
   hard-bounded at 1 MiB with one backup (the old backup is
   deleted before rotating — renaming over it failed on

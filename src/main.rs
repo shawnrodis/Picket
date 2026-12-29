@@ -313,38 +313,68 @@ fn diag_write(enabled: bool, line: String) {
 /// OS name + version/build for the startup line (bare
 /// consts::OS says "windows", not which build). Best-effort.
 fn os_version_string() -> String {
+    // Registry API reads (patched 2026-12-28; was four hidden
+    // reg.exe spawns on every launch — an unsigned app shelling
+    // out to reg.exe at startup is a Defender heuristic staple).
     #[cfg(target_os = "windows")]
     {
         let read = |name: &str| -> Option<String> {
-            let mut cmd = std::process::Command::new("reg");
-            cmd.args(["query",
-                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                "/v", name]);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            use windows::core::PCWSTR;
+            use windows::Win32::System::Registry::*;
+            let sub: Vec<u16> =
+                "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+                .encode_utf16().chain([0]).collect();
+            let mut key = HKEY::default();
+            if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    PCWSTR(sub.as_ptr()), None, KEY_READ,
+                    &mut key) }.is_err() {
+                return None;
             }
-            cmd.stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null());
-            let child = cmd.spawn().ok()?;
-            spawnlog::log_spawn(Some(child.id()), "reg.exe",
-                &["query", "HKLM\\...\\CurrentVersion", "/v", name],
-                "create_no_window", "os-version-probe", false);
-            let out = child.wait_with_output().ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.lines().find_map(|l| {
-                let rest = l.trim().strip_prefix(name)?.trim_start();
-                let rest = rest.strip_prefix("REG_SZ")
-                    .or_else(|| rest.strip_prefix("REG_DWORD"))?.trim();
-                (!rest.is_empty()).then(|| rest.to_string())
-            })
+            let wname: Vec<u16> = name.encode_utf16()
+                .chain([0]).collect();
+            let mut buf = vec![0u16; 256];
+            let mut len = (buf.len() * 2) as u32;
+            let ok = unsafe {
+                RegQueryValueExW(key, PCWSTR(wname.as_ptr()), None,
+                    None, Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut len)).is_ok()
+            };
+            unsafe { let _ = RegCloseKey(key); }
+            if !ok { return None; }
+            let units = (len as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..units]);
+            let s = s.trim_end_matches('\0').trim().to_string();
+            (!s.is_empty()).then_some(s)
         };
-        let product = read("ProductName").unwrap_or_else(|| "Windows".into());
+        let product = read("ProductName")
+            .unwrap_or_else(|| "Windows".into());
         let build = read("CurrentBuild").unwrap_or_default();
-        let ubr_raw = read("UBR").unwrap_or_default();
-        let ubr = u32::from_str_radix(ubr_raw.trim_start_matches("0x"), 16)
-            .map(|v| v.to_string()).unwrap_or(ubr_raw);
+        // UBR is a DWORD in the registry, not a string.
+        let ubr = {
+            use windows::core::PCWSTR;
+            use windows::Win32::System::Registry::*;
+            let sub: Vec<u16> =
+                "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+                .encode_utf16().chain([0]).collect();
+            let mut key = HKEY::default();
+            let mut val: u32 = 0;
+            let mut len = 4u32;
+            let ok = unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    PCWSTR(sub.as_ptr()), None, KEY_READ,
+                    &mut key).is_ok() && {
+                    let wname: Vec<u16> = "UBR".encode_utf16()
+                        .chain([0]).collect();
+                    let r = RegQueryValueExW(key,
+                        PCWSTR(wname.as_ptr()), None, None,
+                        Some(&mut val as *mut u32 as *mut u8),
+                        Some(&mut len)).is_ok();
+                    let _ = RegCloseKey(key);
+                    r
+                }
+            };
+            if ok { val.to_string() } else { String::new() }
+        };
         let display = read("DisplayVersion").unwrap_or_default();
         return format!("{product} {display} build {build}.{ubr}")
             .split_whitespace().collect::<Vec<_>>().join(" ");
@@ -357,42 +387,45 @@ fn os_version_string() -> String {
 /// startup: the renderer (Flutter/Impeller) does not expose
 /// its adapter to Dart, and smoothness reports need the GPU.
 fn log_gpu_async(enabled: bool) {
+    // DXGI adapter enumeration (patched 2026-12-28; was a
+    // hidden powershell.exe WMI query on every launch — the
+    // single most malware-shaped spawn this app had). Adapter
+    // name only; the driver version WMI gave is not worth a
+    // hidden shell.
+    if !enabled { return; }
     std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command",
-            "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name) driver=$($_.DriverVersion)\" }"]);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        let spawned = cmd.spawn();
-        if let Ok(child) = &spawned {
-            spawnlog::log_spawn(Some(child.id()), "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-Command",
-                  "<script gpu-probe>"],
-                "create_no_window", "gpu-probe", false);
-        }
-        let line = match spawned.and_then(|c| c.wait_with_output()) {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let gpus: Vec<&str> = text.lines()
-                    .map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-                if gpus.is_empty() {
-                    "gpu: none reported".to_string()
-                } else {
-                    format!("gpu: {}", gpus.join("; "))
+            use windows::Win32::Graphics::Dxgi::*;
+            let mut names: Vec<String> = Vec::new();
+            unsafe {
+                if let Ok(factory) =
+                    CreateDXGIFactory1::<IDXGIFactory1>() {
+                    let mut i = 0u32;
+                    while let Ok(adapter) = factory.EnumAdapters1(i) {
+                        if let Ok(desc) = adapter.GetDesc1() {
+                            let end = desc.Description.iter()
+                                .position(|&c| c == 0)
+                                .unwrap_or(desc.Description.len());
+                            let name = String::from_utf16_lossy(
+                                &desc.Description[..end]);
+                            if !name.trim().is_empty() {
+                                names.push(name.trim().to_string());
+                            }
+                        }
+                        i += 1;
+                    }
                 }
             }
-            Ok(out) => format!(
-                "gpu: probe failed exit_code={:?}", out.status.code()),
-            Err(e) => format!(
-                "gpu: probe failed error={} code={:?}",
-                e.kind(), e.raw_os_error()),
-        };
-        diag_write(enabled, line);
+            if names.is_empty() {
+                diag_write(true, "gpu: none reported (dxgi)".into());
+            } else {
+                diag_write(true, format!("gpu: {} (dxgi)",
+                    names.join("; ")));
+            }
+        }
+        #[cfg(not(windows))]
+        diag_write(true, "gpu: probe is Windows-only".into());
     });
 }
 
@@ -1393,7 +1426,30 @@ impl Host {
         }
         self.deferred_done = true;
         win::register_jump_list();
-        win::set_start_with_windows(self.cfg.start_with_windows);
+        let autostart = win::set_start_with_windows(
+            self.cfg.start_with_windows);
+        self.diag_log(format!(
+            "persistence: setting start_with_windows={} {autostart}",
+            self.cfg.start_with_windows));
+        // Defender-relevant state (2026-12-28): a missing
+        // window exe or a Startup shortcut pointing at a
+        // vanished exe is what a quarantine looks like from
+        // inside the app — name it in the log instead of
+        // failing obscurely later.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let window_exe = dir.join("window")
+                    .join("picket_window.exe");
+                if !window_exe.exists() {
+                    self.diag_log(
+                        "WARNING window/picket_window.exe missing \
+                         beside host exe — possible antivirus \
+                         quarantine; reinstall from the GitHub \
+                         release if pickets do not appear"
+                        .into());
+                }
+            }
+        }
         let backup_day = self.cfg.last_backup_day.clone();
         self.cfg.daily_backup();
         if self.cfg.last_backup_day != backup_day {
@@ -3623,7 +3679,10 @@ impl Host {
             "win_d_hide" => self.cfg.win_d_hide = b,
             "start_with_windows" => {
                 self.cfg.start_with_windows = b;
-                win::set_start_with_windows(b);
+                let outcome = win::set_start_with_windows(b);
+                self.diag_log(format!(
+                    "persistence: setting changed \
+                     start_with_windows={b} {outcome}"));
             }
             "opacity" => self.cfg.opacity = n.clamp(0.2, 1.0),
             "icon_size" => self.cfg.icon_size = n.clamp(24.0, 64.0),

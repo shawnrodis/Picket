@@ -6,6 +6,16 @@
 !define APP_URL "https://github.com/shawnrodis/Picket"
 
 Name "${APP_NAME} ${APP_VERSION}"
+; Version resource on the installer itself (patched
+; 2026-12-28): an anonymous unsigned Setup exe is exactly
+; what SmartScreen/Defender heuristics distrust most.
+VIProductVersion "1.3.0.0"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
+VIAddVersionKey "FileDescription" "Picket Setup"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (C) 2026 ${APP_PUBLISHER}"
 OutFile "Picket-Setup-v${APP_VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Picket"
 RequestExecutionLevel user
@@ -46,7 +56,15 @@ Section "Picket" SecApp
   CreateShortcut "$SMPROGRAMS\Picket\Picket.lnk" "$INSTDIR\Picket.exe" "" "$INSTDIR\Picket.exe" 0
   CreateShortcut "$SMPROGRAMS\Picket\Uninstall.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
   Exec 'ie4uinit.exe -show'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket" "$\"$INSTDIR\Picket.exe$\" --tray"
+  ; Autostart is a Startup-folder shortcut, not a Run-key
+  ; value (patched 2026-12-28): Run-key persistence is a
+  ; classic malware marker, a visible shortcut is not. The
+  ; legacy Run value is removed so upgrades migrate. The
+  ; app reconciles the shortcut against its setting at
+  ; startup, so creating it here only covers first boot.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Picket"
+  Delete "$SMSTARTUP\Picket.lnk"
+  CreateShortcut "$SMSTARTUP\Picket.lnk" "$INSTDIR\Picket.exe" "--tray" "$INSTDIR\Picket.exe" 0
 SectionEnd
 
 Section "Uninstall"

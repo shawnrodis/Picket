@@ -412,7 +412,7 @@ mod imp {
     use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    fn ensure_com() {
+    pub fn ensure_com() {
         // Shell-link icon resolution (IShellLink / IExtractIcon behind
         // SHGetFileInfo) needs COM on this thread. Without it many
         // .lnk files come back as the generic white document icon
@@ -1139,36 +1139,104 @@ pub fn set_shortcut_arrows_hidden(hidden: bool) {
     let _ = hidden;
 }
 
-/// Start with Windows: HKCU Run key pointing at this exe.
-pub fn set_start_with_windows(enabled: bool) {
+/// Per-user Startup folder (the visible autostart store).
+/// Roaming known folder via `dirs`, so a redirected profile
+/// is honoured the same way Explorer resolves it.
+pub fn startup_shortcut_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("Microsoft").join("Windows")
+        .join("Start Menu").join("Programs").join("Startup")
+        .join("Picket.lnk"))
+}
+
+/// Start with Windows: a Startup-folder shortcut (patched
+/// 2026-12-28; was an HKCU Run-key value rewritten every
+/// launch — Run-key persistence is a classic malware marker
+/// for Defender heuristics, a visible shortcut is not).
+/// Reconciles only on change: an existing shortcut whose
+/// target/args already match is left untouched. The legacy
+/// Run value is deleted once so upgrades migrate. Returns a
+/// short outcome for the diagnostics log.
+pub fn set_start_with_windows(enabled: bool) -> String {
     #[cfg(windows)]
     unsafe {
-        use windows::core::PCWSTR;
-        use windows::Win32::System::Registry::*;
-        let sub: Vec<u16> =
-            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
-            .encode_utf16().chain([0]).collect();
-        let mut key = HKEY::default();
-        if RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), None, None,
-            REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None).is_ok() {
-            let name: Vec<u16> = "Picket".encode_utf16().chain([0]).collect();
-            if enabled {
-                if let Ok(exe) = std::env::current_exe() {
-                    let val: Vec<u16> = format!("\"{}\" --tray", exe.display())
-                        .encode_utf16().chain([0]).collect();
-                    let bytes = std::slice::from_raw_parts(
-                        val.as_ptr() as *const u8, val.len() * 2);
-                    let _ = RegSetValueExW(key, PCWSTR(name.as_ptr()), None,
-                        REG_SZ, Some(bytes));
-                }
-            } else {
-                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+        // Legacy Run-key value: remove if present (migration).
+        let legacy_removed = {
+            use windows::core::PCWSTR;
+            use windows::Win32::System::Registry::*;
+            let sub: Vec<u16> =
+                "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+                .encode_utf16().chain([0]).collect();
+            let mut key = HKEY::default();
+            let mut removed = false;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()),
+                None, KEY_SET_VALUE, &mut key).is_ok() {
+                let name: Vec<u16> = "Picket".encode_utf16()
+                    .chain([0]).collect();
+                removed = RegDeleteValueW(key,
+                    PCWSTR(name.as_ptr())).is_ok();
+                let _ = RegCloseKey(key);
             }
-            let _ = RegCloseKey(key);
+            removed
+        };
+        let Some(link_path) = startup_shortcut_path() else {
+            return "autostart: no Startup folder resolved".into();
+        };
+        if !enabled {
+            let existed = link_path.exists();
+            let ok = !existed
+                || std::fs::remove_file(&link_path).is_ok();
+            return format!(
+                "autostart off shortcut_existed={existed} \
+                 removed={ok} legacy_run_removed={legacy_removed}");
         }
+        let Ok(exe) = std::env::current_exe() else {
+            return "autostart: current_exe unresolved".into();
+        };
+        // Already correct? Leave the file (and its mtime)
+        // alone — no persistence rewrite on every launch.
+        if let Some(info) = imp::lnk_info(&link_path) {
+            if info.target.eq_ignore_ascii_case(
+                    &exe.to_string_lossy())
+                && info.args.trim() == "--tray" {
+                return format!(
+                    "autostart on shortcut=current \
+                     legacy_run_removed={legacy_removed}");
+            }
+        }
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{CoCreateInstance,
+            IPersistFile, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        imp::ensure_com();
+        let made = (|| -> Option<()> {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink,
+                None, CLSCTX_INPROC_SERVER).ok()?;
+            let w = |s: &str| -> Vec<u16> {
+                s.encode_utf16().chain([0]).collect()
+            };
+            let (we, wa, wd) = (w(&exe.to_string_lossy()),
+                w("--tray"), w("Picket"));
+            link.SetPath(PCWSTR(we.as_ptr())).ok()?;
+            link.SetArguments(PCWSTR(wa.as_ptr())).ok()?;
+            link.SetDescription(PCWSTR(wd.as_ptr())).ok()?;
+            link.SetIconLocation(PCWSTR(we.as_ptr()), 0).ok()?;
+            if let Some(dir) = link_path.parent() {
+                std::fs::create_dir_all(dir).ok()?;
+            }
+            let persist: IPersistFile = link.cast().ok()?;
+            let wl = w(&link_path.to_string_lossy());
+            persist.Save(PCWSTR(wl.as_ptr()), true).ok()?;
+            Some(())
+        })().is_some();
+        return format!(
+            "autostart on shortcut_written={made} \
+             legacy_run_removed={legacy_removed}");
     }
-    #[cfg(not(windows))]
-    let _ = enabled;
+    #[allow(unreachable_code)]
+    {
+        let _ = enabled;
+        "autostart: not Windows".into()
+    }
 }
 
 pub const VK_D: i32 = 0x44;
