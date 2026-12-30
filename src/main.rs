@@ -132,6 +132,105 @@ fn feed_payload(widget: bool, live: bool) -> FeedPayload {
     else { FeedPayload::Frozen }
 }
 
+/// Feed fetch logging (patched 2026-12-30): the old line
+/// carried stamp_age_ms in its change key, so it differed on
+/// every 2s poll and the 60s summary never throttled anything
+/// (3958 lines in one log). Successes now fold into a 5-minute
+/// heartbeat (count, 200/304 split, stamp-age avg/max);
+/// failures and failure<->success transitions still log the
+/// moment they happen. Repeated identical failures count
+/// toward the heartbeat / recovery line instead of flooding.
+const FEED_HEARTBEAT_SECS: u64 = 300;
+#[derive(Default)]
+struct FeedLog {
+    window_start: Option<Instant>,
+    ok: u64,
+    ok_200: u64,
+    ok_304: u64,
+    failures: u64,
+    age_sum_ms: i128,
+    age_count: u64,
+    age_max_ms: i64,
+    /// Last outcome: None = nothing yet, Some(true) = success.
+    last_ok: Option<bool>,
+    last_failure_kind: String,
+    consecutive_failures: u64,
+}
+impl FeedLog {
+    fn reset_window(&mut self, now: Instant) {
+        self.window_start = Some(now);
+        self.ok = 0;
+        self.ok_200 = 0;
+        self.ok_304 = 0;
+        self.failures = 0;
+        self.age_sum_ms = 0;
+        self.age_count = 0;
+        self.age_max_ms = -1;
+    }
+    fn observe(&mut self, success: bool, kind: &str,
+               stamp_age_ms: i64, now: Instant) -> Option<String> {
+        if self.window_start.is_none() {
+            self.reset_window(now);
+        }
+        if !success {
+            self.failures += 1;
+            self.consecutive_failures += 1;
+            let transition = self.last_ok != Some(false)
+                || kind != self.last_failure_kind;
+            self.last_ok = Some(false);
+            self.last_failure_kind = kind.to_string();
+            return transition.then(|| format!(
+                "homestead feed fetch {kind} \
+                 stamp_age_ms={stamp_age_ms} \
+                 consecutive_failures={}",
+                self.consecutive_failures));
+        }
+        self.ok += 1;
+        match kind {
+            "http 200" => self.ok_200 += 1,
+            "http 304" => self.ok_304 += 1,
+            _ => {}
+        }
+        if stamp_age_ms >= 0 {
+            self.age_sum_ms += stamp_age_ms as i128;
+            self.age_count += 1;
+            self.age_max_ms = self.age_max_ms.max(stamp_age_ms);
+        }
+        if self.last_ok != Some(true) {
+            let note = if self.consecutive_failures > 0 {
+                format!("recovered after {} failure(s)",
+                        self.consecutive_failures)
+            } else {
+                "first success".to_string()
+            };
+            self.last_ok = Some(true);
+            self.consecutive_failures = 0;
+            self.reset_window(now);
+            return Some(format!(
+                "homestead feed fetch {kind} \
+                 stamp_age_ms={stamp_age_ms} ({note}; \
+                 successes now summarised every {}s)",
+                FEED_HEARTBEAT_SECS));
+        }
+        let window_s = now.duration_since(
+            self.window_start.unwrap()).as_secs();
+        if window_s >= FEED_HEARTBEAT_SECS {
+            let avg = if self.age_count > 0 {
+                (self.age_sum_ms / self.age_count as i128) as i64
+            } else { -1 };
+            let line = format!(
+                "homestead feed heartbeat window_s={window_s} \
+                 ok={} http200={} http304={} failures={} \
+                 stamp_age_ms_avg={avg} stamp_age_ms_max={}",
+                self.ok, self.ok_200, self.ok_304, self.failures,
+                if self.age_count > 0 { self.age_max_ms } else { -1 });
+            self.reset_window(now);
+            return Some(line);
+        }
+        None
+    }
+}
+
 /// Config write debounce: save after 750ms quiet, at most
 /// 5s after the first unsaved change, or immediately on an
 /// explicit flush (quit, drag end, bin drop).
@@ -518,6 +617,11 @@ struct Host {
     next_update_check: Instant,
     /// Last deferral reason logged, so a long game logs once.
     defer_logged: Option<&'static str>,
+    /// Launching Reality deferral log throttle: when it last
+    /// logged and the state/latest it logged, so a steady
+    /// deferral is one line per ~30 min (or per change).
+    lr_defer_logged_at: Option<Instant>,
+    lr_defer_logged_key: String,
     /// Terminal reason the updater buttons last unlocked.
     update_terminal: String,
     /// Earliest retry after a failed helper launch.
@@ -985,11 +1089,10 @@ fn main() {
             let mut sent_stamp: Option<i64> = None;
             let mut last_200: Option<Instant> = None;
             let mut last_data: Option<Value> = None;
-            // Fetch-result logging (patched 2026-12-26): the
-            // stale-after-resume report had no fetch lines at
-            // all. Log transitions + a 60 s summary.
-            let mut last_fetch_log: Option<Instant> = None;
-            let mut last_fetch_kind = String::new();
+            // Fetch-result logging: failures/transitions
+            // immediate, successes in a 5-min heartbeat
+            // (see FeedLog; patched 2026-12-30).
+            let mut feed_log = FeedLog::default();
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
@@ -1009,6 +1112,8 @@ fn main() {
                         Ok(r) => format!("http {}", r.status().as_u16()),
                         Err(e) => format!("error: {e}"),
                     };
+                    let fetch_status = resp_result.as_ref().ok()
+                        .map(|r| r.status().as_u16());
                     let resp = resp_result.ok();
                     let not_modified = resp.as_ref()
                         .map(|r| r.status().as_u16() == 304)
@@ -1033,24 +1138,6 @@ fn main() {
                         last_data = data.clone();
                         sent_stamp = last_stamp;
                         last_200 = Some(Instant::now());
-                    }
-                    {
-                        let stamp_age = last_stamp.map(|t| {
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64 - t)
-                                .unwrap_or(-1)
-                        }).unwrap_or(-1);
-                        let kind = format!("{fetch_kind} stamp_age_ms={stamp_age}");
-                        if kind != last_fetch_kind
-                            || last_fetch_log.map(|t| t.elapsed()
-                                >= Duration::from_secs(60)).unwrap_or(true) {
-                            diag_write(
-                                DIAG_ON.load(std::sync::atomic::Ordering::Relaxed),
-                                format!("homestead feed fetch {kind}"));
-                            last_fetch_kind = kind;
-                            last_fetch_log = Some(Instant::now());
-                        }
                     }
                     // A 304 means Homestead confirmed the
                     // snapshot current just now (its stamp
@@ -1081,6 +1168,36 @@ fn main() {
                             }
                         }
                         last_stamp = Some(now);
+                    }
+                    // Log after the 304 stamp refresh above so
+                    // stamp_age means age of the snapshot
+                    // Homestead just confirmed, not time since
+                    // the last content change. Logging only;
+                    // what is sent to Dart below is unchanged.
+                    {
+                        let stamp_age = last_stamp.map(|t| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64 - t)
+                                .unwrap_or(-1)
+                        }).unwrap_or(-1);
+                        let success = not_modified
+                            || (fetch_status == Some(200)
+                                && data.is_some());
+                        let kind = if fetch_status == Some(200)
+                            && data.is_none() && !not_modified {
+                            "http 200 invalid-json".to_string()
+                        } else {
+                            fetch_kind.clone()
+                        };
+                        if let Some(line) = feed_log.observe(
+                            success, &kind, stamp_age,
+                            Instant::now()) {
+                            diag_write(
+                                DIAG_ON.load(
+                                    std::sync::atomic::Ordering::Relaxed),
+                                line);
+                        }
                     }
                     // Staleness vs system time (patched
                     // 2026-12-25): a snapshot stamped >30 s ago
@@ -1185,6 +1302,8 @@ fn main() {
         next_update_check: Instant::now()
             + Duration::from_secs(updater::CHECK_INTERVAL_SECS),
         defer_logged: None,
+        lr_defer_logged_at: None,
+        lr_defer_logged_key: String::new(),
         update_terminal: String::new(),
         restart_retry_after: Instant::now(),
         last_tick_at: Instant::now(),
@@ -1492,6 +1611,14 @@ impl Host {
             self.diag_log(format!(
                 "update check deduped trigger={trigger} phase={}",
                 self.updater_lock().phase));
+        } else if self.update_rx.is_none()
+            && !matches!(trigger, "manual" | "settings")
+            && self.pending_install.is_none()
+            && self.defer_to_launching_reality(trigger) {
+            // Background check deferred: Launching Reality's
+            // fresh fleet state already answers it. Explicit
+            // checks (manual press, opening Settings, a
+            // chained install) never defer.
         } else if self.update_rx.is_none() {
             self.last_update_check = Instant::now();
             self.update_trigger = trigger;
@@ -1510,11 +1637,52 @@ impl Host {
         }
     }
 
+    /// Skip a background GitHub check when Launching
+    /// Reality's published state is fresh and already covers
+    /// Picket (see updater::lr_deferral). Reschedules the
+    /// next background look 5-10 min out (jittered) and logs
+    /// throttled: first deferral, a state/latest change, then
+    /// at most every ~30 min. Returns true when deferred.
+    fn defer_to_launching_reality(&mut self,
+                                  trigger: &'static str) -> bool {
+        let Some(d) = updater::lr_deferral_now() else {
+            return false;
+        };
+        let delay = updater::lr_defer_delay();
+        self.schedule_next_check(delay);
+        let tag = if d.latest_version.starts_with('v') {
+            d.latest_version.clone()
+        } else {
+            format!("v{}", d.latest_version)
+        };
+        updater::write_status("lr-deferred", &tag, delay.as_secs());
+        let key = format!("{}|{}", d.update_state, tag);
+        let log_due = key != self.lr_defer_logged_key
+            || self.lr_defer_logged_at
+                .map(|t| t.elapsed() >= Duration::from_secs(1800))
+                .unwrap_or(true);
+        if log_due {
+            self.lr_defer_logged_at = Some(Instant::now());
+            self.lr_defer_logged_key = key;
+            updater::update_log(format!(
+                "update check trigger={trigger} result=lr-deferred \
+                 state={} latest={tag} current=v{} \
+                 lr_state_age_s={} lr_catalog_age_s={} \
+                 next_check_in={}s (Launching Reality state \
+                 fresh; no GitHub request)",
+                d.update_state, updater::VERSION,
+                d.state_age_secs, d.catalog_age_secs,
+                delay.as_secs()));
+        }
+        true
+    }
+
     /// Bring a check forward on wake/unlock: sleep time does
     /// not advance the monotonic clock, so a check that ran
-    /// minutes before hibernate may be hours stale. Always
-    /// re-check on resume (ETag-conditional, no rate-limit
-    /// cost); the 5-minute schedule is the backstop.
+    /// minutes before hibernate may be hours stale. Re-check
+    /// on resume (ETag-conditional, no rate-limit cost),
+    /// unless Launching Reality's fresh state defers it; the
+    /// 5-minute schedule is the backstop.
     fn maybe_check_on_resume(&mut self, trigger: &'static str) {
         if self.update_rx.is_none() {
             self.start_update_check(trigger);
@@ -4669,6 +4837,55 @@ mod idle_tests {
         assert_eq!(feed_payload(false, true), FeedPayload::None);
         assert_eq!(feed_payload(true, true), FeedPayload::Live);
         assert_eq!(feed_payload(true, false), FeedPayload::Frozen);
+    }
+    #[test]
+    fn feed_log_heartbeat_and_transitions() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut log = FeedLog::default();
+        // First success logs once; the next 5 min of 2s
+        // polls (alternating 200/304, stamp age moving every
+        // poll — the old flood) log nothing until the
+        // heartbeat summarises them.
+        let first = log.observe(true, "http 200", 100, at(0))
+            .unwrap();
+        assert!(first.contains("first success"), "{first}");
+        let mut heartbeat = None;
+        for s in (2..=300).step_by(2) {
+            let kind = if s % 4 == 0 { "http 304" } else { "http 200" };
+            let line = log.observe(true, kind, s as i64, at(s));
+            if s < 300 {
+                assert!(line.is_none(), "s={s}: {line:?}");
+            } else {
+                heartbeat = line;
+            }
+        }
+        let heartbeat = heartbeat.unwrap();
+        assert!(heartbeat.contains("window_s=300"), "{heartbeat}");
+        assert!(heartbeat.contains("ok=150"), "{heartbeat}");
+        assert!(heartbeat.contains("http200=75"), "{heartbeat}");
+        assert!(heartbeat.contains("http304=75"), "{heartbeat}");
+        assert!(heartbeat.contains("failures=0"), "{heartbeat}");
+        // Ages were 2,4,..,300: avg 151, max 300.
+        assert!(heartbeat.contains("stamp_age_ms_avg=151"),
+                "{heartbeat}");
+        assert!(heartbeat.contains("stamp_age_ms_max=300"),
+                "{heartbeat}");
+        // Failure logs immediately, repeats fold, a changed
+        // failure kind logs, recovery logs with the count.
+        let fail = log.observe(false, "error: refused", 5000, at(302))
+            .unwrap();
+        assert!(fail.contains("consecutive_failures=1"), "{fail}");
+        assert!(log.observe(false, "error: refused", 7000, at(304))
+            .is_none());
+        assert!(log.observe(false, "http 500", 9000, at(306))
+            .unwrap().contains("consecutive_failures=3"));
+        let back = log.observe(true, "http 200", 50, at(308))
+            .unwrap();
+        assert!(back.contains("recovered after 3 failure(s)"),
+                "{back}");
+        // And successes go quiet again after recovery.
+        assert!(log.observe(true, "http 304", 0, at(310)).is_none());
     }
     #[test]
     fn config_debounce_coalesces_bursts() {

@@ -154,6 +154,190 @@ pub fn now_epoch() -> i64 {
         .map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Launching Reality deferral (patched 2026-12-30): when
+/// Launching Reality is running it already polls GitHub for
+/// the whole fleet and publishes
+/// <Documents>/Launching Reality/state.json
+/// (LAUNCHING_REALITY_DIR overrides the folder). A background
+/// check that finds that state fresh — generated within
+/// ~20 min, its catalog successful within ~30 min, no stale
+/// reason — and Picket listed current or with an update owed
+/// (Launching Reality will deliver it) skips its own GitHub
+/// request entirely. Anything missing, stale, contradictory,
+/// or about another install falls back to the standalone
+/// check unchanged; explicit checks never defer (the host
+/// enforces that). ETag/403 handling below is untouched.
+const LR_STATE_MAX_AGE_SECS: i64 = 20 * 60;
+const LR_CATALOG_MAX_AGE_SECS: i64 = 30 * 60;
+/// Small clock skew is tolerated; a state stamped well into
+/// the future is not trusted.
+const LR_MAX_FUTURE_SKEW_SECS: i64 = 300;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LrDeferral {
+    pub update_state: String,
+    pub latest_version: String,
+    pub state_age_secs: i64,
+    pub catalog_age_secs: i64,
+}
+
+/// Epoch seconds from a JSON timestamp: number (seconds or
+/// milliseconds) or string (numeric, RFC 3339, or naive
+/// UTC "YYYY-MM-DDTHH:MM:SS"). None for anything else.
+fn parse_epoch(v: &serde_json::Value) -> Option<i64> {
+    fn from_number(n: f64) -> Option<i64> {
+        if !n.is_finite() || n <= 0.0 { return None; }
+        let v = n as i64;
+        // Milliseconds since epoch are ~1.7e12, seconds ~1.7e9.
+        Some(if v.abs() > 10_000_000_000 { v / 1000 } else { v })
+    }
+    if let Some(n) = v.as_f64() {
+        return from_number(n);
+    }
+    let s = v.as_str()?.trim();
+    if let Ok(n) = s.parse::<f64>() {
+        return from_number(n);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.fZ", "%Y-%m-%dT%H:%M:%S%.f",
+                "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt.and_utc().timestamp());
+        }
+    }
+    None
+}
+
+fn fresh_age(now: i64, ts: i64, max_age: i64) -> Option<i64> {
+    let age = now - ts;
+    if age < -LR_MAX_FUTURE_SKEW_SECS || age > max_age {
+        None
+    } else {
+        Some(age.max(0))
+    }
+}
+
+fn version_str(v: &serde_json::Value) -> Option<String> {
+    let s = match v {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Pure deferral decision over a parsed state.json.
+pub fn lr_deferral(state: &serde_json::Value, now: i64,
+                   version: &str) -> Option<LrDeferral> {
+    let state_age = fresh_age(
+        now, parse_epoch(&state["generated_at"])
+            .or_else(|| parse_epoch(&state["generated_at_ms"]))?,
+        LR_STATE_MAX_AGE_SECS)?;
+    let catalog = &state["catalog"];
+    // A stale reason (non-empty string / true / anything
+    // else present) means Launching Reality itself does not
+    // trust its catalog: check standalone.
+    match &catalog["stale_reason"] {
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(false) => {}
+        serde_json::Value::String(s)
+            if matches!(s.trim().to_ascii_lowercase().as_str(),
+                        "" | "none" | "null" | "ok") => {}
+        _ => return None,
+    }
+    let catalog_age = fresh_age(
+        now, parse_epoch(&catalog["last_success_at"])
+            .or_else(|| parse_epoch(&catalog["last_success_epoch"]))?,
+        LR_CATALOG_MAX_AGE_SECS)?;
+    let app = state["apps"].as_array()?.iter().find(|a| {
+        let id = a["id"].as_str().unwrap_or_default()
+            .to_ascii_lowercase();
+        let label = a["label"].as_str().unwrap_or_default()
+            .trim().to_ascii_lowercase();
+        id.contains("picket") || label == "picket"
+    })?;
+    // The state must describe this install, not another copy.
+    let installed = version_str(&app["installed_version"])?;
+    if parse_version(&installed) != parse_version(version) {
+        return None;
+    }
+    let latest = version_str(&app["latest_version"])?;
+    let update_state = app["update_state"].as_str()?
+        .trim().to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    match update_state.as_str() {
+        // Current, and the catalog agrees nothing newer
+        // exists; a newer latest contradicts "current".
+        "current" | "up_to_date" | "uptodate" | "latest" => {
+            if is_newer(&latest, version) { return None; }
+        }
+        // An update is owed (newer, or a same-version patch):
+        // Launching Reality delivers it, no duplicate check.
+        "owed" | "update_owed" | "update_available"
+        | "available" | "pending" | "update_pending"
+        | "staged" => {
+            if is_newer(version, &latest) { return None; }
+        }
+        _ => return None,
+    }
+    Some(LrDeferral {
+        update_state,
+        latest_version: latest,
+        state_age_secs: state_age,
+        catalog_age_secs: catalog_age,
+    })
+}
+
+fn lr_state_path_from(env_dir: Option<&str>,
+                      documents: Option<PathBuf>)
+    -> Option<PathBuf> {
+    if let Some(dir) = env_dir.map(str::trim)
+        .filter(|d| !d.is_empty()) {
+        let path = PathBuf::from(dir);
+        // Accept the folder (the documented form) or a direct
+        // path to the file.
+        return Some(if path.extension()
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false) {
+            path
+        } else {
+            path.join("state.json")
+        });
+    }
+    Some(documents?.join("Launching Reality").join("state.json"))
+}
+
+/// Deferral from the state file on disk, if it currently
+/// qualifies. Any read/parse problem = standalone check.
+pub fn lr_deferral_now() -> Option<LrDeferral> {
+    let env_dir = std::env::var("LAUNCHING_REALITY_DIR").ok();
+    let path = lr_state_path_from(
+        env_dir.as_deref(), dirs::document_dir())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let state: serde_json::Value =
+        serde_json::from_str(&text).ok()?;
+    lr_deferral(&state, now_epoch(), VERSION)
+}
+
+/// Re-check delay after a deferral: the usual 5 min plus up
+/// to ~5 min of spread, so a fleet that all deferred to
+/// Launching Reality does not re-read (or, when it goes
+/// stale, re-check GitHub) in lockstep.
+pub fn lr_defer_delay_secs(mix: u64) -> u64 {
+    CHECK_INTERVAL_SECS + mix % 301
+}
+
+pub fn lr_defer_delay() -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+    let mix = nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9);
+    Duration::from_secs(lr_defer_delay_secs(mix))
+}
+
 /// Fleet status line: version + last check/result,
 /// persisted for the log/About and greppable across machines.
 pub fn write_status(last_result: &str, tag: &str,
@@ -167,7 +351,10 @@ pub fn write_status(last_result: &str, tag: &str,
         serde_json::from_str(&read_marker("update-status.json")).ok();
     let prev_success = prev.as_ref()
         .and_then(|v| v["last_success_epoch"].as_i64()).unwrap_or(0);
-    let last_success = if last_result == "check-failed" {
+    // A Launching Reality deferral is not a catalog success
+    // of our own either; it preserves the epoch the same way.
+    let last_success = if last_result == "check-failed"
+        || last_result == "lr-deferred" {
         prev_success
     } else {
         now_epoch()
@@ -1273,6 +1460,102 @@ mod tests {
         // Older than the running build: never downgrade.
         assert!(matches!(staged_decision("v0.0.1", fp, "", true),
             StagedDecision::Clear(_)));
+    }
+
+    #[test]
+    fn launching_reality_deferral() {
+        let now = 1_800_000_000i64;
+        let make = |gen_age: i64, cat_age: i64,
+                    stale: serde_json::Value, state: &str,
+                    installed: &str, latest: &str| {
+            serde_json::json!({
+                "generated_at": now - gen_age,
+                "catalog": {
+                    "last_success_at": now - cat_age,
+                    "stale_reason": stale,
+                },
+                "apps": [{
+                    "id": "picket", "label": "Picket",
+                    "installed_version": installed,
+                    "latest_version": latest,
+                    "update_state": state,
+                }],
+            })
+        };
+        let ok = |v: &serde_json::Value| {
+            lr_deferral(v, now, "1.3.0")
+        };
+        // Fresh + current defers, with ages for the log line.
+        let d = ok(&make(60, 120, serde_json::Value::Null,
+                         "current", "1.3.0", "v1.3.0")).unwrap();
+        assert_eq!((d.state_age_secs, d.catalog_age_secs), (60, 120));
+        // Fresh + owed defers (newer, and same-version patch).
+        assert!(ok(&make(60, 120, serde_json::Value::Null,
+                         "owed", "1.3.0", "1.4.0")).is_some());
+        assert!(ok(&make(60, 120, serde_json::Value::Null,
+                         "update-owed", "v1.3.0", "1.3.0")).is_some());
+        // Freshness bounds: state ~20 min, catalog ~30 min.
+        assert!(ok(&make(1200, 1800, serde_json::Value::Null,
+                         "current", "1.3.0", "1.3.0")).is_some());
+        assert!(ok(&make(1201, 120, serde_json::Value::Null,
+                         "current", "1.3.0", "1.3.0")).is_none());
+        assert!(ok(&make(60, 1801, serde_json::Value::Null,
+                         "current", "1.3.0", "1.3.0")).is_none());
+        // A stale reason, an unknown state, another install,
+        // or "current" contradicted by a newer latest all
+        // fall back to the standalone check.
+        assert!(ok(&make(60, 120, "rate limited".into(),
+                         "current", "1.3.0", "1.3.0")).is_none());
+        assert!(ok(&make(60, 120, "".into(),
+                         "current", "1.3.0", "1.3.0")).is_some());
+        for state in ["checking", "error", "unknown", "stale"] {
+            assert!(ok(&make(60, 120, serde_json::Value::Null,
+                             state, "1.3.0", "1.3.0")).is_none(),
+                    "{state}");
+        }
+        assert!(ok(&make(60, 120, serde_json::Value::Null,
+                         "current", "1.2.0", "1.3.0")).is_none());
+        assert!(ok(&make(60, 120, serde_json::Value::Null,
+                         "current", "1.3.0", "1.4.0")).is_none());
+        assert!(ok(&make(60, 120, serde_json::Value::Null,
+                         "owed", "1.3.0", "1.2.0")).is_none());
+        // No Picket entry, empty/garbage state: standalone.
+        assert!(ok(&serde_json::json!({})).is_none());
+        let mut other = make(60, 120, serde_json::Value::Null,
+                             "current", "1.3.0", "1.3.0");
+        other["apps"][0]["id"] = "homestead".into();
+        other["apps"][0]["label"] = "Homestead".into();
+        assert!(ok(&other).is_none());
+        // Timestamp forms: RFC 3339 and epoch milliseconds.
+        let mut rfc = make(60, 120, serde_json::Value::Null,
+                           "current", "1.3.0", "1.3.0");
+        rfc["generated_at"] = chrono::DateTime::from_timestamp(
+            now - 60, 0).unwrap().to_rfc3339().into();
+        rfc["catalog"]["last_success_at"] =
+            ((now - 120) * 1000).into();
+        assert!(ok(&rfc).is_some());
+        // Well into the future is not trusted; small skew is.
+        assert!(ok(&make(-301, 120, serde_json::Value::Null,
+                         "current", "1.3.0", "1.3.0")).is_none());
+        assert!(ok(&make(-60, 120, serde_json::Value::Null,
+                         "current", "1.3.0", "1.3.0")).is_some());
+        // Path: env folder, env file, Documents default.
+        assert_eq!(
+            lr_state_path_from(Some("D:\\LR"), None),
+            Some(PathBuf::from("D:\\LR").join("state.json")));
+        assert_eq!(
+            lr_state_path_from(Some("D:\\LR\\state.json"), None),
+            Some(PathBuf::from("D:\\LR\\state.json")));
+        assert_eq!(
+            lr_state_path_from(
+                Some("  "), Some(PathBuf::from("Docs"))),
+            Some(PathBuf::from("Docs")
+                .join("Launching Reality").join("state.json")));
+        assert_eq!(lr_state_path_from(None, None), None);
+        // Deferral re-look: 5 min + up to ~5 min spread.
+        assert_eq!(lr_defer_delay_secs(0), 300);
+        assert_eq!(lr_defer_delay_secs(300), 600);
+        assert_eq!(lr_defer_delay_secs(301), 300);
     }
 
     #[test]

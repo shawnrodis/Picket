@@ -54,6 +54,18 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
+- **Patched 2026-12-30 (v1.3.0):** the Homestead feed no
+  longer writes a log line on every 2-second poll — successes
+  fold into a 5-minute heartbeat (poll count, 200/304 split,
+  snapshot age average/max), while failures and recoveries
+  still log immediately. Background update checks also defer
+  to Launching Reality when its published fleet state is
+  fresh and already covers Picket, instead of every app
+  asking GitHub on its own; manual checks and opening
+  Settings still check directly, and without Launching
+  Reality nothing changes. Same v1.3.0, installer replaced
+  in place.
+
 - **Patched 2026-12-28 (v1.3.0):** I hardened Picket
   against antivirus false positives after Defender
   quarantined a sibling app. Picket.exe and the installer
