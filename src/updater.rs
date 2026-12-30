@@ -13,7 +13,7 @@
 //! current install folder, promotes the pending marker, and
 //! relaunches. No button press anywhere in the loop; the manual
 //! Check / Reinstall buttons in About remain as extras.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
@@ -156,9 +156,12 @@ pub fn now_epoch() -> i64 {
 
 /// Launching Reality deferral (patched 2026-12-30): when
 /// Launching Reality is running it already polls GitHub for
-/// the whole fleet and publishes
-/// <Documents>/Launching Reality/state.json
-/// (LAUNCHING_REALITY_DIR overrides the folder). A background
+/// the whole fleet and publishes its state.json under
+/// <Documents>/Launching Reality on Windows, and under
+/// ~/Library/Application Support/Launching Reality on macOS
+/// (Documents there is only a fallback when the new file is
+/// missing; LAUNCHING_REALITY_DIR overrides the folder and
+/// is exclusive). A background
 /// check that finds that state fresh — generated within
 /// ~20 min, its catalog successful within ~30 min, no stale
 /// reason — and Picket listed current or with an update owed
@@ -290,31 +293,67 @@ pub fn lr_deferral(state: &serde_json::Value, now: i64,
     })
 }
 
-fn lr_state_path_from(env_dir: Option<&str>,
-                      documents: Option<PathBuf>)
-    -> Option<PathBuf> {
+/// Candidate state.json paths, in order. An explicit
+/// LAUNCHING_REALITY_DIR is exclusive: no default fallback.
+/// Otherwise the macOS Application Support location (passed
+/// only on macOS) comes first and Documents is the fallback;
+/// on Windows application_support is None, so the sole
+/// candidate is the Documents path, as before.
+fn lr_state_candidates_from(env_dir: Option<&str>,
+                            application_support: Option<PathBuf>,
+                            documents: Option<PathBuf>)
+    -> Vec<PathBuf> {
     if let Some(dir) = env_dir.map(str::trim)
         .filter(|d| !d.is_empty()) {
         let path = PathBuf::from(dir);
         // Accept the folder (the documented form) or a direct
         // path to the file.
-        return Some(if path.extension()
+        return vec![if path.extension()
             .map(|e| e.eq_ignore_ascii_case("json"))
             .unwrap_or(false) {
             path
         } else {
             path.join("state.json")
-        });
+        }];
     }
-    Some(documents?.join("Launching Reality").join("state.json"))
+    let mut candidates = Vec::new();
+    if let Some(dir) = application_support {
+        candidates.push(
+            dir.join("Launching Reality").join("state.json"));
+    }
+    if let Some(dir) = documents {
+        candidates.push(
+            dir.join("Launching Reality").join("state.json"));
+    }
+    candidates
+}
+
+/// First candidate that exists. Short-circuits: when the
+/// Application Support file exists, the Documents fallback
+/// is never stat'ed (Documents is TCC-protected on macOS).
+fn lr_first_existing(candidates: Vec<PathBuf>,
+                     exists: impl Fn(&Path) -> bool)
+    -> Option<PathBuf> {
+    candidates.into_iter().find(|p| exists(p))
 }
 
 /// Deferral from the state file on disk, if it currently
 /// qualifies. Any read/parse problem = standalone check.
 pub fn lr_deferral_now() -> Option<LrDeferral> {
     let env_dir = std::env::var("LAUNCHING_REALITY_DIR").ok();
-    let path = lr_state_path_from(
-        env_dir.as_deref(), dirs::document_dir())?;
+    // dirs::data_dir() is ~/Library/Application Support on
+    // macOS; elsewhere it is a different folder entirely, so
+    // only macOS gets that candidate.
+    let application_support = if cfg!(target_os = "macos") {
+        dirs::data_dir()
+    } else {
+        None
+    };
+    let path = lr_first_existing(
+        lr_state_candidates_from(env_dir.as_deref(),
+                                 application_support,
+                                 dirs::document_dir()),
+        |p| p.exists())?;
     let text = std::fs::read_to_string(path).ok()?;
     let state: serde_json::Value =
         serde_json::from_str(&text).ok()?;
@@ -1539,19 +1578,57 @@ mod tests {
                          "current", "1.3.0", "1.3.0")).is_none());
         assert!(ok(&make(-60, 120, serde_json::Value::Null,
                          "current", "1.3.0", "1.3.0")).is_some());
-        // Path: env folder, env file, Documents default.
+        // Paths: env folder/file is exclusive, even with the
+        // defaults available.
+        let app_support = || Some(PathBuf::from("AppSupport"));
+        let docs = || Some(PathBuf::from("Docs"));
+        let docs_state = PathBuf::from("Docs")
+            .join("Launching Reality").join("state.json");
+        let support_state = PathBuf::from("AppSupport")
+            .join("Launching Reality").join("state.json");
         assert_eq!(
-            lr_state_path_from(Some("D:\\LR"), None),
-            Some(PathBuf::from("D:\\LR").join("state.json")));
+            lr_state_candidates_from(
+                Some("D:\\LR"), app_support(), docs()),
+            vec![PathBuf::from("D:\\LR").join("state.json")]);
         assert_eq!(
-            lr_state_path_from(Some("D:\\LR\\state.json"), None),
-            Some(PathBuf::from("D:\\LR\\state.json")));
+            lr_state_candidates_from(
+                Some("D:\\LR\\state.json"), app_support(), docs()),
+            vec![PathBuf::from("D:\\LR\\state.json")]);
+        // Windows (no Application Support candidate): the
+        // Documents path alone, unchanged.
         assert_eq!(
-            lr_state_path_from(
-                Some("  "), Some(PathBuf::from("Docs"))),
-            Some(PathBuf::from("Docs")
-                .join("Launching Reality").join("state.json")));
-        assert_eq!(lr_state_path_from(None, None), None);
+            lr_state_candidates_from(Some("  "), None, docs()),
+            vec![docs_state.clone()]);
+        // macOS: Application Support first, Documents fallback.
+        assert_eq!(
+            lr_state_candidates_from(None, app_support(), docs()),
+            vec![support_state.clone(), docs_state.clone()]);
+        assert_eq!(
+            lr_state_candidates_from(None, app_support(), None),
+            vec![support_state.clone()]);
+        assert!(lr_state_candidates_from(None, None, None)
+            .is_empty());
+        // First existing wins and short-circuits: with the new
+        // file present the Documents fallback is never checked.
+        let checked = std::cell::RefCell::new(Vec::new());
+        let picked = lr_first_existing(
+            vec![support_state.clone(), docs_state.clone()],
+            |p| {
+                checked.borrow_mut().push(p.to_path_buf());
+                p == support_state.as_path()
+            });
+        assert_eq!(picked, Some(support_state.clone()));
+        assert_eq!(*checked.borrow(), vec![support_state.clone()]);
+        // New file missing: Documents fallback; both missing:
+        // standalone check.
+        assert_eq!(
+            lr_first_existing(
+                vec![support_state.clone(), docs_state.clone()],
+                |p| p == docs_state.as_path()),
+            Some(docs_state));
+        assert_eq!(
+            lr_first_existing(vec![support_state], |_| false),
+            None);
         // Deferral re-look: 5 min + up to ~5 min spread.
         assert_eq!(lr_defer_delay_secs(0), 300);
         assert_eq!(lr_defer_delay_secs(300), 600);

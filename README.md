@@ -63,7 +63,10 @@ Free and open source (GPL-3.0).
   fresh and already covers Picket, instead of every app
   asking GitHub on its own; manual checks and opening
   Settings still check directly, and without Launching
-  Reality nothing changes. Same v1.3.0, installer replaced
+  Reality nothing changes. The deferral also follows
+  Launching Reality's macOS state move to Application
+  Support, with Documents only as a fallback there;
+  Windows is unchanged. Same v1.3.0, installer replaced
   in place.
 
 - **Patched 2026-12-28 (v1.3.0):** I hardened Picket
