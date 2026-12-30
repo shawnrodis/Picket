@@ -231,6 +231,72 @@ impl FeedLog {
     }
 }
 
+/// Stale/frozen feed logging: the refresh ask repeats every
+/// 10s for as long as the snapshot is stale, and logging every
+/// ask flooded the log during a long Homestead outage with no
+/// recovery marker. Log entering stale/frozen (reason, stamp
+/// age, refresh result), a reason or refresh-result change
+/// while stale, and recovery with duration and ask count;
+/// steady repeats only count.
+#[derive(Default)]
+struct StaleLog {
+    since: Option<Instant>,
+    reason: &'static str,
+    asks: u64,
+    last_refresh: String,
+}
+impl StaleLog {
+    fn reset(&mut self) { *self = Self::default(); }
+    fn observe(&mut self, reason: Option<&'static str>,
+               stamp_age_ms: i64, refresh: Option<&str>,
+               now: Instant) -> Option<String> {
+        let Some(reason) = reason else {
+            let since = self.since.take()?;
+            let line = format!(
+                "homestead feed recovered: was {} for {}s \
+                 ({} refresh ask(s)), stamp_age_ms={stamp_age_ms}",
+                self.reason,
+                now.duration_since(since).as_secs(), self.asks);
+            self.reset();
+            return Some(line);
+        };
+        if refresh.is_some() { self.asks += 1; }
+        if self.since.is_none() {
+            self.since = Some(now);
+            self.reason = reason;
+            self.last_refresh =
+                refresh.unwrap_or("none-yet").to_string();
+            return Some(format!(
+                "homestead feed stale: reason={reason} \
+                 stamp_age_ms={stamp_age_ms} refresh ask {} \
+                 (repeats counted, recovery logged)",
+                self.last_refresh));
+        }
+        if reason != self.reason {
+            let was = self.reason;
+            self.reason = reason;
+            if let Some(r) = refresh {
+                self.last_refresh = r.to_string();
+            }
+            return Some(format!(
+                "homestead feed stale: reason {was} -> {reason} \
+                 stamp_age_ms={stamp_age_ms} asks={}",
+                self.asks));
+        }
+        if let Some(r) = refresh {
+            if r != self.last_refresh {
+                let was = std::mem::replace(
+                    &mut self.last_refresh, r.to_string());
+                return Some(format!(
+                    "homestead feed stale: refresh ask result \
+                     {was} -> {r} stamp_age_ms={stamp_age_ms} \
+                     asks={}", self.asks));
+            }
+        }
+        None
+    }
+}
+
 /// Config write debounce: save after 750ms quiet, at most
 /// 5s after the first unsaved change, or immediately on an
 /// explicit flush (quit, drag end, bin drop).
@@ -1111,6 +1177,7 @@ fn main() {
             // immediate, successes in a 5-min heartbeat
             // (see FeedLog; patched 2026-12-30).
             let mut feed_log = FeedLog::default();
+            let mut stale_log = StaleLog::default();
             loop {
                 if on.load(std::sync::atomic::Ordering::Relaxed) {
                     counters.feed_polls.fetch_add(
@@ -1242,6 +1309,11 @@ fn main() {
                     let frozen = not_modified && last_200
                         .map(|t| t.elapsed() >= Duration::from_secs(60))
                         .unwrap_or(false);
+                    // Refresh asks repeat every 10s while
+                    // stale/frozen; logging is transition-only
+                    // (see StaleLog) so an outage is two lines,
+                    // not one every 10s.
+                    let mut refresh_kind: Option<String> = None;
                     if (stale || frozen) && last_refresh_post
                         .map(|t| t.elapsed()
                             >= Duration::from_secs(10))
@@ -1250,13 +1322,30 @@ fn main() {
                         let refresh = client
                             .post("http://127.0.0.1:18780/widgets/refresh")
                             .send();
-                        diag_write(
-                            DIAG_ON.load(std::sync::atomic::Ordering::Relaxed),
-                            format!("homestead feed stale: refresh ask {}",
-                                match &refresh {
-                                    Ok(r) => format!("http {}", r.status().as_u16()),
-                                    Err(e) => format!("error: {e}"),
-                                }));
+                        refresh_kind = Some(match &refresh {
+                            Ok(r) => format!("http {}", r.status().as_u16()),
+                            Err(e) => format!("error: {e}"),
+                        });
+                    }
+                    {
+                        let stamp_age = last_stamp.map(|t| {
+                            std::time::SystemTime::now()
+                                .duration_since(
+                                    std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64 - t)
+                                .unwrap_or(-1)
+                        }).unwrap_or(-1);
+                        let reason = if stale { Some("stale") }
+                            else if frozen { Some("frozen") }
+                            else { None };
+                        if let Some(line) = stale_log.observe(
+                            reason, stamp_age,
+                            refresh_kind.as_deref(), Instant::now()) {
+                            diag_write(
+                                DIAG_ON.load(
+                                    std::sync::atomic::Ordering::Relaxed),
+                                line);
+                        }
                     }
                     // 304: consumer keeps its last snapshot;
                     // sending nothing also skips the compare.
@@ -1281,6 +1370,8 @@ fn main() {
                     }
                 } else {
                     // Paused: block until woken. No timer, no poll.
+                    // A stale episode does not span the pause.
+                    stale_log.reset();
                     match homestead_wake_rx.recv() {
                         Ok(()) => {
                             counters.feed_wakes.fetch_add(
@@ -4626,7 +4717,8 @@ mod updater_lock_tests {
 
 #[cfg(test)]
 mod log_tests {
-    use super::{rotate_diag_log_at, RepeatThrottle};
+    use super::{rotate_diag_log_at, RepeatThrottle, StaleLog};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn rotation_deletes_old_backup_first() {
@@ -4665,6 +4757,41 @@ mod log_tests {
         assert_eq!(t.decide("b", true), (true, 2));
         // Same line after the window writes again.
         assert_eq!(t.decide("b", false), (true, 0));
+    }
+
+    #[test]
+    fn stale_log_is_transition_only() {
+        let t0 = Instant::now();
+        let mut log = StaleLog::default();
+        assert!(log.observe(None, 100, None, t0).is_none());
+        let line = log.observe(Some("stale"), 31_000,
+            Some("http 200"), t0).unwrap();
+        assert!(line.contains("reason=stale"), "{line}");
+        assert!(line.contains("stamp_age_ms=31000"), "{line}");
+        // Steady repeats (the old every-10s flood) stay silent.
+        for i in 1..6u64 {
+            assert!(log.observe(Some("stale"),
+                31_000 + i as i64 * 10_000, Some("http 200"),
+                t0 + Duration::from_secs(i * 10)).is_none());
+        }
+        // Refresh result change logs once.
+        let line = log.observe(Some("stale"), 95_000,
+            Some("error: refused"),
+            t0 + Duration::from_secs(65)).unwrap();
+        assert!(line.contains("http 200 -> error: refused"), "{line}");
+        // Recovery logs duration + total asks, then silence.
+        let line = log.observe(None, 200, None,
+            t0 + Duration::from_secs(90)).unwrap();
+        assert!(line.contains("recovered"), "{line}");
+        assert!(line.contains("for 90s"), "{line}");
+        assert!(line.contains("7 refresh ask(s)"), "{line}");
+        assert!(log.observe(None, 200, None,
+            t0 + Duration::from_secs(95)).is_none());
+        // A later frozen episode is a fresh transition.
+        let line = log.observe(Some("frozen"), 500,
+            Some("http 200"),
+            t0 + Duration::from_secs(200)).unwrap();
+        assert!(line.contains("reason=frozen"), "{line}");
     }
 }
 
