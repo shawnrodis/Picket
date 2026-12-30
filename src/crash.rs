@@ -357,7 +357,7 @@ mod tests {
         assert!(line.contains("version=1.3.0"), "{line}");
         assert!(line.contains("build=abc123"), "{line}");
         assert!(line.contains("os=Windows 11"), "{line}");
-        assert!(line.contains("uptime=1.5h"), "{line}");
+        assert!(line.contains("uptime=90m"), "{line}");
         assert!(line.contains("update=up to date"), "{line}");
         assert!(!line.contains('\n'), "{line}");
     }
