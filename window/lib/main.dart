@@ -254,6 +254,8 @@ void main(List<String> args) {
   _windowMode = mode;
   _windowId = id;
   installCrashHandlers();
+  SchedulerBinding.instance
+      .addTimingsCallback(stallTimingsCallback);
   diagLog('${DateTime.now().toIso8601String()} startup: window '
       'mode=$mode id=$id version=$_appVersion '
       'os=${Platform.operatingSystem}');
@@ -1020,6 +1022,53 @@ Future<void> flushDiagLog() async {
   } catch (_) {}
 }
 
+/// UI freeze watchdog decision: a frame stall over 2s
+/// logs once, repeats inside 60s dedupe (one freeze can
+/// deliver a burst of long frames). Pure, clock injectable.
+class UiStallWatchdog {
+  UiStallWatchdog({
+    this.threshold = const Duration(seconds: 2),
+    this.dedupeWindow = const Duration(seconds: 60),
+  });
+  final Duration threshold;
+  final Duration dedupeWindow;
+  DateTime? _lastLoggedAt;
+  int suppressed = 0;
+
+  bool allow(Duration stall, DateTime now) {
+    if (stall <= threshold) return false;
+    if (_lastLoggedAt != null &&
+        now.difference(_lastLoggedAt!) < dedupeWindow) {
+      suppressed++;
+      return false;
+    }
+    _lastLoggedAt = now;
+    return true;
+  }
+}
+
+final UiStallWatchdog _stallWatchdog = UiStallWatchdog();
+
+/// Frame-timing freeze watchdog for every window process
+/// (picket + settings): a stall over 2s logs once.
+void stallTimingsCallback(List<FrameTiming> timings) {
+  for (final t in timings) {
+    if (_stallWatchdog.allow(t.totalSpan, DateTime.now())) {
+      diagLog('${DateTime.now().toIso8601String()} '
+          'ui freeze watchdog: frame stall '
+          '${t.totalSpan.inMilliseconds}ms (>2000ms, '
+          'build=${t.buildDuration.inMilliseconds}ms '
+          'raster=${t.rasterDuration.inMilliseconds}ms '
+          'mode=$_windowMode id=$_windowId); logged once, '
+          'repeats deduped 60s');
+    }
+  }
+}
+
+/// Latest host health line seen in settings state, for
+/// crash reports written outside the widget tree.
+String _lastHealthLine = '';
+
 void diagLog(String line) {
   _diagPending.add(sanitizeDiagLine(line));
   _diagFlushTimer ??= Timer(const Duration(milliseconds: 500), () {
@@ -1117,22 +1166,29 @@ String _sanitizeForSend(String line) {
 /// copied-at header. Copying the whole log put the newest
 /// lines at the tail, where paste targets truncate — every
 /// paste showed the oldest head.
-String diagnosticsCopyText(String log, {DateTime? now}) {
+String diagnosticsCopyText(String log,
+    {DateTime? now, String healthLine = ''}) {
   if (log.isEmpty) return '';
+  final health = healthLine.trim();
+  final header = '${health.isEmpty ? '' : '$health\n'}'
+      'Picket diagnostics (copied '
+      '${(now ?? DateTime.now()).toIso8601String()}, newest ';
   final lines = log.split('\n');
   var start = lines.length;
   var chars = 0;
-  while (start > 0 && chars + lines[start - 1].length + 1 <= 24000) {
+  // Whole lines within ~24k including the health + header.
+  final budget = 24000 - header.length - 32;
+  while (start > 0 && chars + lines[start - 1].length + 1 <= budget) {
     start--;
     chars += lines[start].length + 1;
   }
   final kept = lines.length - start;
-  return 'Picket diagnostics (copied '
-      '${(now ?? DateTime.now()).toIso8601String()}, newest $kept of '
+  return '$header$kept of '
       '${lines.length} lines)\n${lines.sublist(start).join('\n')}';
 }
 
-String sendLogIssueUrl(String log, String version) {
+String sendLogIssueUrl(String log, String version,
+    {String healthLine = ''}) {
   const maxUrl = 6000;
   final base = 'https://github.com/shawnrodis/Picket/issues/new'
       '?title=${Uri.encodeComponent('Log report (Picket $version)')}'
@@ -1142,7 +1198,8 @@ String sendLogIssueUrl(String log, String version) {
       'Picket $version\n'
       'OS: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n\n'
       'Diagnostics log${truncated ? ' (newest lines only)' : ''}:\n'
-      '```\n$tail\n```\n';
+      '```\n${healthLine.trim().isEmpty ? '' : '${healthLine.trim()}\n'}'
+      '$tail\n```\n';
   final lines = log
       .split('\n')
       .map(_sanitizeForSend)
@@ -1236,7 +1293,14 @@ void writeCrashReport(String kind, Object error, StackTrace? stack) {
       tail = lines.skip(lines.length > 200 ? lines.length - 200 : 0)
           .join('\n');
     } catch (_) {}
-    final body = 'Picket crash report\n'
+    final health = _lastHealthLine.isNotEmpty
+        ? _lastHealthLine
+        : 'health: app=Picket version=$_appVersion '
+            'build=unknown os=${Platform.operatingSystem} '
+            '${Platform.operatingSystemVersion} '
+            'uptime=unknown update=unknown';
+    final body = '$health\n'
+        'Picket crash report\n'
         'time: ${now.toIso8601String()}\n'
         'version: $_appVersion\n'
         'os: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}\n'
@@ -5101,7 +5165,9 @@ class _SettingsPageState extends State<SettingsPage>
     try {
       await flushDiagLog();
       final raw = await File(diagnosticsLogPath()).readAsString();
-      final text = diagnosticsCopyText(raw);
+      final health = asString(_state['health']);
+      if (health.isNotEmpty) _lastHealthLine = health;
+      final text = diagnosticsCopyText(raw, healthLine: health);
       await Clipboard.setData(ClipboardData(
           text: text.isEmpty ? 'No diagnostics log yet.' : text));
     } catch (_) {
@@ -5121,8 +5187,10 @@ class _SettingsPageState extends State<SettingsPage>
     } catch (_) {}
     diagLog('${DateTime.now().toIso8601String()} send-log '
         'issue draft opened');
+    final health = asString(_state['health']);
+    if (health.isNotEmpty) _lastHealthLine = health;
     _action('openUrl', <String, dynamic>{
-      'url': sendLogIssueUrl(text, _appVersion),
+      'url': sendLogIssueUrl(text, _appVersion, healthLine: health),
     });
   }
 

@@ -412,6 +412,19 @@ fn diag_write(enabled: bool, line: String) {
 /// OS name + version/build for the startup line (bare
 /// consts::OS says "windows", not which build). Best-effort.
 fn os_version_string() -> String {
+    // Cached: the health line asks on every settings state
+    // build, and the registry answer never changes mid-run.
+    static CACHE: std::sync::OnceLock<String> =
+        std::sync::OnceLock::new();
+    if let Some(v) = CACHE.get() {
+        return v.clone();
+    }
+    let value = os_version_string_uncached();
+    let _ = CACHE.set(value.clone());
+    value
+}
+
+fn os_version_string_uncached() -> String {
     // Registry API reads (patched 2026-12-28; was four hidden
     // reg.exe spawns on every launch — an unsigned app shelling
     // out to reg.exe at startup is a Defender heuristic staple).
@@ -628,6 +641,11 @@ struct Host {
     restart_retry_after: Instant,
     last_tick_at: Instant,
     last_heartbeat: Instant,
+    /// UI freeze watchdog (host loop): last stall line, so a
+    /// wedged stretch logs once and repeats dedupe for 60s.
+    last_stall_log: Option<Instant>,
+    /// Last health-snapshot refresh for crash/export lines.
+    last_health_snapshot: Instant,
     started_at: Instant,
     /// New build must stay up 20s to prove healthy; repeated
     /// early deaths roll back to the previous version.
@@ -1308,6 +1326,8 @@ fn main() {
         restart_retry_after: Instant::now(),
         last_tick_at: Instant::now(),
         last_heartbeat: Instant::now(),
+        last_stall_log: None,
+        last_health_snapshot: Instant::now(),
         started_at: Instant::now(),
         health_pending: matches!(health,
             updater::HealthAction::Pending { .. }),
@@ -1383,6 +1403,7 @@ fn main() {
         recycle_cache: None,
         recycle_place_sig: String::new(),
     };
+    host.refresh_health_snapshot();
     updater::update_log(format!(
         "{} server_mode={}",
         updater::status_line(),
@@ -1430,7 +1451,52 @@ fn post_camera_setting(tx: std::sync::mpsc::Sender<Option<Value>>, body: Value) 
     });
 }
 
+/// UI freeze watchdog decision for the host loop, which
+/// sleeps at most 500ms: a tick gap over 2s (but not a
+/// sleep/hibernate gap, handled as resume) is a stall.
+/// Logs once; repeats inside 60s dedupe. Pure.
+fn stall_should_log(
+    tick_gap: Duration, since_last_log: Option<Duration>,
+) -> bool {
+    tick_gap > Duration::from_secs(2)
+        && tick_gap <= Duration::from_secs(90)
+        && since_last_log
+            .map(|d| d >= Duration::from_secs(60))
+            .unwrap_or(true)
+}
+
 impl Host {
+    /// One-line health summary leading every copied/shared
+    /// log: version/build/OS/uptime/update status.
+    fn health_line(&self) -> String {
+        let update = if let Some(staged) = &self.staged {
+            format!("staged {} waiting restart", staged.tag)
+        } else if self.download_rx.is_some() {
+            "downloading update".to_string()
+        } else if let Some(u) = &self.update {
+            if u.offer {
+                format!("update {} available", u.tag)
+            } else if !self.update_terminal.is_empty() {
+                self.update_terminal.clone()
+            } else {
+                "up to date".to_string()
+            }
+        } else if !self.update_terminal.is_empty() {
+            self.update_terminal.clone()
+        } else {
+            "not checked".to_string()
+        };
+        crash::health_summary_line(
+            updater::VERSION, crash::BUILD_STAMP,
+            &os_version_string(),
+            Some(self.startup.elapsed().as_secs()), &update)
+    }
+
+    fn refresh_health_snapshot(&mut self) {
+        crash::set_health_snapshot(self.health_line());
+        self.last_health_snapshot = Instant::now();
+    }
+
     fn shutdown(&mut self) {
         // Session end: a start with no matching end means
         // crash/kill/power loss.
@@ -2187,6 +2253,20 @@ impl Host {
         // and the failure backoff covers it when it lags.
         let tick_gap = self.last_tick_at.elapsed();
         self.last_tick_at = Instant::now();
+        if stall_should_log(
+            tick_gap,
+            self.last_stall_log.map(|t| t.elapsed()),
+        ) {
+            self.last_stall_log = Some(Instant::now());
+            self.diag_log(format!(
+                "ui freeze watchdog: host tick stall {}ms \
+                 (>2000ms); logged once, repeats deduped 60s",
+                tick_gap.as_millis()));
+        }
+        if self.last_health_snapshot.elapsed()
+            >= Duration::from_secs(30) {
+            self.refresh_health_snapshot();
+        }
         if tick_gap > Duration::from_secs(90) {
             self.maybe_check_on_resume("wake");
             // Wake from sleep/hibernate: the Homestead widget
@@ -3249,6 +3329,7 @@ impl Host {
             "updatePhase": lock.phase,
             "updateProgress": lock.progress,
             "updateTerminal": self.update_terminal,
+            "health": self.health_line(),
             "version": updater::VERSION,
             "firstLaunch": self.first_launch,
             "hasBackup": has_backup,
@@ -3931,6 +4012,7 @@ impl Host {
         let mut known = true;
         match action_name.as_str() {
             "exportDiagnostics" => {
+                self.refresh_health_snapshot();
                 match crash::export_diagnostics("manual", false) {
                     Some(name) => {
                         self.status = format!(
@@ -4831,6 +4913,20 @@ mod idle_tests {
             false, &[widget(1, true)], 0, false, false,
             &HashSet::new()) { before } else { 0 };
         assert_eq!((before, after_rolled), (30, 0));
+    }
+    #[test]
+    fn stall_watchdog_logs_once_deduped() {
+        assert!(!stall_should_log(Duration::from_secs(2), None));
+        assert!(stall_should_log(
+            Duration::from_millis(2500), None));
+        assert!(!stall_should_log(
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10))));
+        assert!(stall_should_log(
+            Duration::from_secs(5),
+            Some(Duration::from_secs(61))));
+        // Sleep/hibernate gap is resume, not a freeze.
+        assert!(!stall_should_log(Duration::from_secs(600), None));
     }
     #[test]
     fn payload_gating() {

@@ -95,6 +95,138 @@ pub fn update_log(line: String) {
     }
 }
 
+// ------------------------------------------- pre-update checks
+//
+// Before an update downloads, the log records free disk
+// space (warn when it looks insufficient for the download,
+// staging, backup, and install) and, from the GitHub check
+// response, clock skew against the server Date header
+// (warn past 5 minutes — a skewed clock breaks TLS and
+// freshness checks in ways that look like network faults).
+// Both are logging only: neither blocks the update, whose
+// existing download/verify failure handling still decides.
+
+/// Free space an update wants on the download/install
+/// volume: the asset three times over (download, staged
+/// copy, rollback backup) plus headroom for the unpacked
+/// install. An unknown asset size still wants the headroom.
+pub fn update_disk_needed_bytes(asset_size: u64) -> u64 {
+    asset_size.saturating_mul(3) + 128 * 1024 * 1024
+}
+
+/// True when known free space covers the need. Unknown
+/// free space is logged as unknown, never warned on.
+pub fn disk_space_sufficient(free: Option<u64>, needed: u64) -> bool {
+    free.map(|f| f >= needed).unwrap_or(false)
+}
+
+/// Clock skew warning threshold: strictly over 5 minutes
+/// between the local clock and GitHub's Date header.
+pub const CLOCK_SKEW_WARN_SECS: i64 = 300;
+
+/// Signed skew in seconds (local minus server) from an
+/// HTTP Date header value, or None when unparseable. Pure.
+pub fn clock_skew_secs(date_header: &str, local_epoch: i64)
+    -> Option<i64>
+{
+    let server = chrono::DateTime::parse_from_rfc2822(
+        date_header.trim()).ok()?;
+    Some(local_epoch - server.timestamp())
+}
+
+pub fn clock_skew_warns(skew_secs: Option<i64>) -> bool {
+    skew_secs.map(|s| s.abs() > CLOCK_SKEW_WARN_SECS)
+        .unwrap_or(false)
+}
+
+static CLOCK_SKEW_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// One clock-skew warning per session, from any GitHub
+/// response's Date header. Logging only.
+fn log_clock_skew(headers: &reqwest::header::HeaderMap) {
+    use std::sync::atomic::Ordering;
+    if CLOCK_SKEW_LOGGED.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(date) = headers.get(reqwest::header::DATE)
+        .and_then(|h| h.to_str().ok()) else { return };
+    let local = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0);
+    let skew = clock_skew_secs(date, local);
+    if clock_skew_warns(skew) {
+        CLOCK_SKEW_LOGGED.store(true, Ordering::SeqCst);
+        update_log(format!(
+            "clock skew warning: local clock differs from \
+             GitHub Date by {}s (>300s); logging only, \
+             update continues",
+            skew.unwrap_or(0)));
+    }
+}
+
+/// Free bytes available to this user on the volume holding
+/// `path`. Windows asks GetDiskFreeSpaceExW directly (no
+/// child process); other platforms parse `df -kP`.
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_to_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide()
+            .chain(std::iter::once(0)).collect();
+        let mut free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free,
+                std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        if ok != 0 { return Some(free); }
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new("/bin/df")
+            .arg("-kP").arg(path).output().ok()?;
+        if !out.status.success() { return None; }
+        parse_df_available_kb(&String::from_utf8_lossy(&out.stdout))
+            .map(|kb| kb.saturating_mul(1024))
+    }
+}
+
+/// Available KiB from `df -kP` output (4th column). Pure.
+fn parse_df_available_kb(text: &str) -> Option<u64> {
+    text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// Log free disk space before an update download, warning
+/// when it looks insufficient. Logging only.
+fn log_free_disk_before_update(asset_size: u64, cache: &Path) {
+    let _ = std::fs::create_dir_all(cache);
+    let needed = update_disk_needed_bytes(asset_size);
+    let free = free_disk_bytes(cache);
+    let fmt = |v: Option<u64>| v
+        .map(|b| format!("{}MiB", b / (1024 * 1024)))
+        .unwrap_or_else(|| "unknown".into());
+    let insufficient = free.is_some()
+        && !disk_space_sufficient(free, needed);
+    update_log(format!(
+        "update pre-check: free disk cache={} needed~={} \
+         asset={}{}",
+        fmt(free), fmt(Some(needed)), fmt(Some(asset_size)),
+        if insufficient {
+            " WARNING insufficient free disk space for \
+             update; logging only, update continues"
+        } else { "" }));
+}
+
 /// Delay until the next automatic check. Success: 5 min ±
 /// jitter. Failure: backoff ladder by consecutive failures.
 /// A server-provided retry-after (rate limit) wins when longer,
@@ -636,6 +768,7 @@ fn check() -> CheckOutcome {
         // the network return without any press.
         Err(e) => return fail(format!("network: {}", trim_err(&e)), None),
     };
+    log_clock_skew(resp.headers());
     let status = resp.status();
     if status.as_u16() == 304 {
         // Unchanged release; a 304 does not count against the
@@ -795,11 +928,13 @@ fn lower_download_thread_priority() {}
 
 fn download_and_stage(info: &UpdateInfo, force: bool)
     -> Result<StagedUpdate, String> {
+    log_free_disk_before_update(info.size, &update_cache_dir());
     let client = reqwest::blocking::Client::builder()
         .user_agent("Picket").timeout(Duration::from_secs(180)).build()
         .map_err(|e| e.to_string())?;
     let resp = client.get(&info.installer_url).send()
         .map_err(|e| format!("download: {}", trim_err(&e)))?;
+    log_clock_skew(resp.headers());
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status().as_u16()));
     }
@@ -1345,6 +1480,32 @@ mod tests {
                 "Picket-Setup-v1.3.0.exe|123|2026-12-27T00:00:00Z|sha256:abcdef0123456789"),
             "Picket-Setup-v1.3.0.exe@2026-12-27T00:00:00Z digest=abcdef012345");
         assert_eq!(fingerprint_short(""), "none recorded");
+    }
+
+    #[test]
+    fn pre_update_disk_and_clock_skew() {
+        assert_eq!(update_disk_needed_bytes(0), 128 * 1024 * 1024);
+        assert_eq!(update_disk_needed_bytes(10_000_000),
+            30_000_000 + 128 * 1024 * 1024);
+        assert!(!disk_space_sufficient(None, 1));
+        assert!(disk_space_sufficient(Some(100), 100));
+        assert!(!disk_space_sufficient(Some(99), 100));
+        // Wed, 30 Dec 2026 12:00:00 GMT = epoch below.
+        let server = chrono::DateTime::parse_from_rfc2822(
+            "Wed, 30 Dec 2026 12:00:00 GMT").unwrap().timestamp();
+        assert_eq!(clock_skew_secs(
+            "Wed, 30 Dec 2026 12:00:00 GMT", server), Some(0));
+        assert_eq!(clock_skew_secs(
+            "Wed, 30 Dec 2026 12:00:00 GMT", server + 301),
+            Some(301));
+        assert!(!clock_skew_warns(Some(300)));
+        assert!(clock_skew_warns(Some(301)));
+        assert!(clock_skew_warns(Some(-301)));
+        assert!(!clock_skew_warns(None));
+        assert_eq!(clock_skew_secs("not a date", server), None);
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n                  /dev/disk1 1000000 400000 600000 40% /\n";
+        assert_eq!(parse_df_available_kb(df), Some(600000));
+        assert_eq!(parse_df_available_kb(""), None);
     }
 
     #[test]

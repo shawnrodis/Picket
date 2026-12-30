@@ -456,6 +456,34 @@ void sendLogTests() {
     expect(url, contains('newest%20lines%20only'));
   });
 
+  test('health line leads copy and send log; stall dedupes', () {
+    const health = 'health: app=Picket version=1.3.0 build=abc '
+        'os=windows uptime=5m update=up to date';
+    final copied = diagnosticsCopyText('one\ntwo',
+        now: DateTime(2026, 12, 30), healthLine: health);
+    expect(copied.split('\n').first, health);
+    final big = diagnosticsCopyText('x' * 100000,
+        now: DateTime(2026, 12, 30), healthLine: health);
+    expect(big.split('\n').first, health);
+    expect(big.length, lessThan(24500));
+    final url = sendLogIssueUrl('a log line', '1.3.0',
+        healthLine: health);
+    expect(Uri.decodeComponent(url),
+        contains('```\nhealth: app=Picket'));
+    final w = UiStallWatchdog();
+    final t0 = DateTime(2026, 12, 30, 12);
+    expect(w.allow(const Duration(seconds: 2), t0), isFalse);
+    expect(w.allow(const Duration(milliseconds: 2500), t0), isTrue);
+    expect(
+        w.allow(const Duration(seconds: 5),
+            t0.add(const Duration(seconds: 10))),
+        isFalse);
+    expect(
+        w.allow(const Duration(seconds: 5),
+            t0.add(const Duration(seconds: 61))),
+        isTrue);
+  });
+
   test('send log url redacts again and handles empty', () {
     final url = sendLogIssueUrl(
         r'login token=abc123 from 192.168.1.50 at C:\Users\someone\file',

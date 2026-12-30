@@ -17,6 +17,61 @@ pub const BUILD_STAMP: &str = match option_env!("PICKET_BUILD_STAMP") {
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static WRITING: AtomicBool = AtomicBool::new(false);
 
+/// Latest health summary from the host (version/build/OS/
+/// uptime/update status), refreshed periodically and before
+/// an export, so crash reports and diagnostics exports lead
+/// with it even though this module does not own that state.
+static HEALTH_SNAPSHOT: std::sync::Mutex<String> =
+    std::sync::Mutex::new(String::new());
+
+pub fn set_health_snapshot(line: String) {
+    if let Ok(mut slot) = HEALTH_SNAPSHOT.lock() {
+        *slot = line;
+    }
+}
+
+/// One-line health summary placed FIRST in every copied or
+/// shared log. Pure: fields flattened and capped, missing
+/// values say unknown instead of guessing.
+pub fn health_summary_line(
+    version: &str, build: &str, os: &str,
+    uptime_secs: Option<u64>, update_status: &str,
+) -> String {
+    fn clean(v: &str, max: usize) -> String {
+        let flat = v.split_whitespace().collect::<Vec<_>>().join(" ");
+        let s = if flat.is_empty() { "unknown".to_string() } else { flat };
+        if s.chars().count() > max {
+            format!("{}…", s.chars().take(max - 1).collect::<String>())
+        } else { s }
+    }
+    let uptime = match uptime_secs {
+        None => "unknown".to_string(),
+        Some(secs) if secs < 120 => format!("{secs}s"),
+        Some(secs) if secs < 7200 => format!("{}m", secs / 60),
+        Some(secs) => format!("{:.1}h", secs as f64 / 3600.0),
+    };
+    format!(
+        "health: app=Picket version={} build={} os={} \
+         uptime={} update={}",
+        clean(version, 24), clean(build, 64), clean(os, 80),
+        uptime, clean(update_status, 120))
+}
+
+/// The health line for a crash/export right now: the host
+/// snapshot when set, else a fallback naming what this
+/// module knows (uptime/update unknown, never guessed).
+pub fn health_line() -> String {
+    if let Ok(slot) = HEALTH_SNAPSHOT.lock() {
+        if !slot.is_empty() {
+            return slot.clone();
+        }
+    }
+    health_summary_line(
+        env!("CARGO_PKG_VERSION"), BUILD_STAMP,
+        &format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        None, "unknown")
+}
+
 /// Redact home paths (username), IP addresses (loopback kept),
 /// and credential-looking key=value pairs from a log line.
 pub fn sanitize(line: &str) -> String {
@@ -151,6 +206,8 @@ fn write_report_inner(kind: &str, detail: &str) -> Option<String> {
     let path = unique_path(&dir, &stamp)?;
     let thread = std::thread::current();
     let mut body = String::new();
+    body.push_str(&health_line());
+    body.push('\n');
     body.push_str("Picket crash report\n");
     body.push_str(&format!("time: {}\n", now.format("%Y-%m-%d %H:%M:%S%.3f %:z")));
     body.push_str(&format!("version: {}\n", env!("CARGO_PKG_VERSION")));
@@ -227,6 +284,8 @@ pub fn export_diagnostics(reason: &str, automatic: bool)
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(500);
     let mut body = String::new();
+    body.push_str(&health_line());
+    body.push('\n');
     body.push_str("Picket diagnostics export\n");
     body.push_str(&format!("time: {}\n",
         now.format("%Y-%m-%d %H:%M:%S%.3f %:z")));
@@ -287,6 +346,20 @@ mod tests {
             "feed 127.0.0.1:18780 http 200");
         assert_eq!(sanitize("host 192.168.1.5 down"), "host [ip] down");
         assert_eq!(sanitize("token=abc123 done"), "token=[redacted] done");
+    }
+
+    #[test]
+    fn health_line_carries_version_build_os_uptime_update() {
+        let line = health_summary_line(
+            "1.3.0", "abc123", "Windows 11 build 26100",
+            Some(5400), "up to date");
+        assert!(line.starts_with("health: app=Picket "), "{line}");
+        assert!(line.contains("version=1.3.0"), "{line}");
+        assert!(line.contains("build=abc123"), "{line}");
+        assert!(line.contains("os=Windows 11"), "{line}");
+        assert!(line.contains("uptime=1.5h"), "{line}");
+        assert!(line.contains("update=up to date"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
     }
 
     #[test]
