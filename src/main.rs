@@ -58,6 +58,9 @@ struct IdleCounters {
     state_builds: std::sync::atomic::AtomicU64,
     state_sends: std::sync::atomic::AtomicU64,
     rolled_builds_skipped: std::sync::atomic::AtomicU64,
+    /// Safety ticks where a window's cheap probe showed no
+    /// external change, so its full state build was skipped.
+    safety_builds_skipped: std::sync::atomic::AtomicU64,
     settings_builds_skipped: std::sync::atomic::AtomicU64,
     icon_hits: std::sync::atomic::AtomicU64,
     icon_misses: std::sync::atomic::AtomicU64,
@@ -76,7 +79,7 @@ impl IdleCounters {
             "counters feed_polls={} feed_wakes={} state_builds={} \
              state_sends={} rolled_skipped={} settings_skipped={} \
              icon_hits={} icon_misses={} icon_invalidated={} \
-             icon_reextracted={} \
+             icon_reextracted={} safety_skipped={} \
              portal_hits={} config_writes={} config_coalesced={}",
             self.feed_polls.load(R), self.feed_wakes.load(R),
             self.state_builds.load(R), self.state_sends.load(R),
@@ -85,6 +88,7 @@ impl IdleCounters {
             self.icon_hits.load(R), self.icon_misses.load(R),
             self.icon_invalidations.load(R),
             self.icon_reextracts.load(R),
+            self.safety_builds_skipped.load(R),
             self.portal_hits.load(R), self.config_writes.load(R),
             self.config_marks_coalesced.load(R))
     }
@@ -807,6 +811,10 @@ struct Host {
     menu_open: bool,
     last_screen_check: Instant,
     last_state_build: Instant,
+    /// Last urgent/forced pass that rebuilt every window; the
+    /// 2s safety tick forces another once this is
+    /// SAFETY_FULL_REBUILD_SECS old.
+    last_full_state_build: Instant,
     last_seq_sig: (u64, u64, u64),
     /// State JSON is rebuilt only when something it contains
     /// changed (plus a 2s safety refresh), not every 150ms:
@@ -852,6 +860,41 @@ const ICON_SOURCE_CHECK_SECS: u64 = 30;
 
 fn source_check_due(elapsed: Duration) -> bool {
     elapsed >= Duration::from_secs(ICON_SOURCE_CHECK_SECS)
+}
+
+/// Full safety rebuild cadence. The 2s safety tick only runs
+/// cheap probes (portal folder mtime, recycle count); a full
+/// rebuild of every window happens on an urgent change, a
+/// probe hit, or this often — aligned with the icon source
+/// check, so icon artwork changes land on the same schedule
+/// they already did. Before this, every window rebuilt (and
+/// stat'ed every item) every 2s: ~24k builds/hour on desktop.
+const SAFETY_FULL_REBUILD_SECS: u64 = 30;
+
+fn safety_skip(urgent: bool, forced: bool, probe_changed: bool)
+    -> bool {
+    !urgent && !forced && !probe_changed
+}
+
+/// Portal probe: changed when there is no cached listing, the
+/// folder mtime moved, or the listing is due its 30s
+/// revalidation anyway.
+fn portal_probe_changed(
+    cache: Option<(Duration, Option<std::time::SystemTime>)>,
+    dir_mtime: Option<std::time::SystemTime>) -> bool {
+    match cache {
+        None => true,
+        Some((age, cached_mtime)) =>
+            cached_mtime != dir_mtime
+                || age >= Duration::from_secs(SAFETY_FULL_REBUILD_SECS),
+    }
+}
+
+/// Recycle probe: changed when the count/bytes the bin window
+/// shows moved (or were never read).
+fn recycle_probe_changed(old: Option<(u64, u64)>,
+                         new: (u64, u64)) -> bool {
+    old != Some(new)
 }
 
 /// Invalidation stamp for a file: mtime + size. Shell
@@ -1486,6 +1529,8 @@ fn main() {
             - Duration::from_secs(1),
         last_state_build: Instant::now()
             - Duration::from_secs(1),
+        last_full_state_build: Instant::now()
+            - Duration::from_secs(SAFETY_FULL_REBUILD_SECS),
         last_seq_sig: (0, 0, 0),
         portal_cache: HashMap::new(),
         state_dirty: true,
@@ -2989,6 +3034,19 @@ impl Host {
         self.state_dirty = false;
         self.last_seq_sig = seq_sig;
         self.last_state_build = Instant::now();
+        // Safety tick (not urgent): each window first answers a
+        // cheap probe for the external inputs events cannot
+        // see — portal folder contents, recycle count. No
+        // probe hit, no rebuild (settings/toast included:
+        // their marker-file/uptime reads refresh on the forced
+        // pass, and a download in flight still builds). A
+        // forced full pass runs every SAFETY_FULL_REBUILD_SECS
+        // so nothing external can go stale past that.
+        let forced = urgent || self.last_full_state_build.elapsed()
+            >= Duration::from_secs(SAFETY_FULL_REBUILD_SECS);
+        if forced {
+            self.last_full_state_build = Instant::now();
+        }
         for key in desired {
             // Hidden (minimized) settings: no state build, no
             // send, no repaint. Restoring reports visible and
@@ -3016,6 +3074,16 @@ impl Host {
                         1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
+            }
+            // Probe only on a safety tick: it has side effects
+            // (recycle cache refresh) an urgent/forced pass
+            // does not need.
+            let probe_changed = !urgent && !forced
+                && self.safety_probe_changed(&key);
+            if safety_skip(urgent, forced, probe_changed) {
+                self.counters.safety_builds_skipped.fetch_add(
+                    1, std::sync::atomic::Ordering::Relaxed);
+                continue;
             }
             self.counters.state_builds.fetch_add(
                 1, std::sync::atomic::Ordering::Relaxed);
@@ -3054,6 +3122,54 @@ impl Host {
                                 self.cfg.diagnostics_enabled, line);
                         }
                     } else { c.writer = None; }
+                }
+            }
+        }
+    }
+
+    /// Cheap external-change probe for one window on a safety
+    /// tick. Everything else a state carries (config, desktop
+    /// items, feed data, peek, sequencer) already flags an
+    /// urgent rebuild when it changes.
+    fn safety_probe_changed(&mut self, key: &str) -> bool {
+        match key {
+            // Download progress is the one settings field that
+            // moves without an event; the rest (health uptime,
+            // backups, fleet marker) refreshes on the forced
+            // pass instead of re-reading marker files every 2s.
+            "settings" => self.download_rx.is_some(),
+            "toast" => false,
+            "recycle" => {
+                let fresh = self.recycle_cache
+                    .filter(|(t, ..)| t.elapsed()
+                        < Duration::from_secs(5));
+                if fresh.is_some() { return false; }
+                let old = self.recycle_cache.map(|(_, c, b)| (c, b));
+                let new = win::recycle_bin_info().unwrap_or((0, 0));
+                if old.map(|(c, _)| c) != Some(new.0) {
+                    self.diag_log(format!(
+                        "bin items={} bytes={}", new.0, new.1));
+                }
+                self.recycle_cache =
+                    Some((Instant::now(), new.0, new.1));
+                recycle_probe_changed(old, new)
+            }
+            _ => {
+                let id: u64 = key.trim_start_matches("picket:")
+                    .parse().unwrap_or(0);
+                let Some(fence) = self.cfg.fences.iter()
+                    .find(|f| f.id == id) else { return true };
+                match fence.kind() {
+                    FenceKind::Portal { path } => {
+                        let dir = self.portal_nav.get(&id).cloned()
+                            .unwrap_or_else(|| path.clone());
+                        let dir_mtime = std::fs::metadata(&dir)
+                            .and_then(|m| m.modified()).ok();
+                        let cache = self.portal_cache.get(&dir)
+                            .map(|(t, m, _)| (t.elapsed(), *m));
+                        portal_probe_changed(cache, dir_mtime)
+                    }
+                    FenceKind::Group { .. } => false,
                 }
             }
         }
@@ -4826,6 +4942,45 @@ mod scale_tests {
             2880.0, 1800.0, 2560.0, 1440.0);
         assert!((x - 1044.0).abs() < 0.5 && (w - 756.0).abs() < 0.5
             && (h - 368.0).abs() < 0.5);
+    }
+}
+
+#[cfg(test)]
+mod safety_probe_tests {
+    use super::{portal_probe_changed, recycle_probe_changed,
+                safety_skip};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn safety_skip_truth_table() {
+        assert!(safety_skip(false, false, false));
+        assert!(!safety_skip(true, false, false));
+        assert!(!safety_skip(false, true, false));
+        assert!(!safety_skip(false, false, true));
+    }
+
+    #[test]
+    fn portal_probe_tracks_mtime_and_age() {
+        let t = SystemTime::UNIX_EPOCH;
+        assert!(portal_probe_changed(None, Some(t)));
+        assert!(!portal_probe_changed(
+            Some((Duration::from_secs(2), Some(t))), Some(t)));
+        assert!(portal_probe_changed(
+            Some((Duration::from_secs(2), Some(t))),
+            Some(t + Duration::from_secs(1))));
+        // 30s revalidation even with an unchanged mtime.
+        assert!(portal_probe_changed(
+            Some((Duration::from_secs(30), Some(t))), Some(t)));
+        assert!(!portal_probe_changed(
+            Some((Duration::from_secs(2), None)), None));
+    }
+
+    #[test]
+    fn recycle_probe_tracks_count_and_bytes() {
+        assert!(recycle_probe_changed(None, (0, 0)));
+        assert!(!recycle_probe_changed(Some((3, 10)), (3, 10)));
+        assert!(recycle_probe_changed(Some((3, 10)), (4, 10)));
+        assert!(recycle_probe_changed(Some((3, 10)), (3, 11)));
     }
 }
 
