@@ -48,8 +48,8 @@ jobs:
         run: |
           $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
           "BUILD_START_EPOCH=$now" >> $env:GITHUB_ENV
-          Write-Host "ci-cache: event=${{ github.event_name }} rust_hit=${{ steps.cache-rust.outputs.cache-hit }} rust_key=${{ runner.os }}-${{ runner.arch }}-rust-stable-x86_64-pc-windows-gnu-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}"
-          Write-Host "ci-cache: pub_hit=${{ steps.cache-pub.outputs.cache-hit }} pub_key=${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('window/pubspec.yaml', '.github/workflows/windows.yml') }}"
+          Write-Host "ci-cache: event=${{ github.event_name }} rust_hit=${{ steps.cache-rust.outputs.cache-hit || 'miss' }} rust_key=${{ runner.os }}-${{ runner.arch }}-rust-stable-x86_64-pc-windows-gnu-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}"
+          Write-Host "ci-cache: pub_hit=${{ steps.cache-pub.outputs.cache-hit || 'miss' }} pub_key=${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('window/pubspec.yaml', '.github/workflows/windows.yml') }}"
           flutter --version | Select-Object -First 1
           rustc --version
       - name: Install MinGW (windres + GNU linker)
@@ -113,7 +113,7 @@ jobs:
           if ($size -le 0) { throw "installer is empty" }
           $sha = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
           $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:BUILD_START_EPOCH
-          Write-Host "ci-verify: version=$version asset=$(Split-Path $installer -Leaf) bytes=$size sha256=$sha build_duration_s=$elapsed rust_cache_hit=${{ steps.cache-rust.outputs.cache-hit }} pub_cache_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+          Write-Host "ci-verify: version=$version asset=$(Split-Path $installer -Leaf) bytes=$size sha256=$sha build_duration_s=$elapsed rust_cache_hit=${{ steps.cache-rust.outputs.cache-hit || 'miss' }} pub_cache_hit=${{ steps.cache-pub.outputs.cache-hit || 'miss' }}"
           python -m pip install --quiet bsdiff4
           if ($LASTEXITCODE -ne 0) { throw 'bsdiff4 install failed' }
           python tools/make_delta.py --app picket --version $version --platform windows --asset $installer --out-dir delta-out --repo shawnrodis/Picket --previous-pattern 'Picket-Setup-*.exe'
