@@ -50,8 +50,10 @@ fn visible_h(f: &Fence, ui_scale: f32, titlebar_h: f32) -> f32 {
 /// Idle-work counters (v1.3.0). Logged only on transitions
 /// (feed demand on/off, first state, deferred startup, icon
 /// refresh), never per tick: the numbers exist so idle claims
-/// come with counts, not vibes.
-#[derive(Default)]
+/// come with counts, not vibes. Each line also carries the
+/// build stamp and per-hour rates since the previous line,
+/// so a same-version patch proves itself (and its rate, not
+/// just cumulative totals) from any single log excerpt.
 struct IdleCounters {
     feed_polls: std::sync::atomic::AtomicU64,
     feed_wakes: std::sync::atomic::AtomicU64,
@@ -61,6 +63,13 @@ struct IdleCounters {
     /// Safety ticks where a window's cheap probe showed no
     /// external change, so its full state build was skipped.
     safety_builds_skipped: std::sync::atomic::AtomicU64,
+    /// Windows skipped on a feed-only pass: only live
+    /// Homestead widgets rebuild for new feed data.
+    feed_builds_skipped: std::sync::atomic::AtomicU64,
+    /// Full (urgent) vs feed-scoped state passes, so a high
+    /// build rate names its driver.
+    urgent_passes: std::sync::atomic::AtomicU64,
+    feed_passes: std::sync::atomic::AtomicU64,
     settings_builds_skipped: std::sync::atomic::AtomicU64,
     icon_hits: std::sync::atomic::AtomicU64,
     icon_misses: std::sync::atomic::AtomicU64,
@@ -71,24 +80,75 @@ struct IdleCounters {
     portal_hits: std::sync::atomic::AtomicU64,
     config_writes: std::sync::atomic::AtomicU64,
     config_marks_coalesced: std::sync::atomic::AtomicU64,
+    /// Snapshot at the previous counters line, for rates.
+    rate_prev: std::sync::Mutex<(Instant, u64, u64)>,
+}
+impl Default for IdleCounters {
+    fn default() -> Self {
+        use std::sync::atomic::AtomicU64 as A;
+        Self {
+            feed_polls: A::new(0), feed_wakes: A::new(0),
+            state_builds: A::new(0), state_sends: A::new(0),
+            rolled_builds_skipped: A::new(0),
+            safety_builds_skipped: A::new(0),
+            feed_builds_skipped: A::new(0),
+            urgent_passes: A::new(0), feed_passes: A::new(0),
+            settings_builds_skipped: A::new(0),
+            icon_hits: A::new(0), icon_misses: A::new(0),
+            icon_invalidations: A::new(0),
+            icon_reextracts: A::new(0), portal_hits: A::new(0),
+            config_writes: A::new(0),
+            config_marks_coalesced: A::new(0),
+            rate_prev: std::sync::Mutex::new((Instant::now(), 0, 0)),
+        }
+    }
+}
+
+/// Per-hour rate over a counters window; under a minute the
+/// extrapolation is noise, so the line says na (window_s
+/// still shows why).
+fn rate_per_hr(delta: u64, window_s: u64) -> Option<u64> {
+    (window_s >= 60).then(|| delta * 3600 / window_s)
 }
 impl IdleCounters {
     fn line(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed as R;
+        let builds = self.state_builds.load(R);
+        let hits = self.icon_hits.load(R);
+        let (window_s, builds_per_hr, icon_hits_per_hr) = {
+            let mut prev = self.rate_prev.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let window_s = prev.0.elapsed().as_secs();
+            let rates = (
+                window_s,
+                rate_per_hr(builds.saturating_sub(prev.1), window_s),
+                rate_per_hr(hits.saturating_sub(prev.2), window_s));
+            *prev = (Instant::now(), builds, hits);
+            rates
+        };
+        let rate = |r: Option<u64>| r.map(|v| v.to_string())
+            .unwrap_or_else(|| "na".into());
         format!(
-            "counters feed_polls={} feed_wakes={} state_builds={} \
-             state_sends={} rolled_skipped={} settings_skipped={} \
-             icon_hits={} icon_misses={} icon_invalidated={} \
-             icon_reextracted={} safety_skipped={} \
-             portal_hits={} config_writes={} config_coalesced={}",
+            "counters build={} window_s={} builds_per_hr={} \
+             icon_hits_per_hr={} feed_polls={} feed_wakes={} \
+             state_builds={} state_sends={} rolled_skipped={} \
+             settings_skipped={} icon_hits={} icon_misses={} \
+             icon_invalidated={} icon_reextracted={} \
+             safety_skipped={} feed_skipped={} urgent_passes={} \
+             feed_passes={} portal_hits={} config_writes={} \
+             config_coalesced={}",
+            crash::BUILD_STAMP, window_s, rate(builds_per_hr),
+            rate(icon_hits_per_hr),
             self.feed_polls.load(R), self.feed_wakes.load(R),
-            self.state_builds.load(R), self.state_sends.load(R),
+            builds, self.state_sends.load(R),
             self.rolled_builds_skipped.load(R),
             self.settings_builds_skipped.load(R),
-            self.icon_hits.load(R), self.icon_misses.load(R),
+            hits, self.icon_misses.load(R),
             self.icon_invalidations.load(R),
             self.icon_reextracts.load(R),
             self.safety_builds_skipped.load(R),
+            self.feed_builds_skipped.load(R),
+            self.urgent_passes.load(R), self.feed_passes.load(R),
             self.portal_hits.load(R), self.config_writes.load(R),
             self.config_marks_coalesced.load(R))
     }
@@ -134,6 +194,20 @@ fn feed_payload(widget: bool, live: bool) -> FeedPayload {
     if !widget { FeedPayload::None }
     else if live { FeedPayload::Live }
     else { FeedPayload::Frozen }
+}
+
+/// Is this picket showing live feed data right now? The one
+/// definition both the payload choice and the feed-scoped
+/// rebuild use, so a window is rebuilt for new feed data
+/// exactly when its state would carry it.
+#[allow(clippy::too_many_arguments)]
+fn widget_live(widget: bool, server_mode: bool,
+               widgets_enabled: bool, rolled_up: bool,
+               keep_open: bool, force_expand: bool,
+               peeking: bool, dart_visible: bool) -> bool {
+    widget && widgets_enabled && !server_mode
+        && (!rolled_up || keep_open || force_expand
+            || peeking || dart_visible)
 }
 
 /// Feed fetch logging (patched 2026-12-30): the old line
@@ -821,6 +895,14 @@ struct Host {
     /// building it stats every desktop item per picket, which
     /// was the host's idle CPU on a 24/7 server.
     state_dirty: bool,
+    /// New Homestead feed data only. Kept apart from
+    /// state_dirty: feed arrives every 2s while a widget is
+    /// live, and flagging it urgent rebuilt EVERY window
+    /// (rolled included, safety probe bypassed) per poll —
+    /// ~16k builds/hr on desktop, of which one window's
+    /// state actually changed. A feed pass rebuilds live
+    /// widgets plus any window whose safety probe hits.
+    feed_dirty: bool,
     was_peeking: bool,
     backups_cache: Option<(Instant, bool, Vec<String>)>,
     /// (queried at, item count, total bytes); SHQueryRecycleBinW
@@ -1534,6 +1616,7 @@ fn main() {
         last_seq_sig: (0, 0, 0),
         portal_cache: HashMap::new(),
         state_dirty: true,
+        feed_dirty: false,
         was_peeking: false,
         backups_cache: None,
         recycle_cache: None,
@@ -2530,7 +2613,8 @@ impl Host {
         while let Ok(data) = self.homestead_rx.try_recv() {
             if data != self.homestead {
                 self.homestead = data;
-                self.state_dirty = true;
+                // Feed-scoped, not urgent: see feed_dirty.
+                self.feed_dirty = true;
             }
         }
         while let Ok(ev) = self.dblclick_rx.try_recv() {
@@ -3027,13 +3111,22 @@ impl Host {
         // list) without burning idle CPU 7x a second.
         let urgent = self.state_dirty
             || seq_sig != self.last_seq_sig;
-        if !urgent && self.last_state_build.elapsed()
+        let feed = self.feed_dirty;
+        if !urgent && !feed && self.last_state_build.elapsed()
             < Duration::from_secs(if self.cfg.server_mode { 30 } else { 2 }) {
             return;
         }
         self.state_dirty = false;
+        self.feed_dirty = false;
         self.last_seq_sig = seq_sig;
         self.last_state_build = Instant::now();
+        if urgent {
+            self.counters.urgent_passes.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed);
+        } else if feed {
+            self.counters.feed_passes.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed);
+        }
         // Safety tick (not urgent): each window first answers a
         // cheap probe for the external inputs events cannot
         // see — portal folder contents, recycle count. No
@@ -3041,7 +3134,10 @@ impl Host {
         // their marker-file/uptime reads refresh on the forced
         // pass, and a download in flight still builds). A
         // forced full pass runs every SAFETY_FULL_REBUILD_SECS
-        // so nothing external can go stale past that.
+        // so nothing external can go stale past that. A
+        // feed-only pass is a safety tick plus live widgets:
+        // probes still run on their 2s cadence, so portal and
+        // recycle changes are not delayed by feed traffic.
         let forced = urgent || self.last_full_state_build.elapsed()
             >= Duration::from_secs(SAFETY_FULL_REBUILD_SECS);
         if forced {
@@ -3056,11 +3152,13 @@ impl Host {
                     1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
-            // Safety refresh only: rolled pickets show just a
-            // title bar, and anything that can change it
+            // Safety/feed pass only: rolled pickets show just
+            // a title bar, and anything that can change it
             // (events, scans, resolution, peek) already flags
-            // an urgent rebuild. Skipping their 2s rebuild is
+            // an urgent rebuild. Skipping their rebuild is
             // the idle-CPU win; expanding rebuilds at once.
+            // A hover-expanded (dart_visible) picket is not
+            // skipped: it is showing its items/widgets.
             if !urgent && key.starts_with("picket:") {
                 let id: u64 = key.trim_start_matches("picket:")
                     .parse().unwrap_or(0);
@@ -3075,14 +3173,22 @@ impl Host {
                     continue;
                 }
             }
-            // Probe only on a safety tick: it has side effects
-            // (recycle cache refresh) an urgent/forced pass
-            // does not need.
-            let probe_changed = !urgent && !forced
+            // Live widgets rebuild on a feed pass without a
+            // probe; everything else answers the cheap probe
+            // (side effects: recycle cache refresh — an
+            // urgent/forced pass does not need it).
+            let live_widget = feed && self.is_live_widget(&key);
+            let probe_changed = !urgent && !forced && !live_widget
                 && self.safety_probe_changed(&key);
-            if safety_skip(urgent, forced, probe_changed) {
-                self.counters.safety_builds_skipped.fetch_add(
-                    1, std::sync::atomic::Ordering::Relaxed);
+            if !live_widget
+                && safety_skip(urgent, forced, probe_changed) {
+                if feed {
+                    self.counters.feed_builds_skipped.fetch_add(
+                        1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.counters.safety_builds_skipped.fetch_add(
+                        1, std::sync::atomic::Ordering::Relaxed);
+                }
                 continue;
             }
             self.counters.state_builds.fetch_add(
@@ -3125,6 +3231,22 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// Is this window a picket currently showing live feed
+    /// data? Only those rebuild on a feed-only pass.
+    fn is_live_widget(&self, key: &str) -> bool {
+        let Some(id) = key.strip_prefix("picket:")
+            .and_then(|v| v.parse::<u64>().ok()) else {
+            return false;
+        };
+        self.cfg.fences.iter().find(|f| f.id == id)
+            .map(|f| widget_live(
+                f.widget, self.cfg.server_mode,
+                self.cfg.homestead_widgets, f.rolled_up,
+                f.keep_open, self.force_expand, self.peeking(),
+                self.dart_visible.contains(&id)))
+            .unwrap_or(false)
     }
 
     /// Cheap external-change probe for one window on a safety
@@ -3480,10 +3602,12 @@ impl Host {
                 Value::Null
             } else { match feed_payload(
                 fence.widget,
-                !self.cfg.server_mode
-                    && (!fence.rolled_up || fence.keep_open
-                        || self.force_expand || self.peeking()
-                        || self.dart_visible.contains(&fence.id))) {
+                widget_live(
+                    fence.widget, self.cfg.server_mode,
+                    self.cfg.homestead_widgets, fence.rolled_up,
+                    fence.keep_open, self.force_expand,
+                    self.peeking(),
+                    self.dart_visible.contains(&fence.id))) {
                 FeedPayload::Live =>
                     self.homestead.clone().unwrap_or(Value::Null),
                 FeedPayload::Frozen =>
@@ -5215,6 +5339,39 @@ mod idle_tests {
         assert_eq!(feed_payload(false, true), FeedPayload::None);
         assert_eq!(feed_payload(true, true), FeedPayload::Live);
         assert_eq!(feed_payload(true, false), FeedPayload::Frozen);
+    }
+    #[test]
+    fn feed_pass_rebuilds_only_live_widgets() {
+        // widget, server, enabled, rolled, keep_open,
+        // force_expand, peeking, dart_visible
+        assert!(widget_live(true, false, true,
+            false, false, false, false, false));
+        // Rolled widget: frozen payload, no feed rebuild.
+        assert!(!widget_live(true, false, true,
+            true, false, false, false, false));
+        // Keep-open / hover-expanded / peek / capture: live.
+        for (keep, force, peek, dart) in [(true,false,false,false),
+            (false,true,false,false), (false,false,true,false),
+            (false,false,false,true)] {
+            assert!(widget_live(true, false, true,
+                true, keep, force, peek, dart));
+        }
+        // Non-widget, server mode, widgets off: never live,
+        // however expanded — these were the ~8 wasted
+        // rebuilds per feed poll.
+        assert!(!widget_live(false, false, true,
+            false, true, true, true, true));
+        assert!(!widget_live(true, true, true,
+            false, true, true, true, true));
+        assert!(!widget_live(true, false, false,
+            false, true, true, true, true));
+    }
+    #[test]
+    fn counter_rates_need_a_minute_window() {
+        assert_eq!(rate_per_hr(100, 59), None);
+        assert_eq!(rate_per_hr(100, 60), Some(6000));
+        assert_eq!(rate_per_hr(1800, 3600), Some(1800));
+        assert_eq!(rate_per_hr(0, 3600), Some(0));
     }
     #[test]
     fn feed_log_heartbeat_and_transitions() {

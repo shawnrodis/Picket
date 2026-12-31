@@ -53,7 +53,7 @@ Free and open source (GPL-3.0).
 
 ## What's new
 
-**v1.3.0** (patched through 2026-12-30): idle pickets pause Homestead polling, camera preview fetches JPEG frames instead of full snapshots, stale badges after sleep, icon cache keyed on file timestamps, Send/Save log, and antivirus hardening (version info, Startup shortcut instead of a Run key). Older notes are on the [Releases page](https://github.com/shawnrodis/Picket/releases).
+**v1.3.0** (patched through 2026-12-30): idle pickets pause Homestead polling, feed updates rebuild only the live widget picket, camera preview fetches JPEG frames instead of full snapshots, stale badges after sleep, icon cache keyed on file timestamps, Send/Save log, and antivirus hardening (version info, Startup shortcut instead of a Run key). Older notes are on the [Releases page](https://github.com/shawnrodis/Picket/releases).
 
 ## Install
 
