@@ -9,6 +9,7 @@
 //! rate. Settings kept its sections/aesthetics, in Flutter.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod crash;
+mod delta;
 mod geom;
 mod import;
 mod model;

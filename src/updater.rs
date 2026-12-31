@@ -926,20 +926,93 @@ fn lower_download_thread_priority() {
 #[cfg(not(windows))]
 fn lower_download_thread_priority() {}
 
+/// One bounded delta attempt. Ok = reconstructed installer
+/// bytes, already hash-verified against the release digest;
+/// Err = fallback reason for the log, caller downloads full.
+fn try_delta_download(
+    client: &reqwest::blocking::Client,
+    info: &UpdateInfo,
+) -> Result<Vec<u8>, String> {
+    const PREFIX: &str =
+        "https://github.com/shawnrodis/Picket/releases/download/";
+    if !info.installer_url.starts_with(PREFIX) {
+        return Err("installer URL is not this repo's release".into());
+    }
+    let (base, asset_name) = info.installer_url
+        .rsplit_once('/')
+        .ok_or("installer URL has no asset name")?;
+    let full_sha = info.digest.to_lowercase();
+    let full_sha = full_sha.strip_prefix("sha256:")
+        .ok_or("release provides no SHA-256 digest")?;
+    let manifest_url = format!("{base}/delta-manifest.json");
+    let resp = client.get(&manifest_url).send()
+        .map_err(|e| format!("manifest fetch: {}", trim_err(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("manifest HTTP {}", resp.status().as_u16()));
+    }
+    let manifest_bytes = resp.bytes()
+        .map_err(|e| format!("manifest fetch: {}", trim_err(&e)))?;
+    if manifest_bytes.len() > 1024 * 1024 {
+        return Err("manifest over 1 MB".into());
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| "manifest is not valid JSON".to_string())?;
+    let cache = update_cache_dir();
+    let _ = std::fs::create_dir_all(&cache);
+    let plan = crate::delta::plan(
+        &manifest, "picket", &info.tag, "windows", asset_name,
+        full_sha, info.size, &cache, "Picket-Setup-")?;
+    let delta_url = format!("{base}/{}", plan.delta_asset);
+    let resp = client.get(&delta_url).send()
+        .map_err(|e| format!("delta fetch: {}", trim_err(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("delta HTTP {}", resp.status().as_u16()));
+    }
+    let delta_bytes = resp.bytes()
+        .map_err(|e| format!("delta fetch: {}", trim_err(&e)))?;
+    let from_bytes = std::fs::read(&plan.from_path)
+        .map_err(|e| format!("cached installer unreadable: {e}"))?;
+    let bytes = crate::delta::reconstruct(
+        &from_bytes, &delta_bytes, &plan, full_sha, info.size)?;
+    update_log(format!(
+        "delta: path=delta asset={asset_name} delta_bytes={} \
+         full_bytes={} saved_bytes={} from_sha256={}",
+        plan.delta_size, info.size,
+        info.size.saturating_sub(plan.delta_size),
+        &plan.from_sha256[..12]));
+    Ok(bytes)
+}
+
 fn download_and_stage(info: &UpdateInfo, force: bool)
     -> Result<StagedUpdate, String> {
     log_free_disk_before_update(info.size, &update_cache_dir());
     let client = reqwest::blocking::Client::builder()
         .user_agent("Picket").timeout(Duration::from_secs(180)).build()
         .map_err(|e| e.to_string())?;
-    let resp = client.get(&info.installer_url).send()
-        .map_err(|e| format!("download: {}", trim_err(&e)))?;
-    log_clock_skew(resp.headers());
-    if !resp.status().is_success() {
-        return Err(format!("download HTTP {}", resp.status().as_u16()));
-    }
-    let bytes = resp.bytes()
-        .map_err(|e| format!("download: {}", trim_err(&e)))?;
+    // Delta first (patched 2026-12-31): when the cached
+    // previous installer matches the release manifest, only
+    // the bsdiff delta downloads. Any failure falls back to
+    // the full download; reconstructed bytes go through the
+    // same verify_bytes gate either way.
+    let bytes = match try_delta_download(&client, info) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            update_log(format!(
+                "delta: path=full fallback_reason={}",
+                reason.chars().take(160).collect::<String>()));
+            let resp = client.get(&info.installer_url).send()
+                .map_err(|e| format!("download: {}", trim_err(&e)))?;
+            log_clock_skew(resp.headers());
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "download HTTP {}", resp.status().as_u16()));
+            }
+            resp.bytes()
+                .map_err(|e| format!("download: {}", trim_err(&e)))?
+                .to_vec()
+        }
+    };
     verify_bytes(&bytes, info.size, &info.digest)?;
     // Stage via .download + rename so a crash mid-write can never
     // leave a truncated installer that looks staged. Cache

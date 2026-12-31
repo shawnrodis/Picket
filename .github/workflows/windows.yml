@@ -3,6 +3,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  # Weekly cold build: same steps with the caches skipped,
+  # so a stale-toolchain or cache-poisoned build cannot hide
+  # behind a warm cache. Builds an artifact only.
+  schedule:
+    - cron: "17 6 * * 1"
+permissions:
+  contents: read
 
 jobs:
   build-windows:
@@ -15,6 +22,36 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+      # Exact-key caches only (patched 2026-12-31): OS/arch/
+      # toolchain/target + lockfile/workflow hash, and no
+      # partial restore-keys for compiled artifacts. The
+      # weekly schedule run skips both caches as the
+      # cold-build baseline.
+      - name: Cache Rust build (exact key)
+        id: cache-rust
+        if: github.event_name != 'schedule'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-stable-x86_64-pc-windows-gnu-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}
+      - name: Cache Flutter pub packages (exact key)
+        id: cache-pub
+        if: github.event_name != 'schedule'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('window/pubspec.yaml', '.github/workflows/windows.yml') }}
+      - name: Log cache state and start build clock
+        run: |
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "BUILD_START_EPOCH=$now" >> $env:GITHUB_ENV
+          Write-Host "ci-cache: event=${{ github.event_name }} rust_hit=${{ steps.cache-rust.outputs.cache-hit }} rust_key=${{ runner.os }}-${{ runner.arch }}-rust-stable-x86_64-pc-windows-gnu-${{ hashFiles('Cargo.lock', '.github/workflows/windows.yml') }}"
+          Write-Host "ci-cache: pub_hit=${{ steps.cache-pub.outputs.cache-hit }} pub_key=${{ runner.os }}-${{ runner.arch }}-flutter-stable-${{ hashFiles('window/pubspec.yaml', '.github/workflows/windows.yml') }}"
+          flutter --version | Select-Object -First 1
+          rustc --version
       - name: Install MinGW (windres + GNU linker)
         run: |
           choco install mingw -y
@@ -61,7 +98,30 @@ jobs:
           cd installer
           makensis installer.nsi
           if ($LASTEXITCODE -ne 0) { throw 'makensis failed' }
+      # Fail closed on version/hash, then produce the delta
+      # manifest + delta against the currently published
+      # asset (patched 2026-12-31). A missing previous asset
+      # yields a manifest with no deltas, never a bad delta.
+      - name: Verify installer and build delta assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $installer = "installer/Picket-Setup-v$version.exe"
+          if (-not (Test-Path $installer)) { throw "installer $installer missing for version $version" }
+          $size = (Get-Item $installer).Length
+          if ($size -le 0) { throw "installer is empty" }
+          $sha = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$env:BUILD_START_EPOCH
+          Write-Host "ci-verify: version=$version asset=$(Split-Path $installer -Leaf) bytes=$size sha256=$sha build_duration_s=$elapsed rust_cache_hit=${{ steps.cache-rust.outputs.cache-hit }} pub_cache_hit=${{ steps.cache-pub.outputs.cache-hit }}"
+          python -m pip install --quiet bsdiff4
+          if ($LASTEXITCODE -ne 0) { throw 'bsdiff4 install failed' }
+          python tools/make_delta.py --app picket --version $version --platform windows --asset $installer --out-dir delta-out --repo shawnrodis/Picket --previous-pattern 'Picket-Setup-*.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'delta producer failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: picket-windows
-          path: installer/Picket-Setup-*.exe
+          path: |
+            installer/Picket-Setup-*.exe
+            delta-out/delta-manifest.json
+            delta-out/*.delta
