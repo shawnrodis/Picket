@@ -19,6 +19,24 @@ void main() {
         '12:05:09 AM');
   });
 
+  test('car data stale after 30 min, label names both clocks', () {
+    final now = DateTime(2027, 1, 1, 18, 29);
+    int ms(DateTime d) => d.millisecondsSinceEpoch;
+    expect(carDataStale(null, now), isTrue);
+    expect(carDataStale(ms(now.subtract(const Duration(minutes: 29))), now),
+        isFalse);
+    // The mismatch: 1 hr-old driving data is stale.
+    final updated = ms(now.subtract(const Duration(hours: 1)));
+    final fetched = ms(now.subtract(const Duration(minutes: 11)));
+    expect(carDataStale(updated, now), isTrue);
+    final label = carDataLabel(updated, fetched, now);
+    expect(label, startsWith('⚠ Stale — car last reported 5:29 PM'));
+    expect(label, contains('(1 hr ago)'));
+    expect(label, contains('checked DroneMobile 6:18 PM'));
+    expect(carAsOfPrefix(updated, now), 'As of 5:29 PM: ');
+    expect(carAsOfPrefix(ms(now), now), '');
+  });
+
   test('wheel spring settles without overshoot at any refresh rate', () {
     for (final hz in <int>[60, 165, 240]) {
       final chase = WheelChase(300);

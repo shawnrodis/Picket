@@ -68,6 +68,46 @@ const Duration kFrameStaleAfter = Duration(seconds: 10);
 bool isStaleAt(DateTime? stamp, DateTime now, Duration after) =>
     stamp != null && now.difference(stamp) > after;
 
+/// Car data older than 30 min renders stale (2027-01-01:
+/// hour-old driving data read as current after parking).
+/// Unknown report time is stale. Mirrors Homestead drone.rs.
+const Duration kCarStaleAfter = Duration(minutes: 30);
+
+bool carDataStale(int? updatedMs, DateTime now) => updatedMs == null ||
+    now.millisecondsSinceEpoch - updatedMs > kCarStaleAfter.inMilliseconds;
+
+String carAgeLabel(int updatedMs, DateTime now) {
+  final secs = ((now.millisecondsSinceEpoch - updatedMs) / 1000)
+      .floor().clamp(0, 1 << 62);
+  if (secs < 60) return 'just now';
+  if (secs < 3600) return '${secs ~/ 60} min ago';
+  if (secs < 86400) return '${secs ~/ 3600} hr ago';
+  return '${secs ~/ 86400} days ago';
+}
+
+/// Names both clocks: car report time vs DroneMobile check.
+String carDataLabel(int? updatedMs, int? fetchedMs, DateTime now) {
+  String clock(int ms) =>
+      clockLabel(DateTime.fromMillisecondsSinceEpoch(ms));
+  if (updatedMs == null) {
+    return fetchedMs == null
+        ? '⚠ Stale — car report time unknown'
+        : '⚠ Stale — car report time unknown · checked DroneMobile ${clock(fetchedMs)}';
+  }
+  final checked = (fetchedMs != null && fetchedMs - updatedMs > 15 * 60000)
+      ? ' · checked DroneMobile ${clock(fetchedMs)}' : '';
+  if (carDataStale(updatedMs, now)) {
+    return '⚠ Stale — car last reported ${clock(updatedMs)} '
+        '(${carAgeLabel(updatedMs, now)})$checked';
+  }
+  return 'Car reported ${carAgeLabel(updatedMs, now)} · ${clock(updatedMs)}$checked';
+}
+
+String carAsOfPrefix(int? updatedMs, DateTime now) =>
+    !carDataStale(updatedMs, now) ? ''
+        : updatedMs == null ? 'Last known: '
+        : 'As of ${clockLabel(DateTime.fromMillisecondsSinceEpoch(updatedMs))}: ';
+
 /// "8:00 PM" / "8:00:05 PM" wall-clock label for a stale badge.
 String clockLabel(DateTime t, {bool seconds = false}) {
   final h12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
@@ -3318,12 +3358,13 @@ class _PicketPageState extends State<PicketPage>
   /// local Homestead app through the host. Offline when absent.
   Widget _homesteadView() {
     final data = _state['homestead'];
-    Widget line(String text, {bool bold = false, double size = 14}) =>
+    Widget line(String text,
+            {bool bold = false, double size = 14, Color color = Colors.white}) =>
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 2),
           child: Text(text,
               style: TextStyle(
-                  color: Colors.white,
+                  color: color,
                   fontSize: size,
                   fontWeight: bold ? FontWeight.w700 : FontWeight.w400)),
         );
@@ -3438,9 +3479,19 @@ class _PicketPageState extends State<PicketPage>
     final car = d['car'];
     if (car is Map) {
       final c = asJson(car);
+      final updatedMs = c['updated_at_ms'] is num
+          ? (c['updated_at_ms'] as num).toInt() : null;
+      final fetchedMs = c['fetched_at_ms'] is num
+          ? (c['fetched_at_ms'] as num).toInt() : null;
+      final now = DateTime.now();
+      final stale = carDataStale(updatedMs, now);
+      final asOf = carAsOfPrefix(updatedMs, now);
+      final dim = stale ? const Color(0xFF8B94A7) : Colors.white;
       final flags = <String>[
-        if (c['engine_on'] == true) 'engine on',
-        if (c['armed'] == true) 'locked',
+        if (c['engine_on'] == true) 'engine on'
+        else if (stale && c['engine_on'] == false) 'engine off',
+        if (c['armed'] == true) 'locked'
+        else if (c['armed'] == false) 'UNLOCKED',
         if (c['door_open'] == true) 'door open',
         if (c['trunk_open'] == true) 'trunk open',
         if (c['hood_open'] == true) 'hood open',
@@ -3448,14 +3499,20 @@ class _PicketPageState extends State<PicketPage>
       ];
       rows.add(section('Car', <Widget>[
         line('${asString(c['name'], 'Car')} · '
-            '${fmtNum(c['battery_voltage'], 1)}V', bold: true, size: 18),
-        if (flags.isNotEmpty) line(flags.join(' · ')),
-        _VoltageGauge(voltage: (c['battery_voltage'] as num?)?.toDouble() ?? 0),
+            '${fmtNum(c['battery_voltage'], 1)}V',
+            bold: true, size: 18, color: dim),
+        line(carDataLabel(updatedMs, fetchedMs, now),
+            bold: stale, size: 12,
+            color: stale ? const Color(0xFFF97316) : const Color(0xFF8B94A7)),
+        if (flags.isNotEmpty)
+          line('$asOf${flags.join(' · ')}', color: dim),
+        _VoltageGauge(
+            voltage: (c['battery_voltage'] as num?)?.toDouble() ?? 0,
+            stale: stale),
         if (c['cabin_temp_f'] != null) ...<Widget>[
-          line('Cabin ${fmtNum(c['cabin_temp_f'])}°F'),
-          // Same cabin gauge as full Homestead: 0-120F gradient.
+          line('Cabin ${fmtNum(c['cabin_temp_f'])}°F', color: dim),
           _TempGauge(value: (c['cabin_temp_f'] as num).toDouble(),
-              min: 0, max: 120),
+              min: 0, max: 120, stale: stale),
         ],
       ]));
     }
@@ -4048,16 +4105,23 @@ Widget _gaugeRow(int lit, Color Function(int) litColor, {double? markerFrac}) {
 
 /// Voltage: fill curve 11.0V empty -> 12.7V full (pow 1.6),
 /// zones red <=11.6, orange <12.0, green >=12.0 (Homestead/drone.rs).
+Color _staleColor(Color c) {
+  final grey = (c.r + c.g + c.b) / 3;
+  double m(double v) => ((v + grey * 2) / 3) / 2 + 0.125;
+  return Color.from(alpha: 1, red: m(c.r), green: m(c.g), blue: m(c.b));
+}
+
 class _VoltageGauge extends StatelessWidget {
-  const _VoltageGauge({required this.voltage});
+  const _VoltageGauge({required this.voltage, this.stale = false});
   final double voltage;
+  final bool stale;
   @override Widget build(BuildContext context) {
     final frac = ((voltage - 11.0) / 1.7).clamp(0.0, 1.0);
     final lit = (math.pow(frac, 1.6) * 14).round().clamp(0, 14);
     final color = voltage <= 11.6 ? const Color(0xFFF43F5E)
         : voltage < 12.0 ? const Color(0xFFF97316)
         : const Color(0xFF22C55E);
-    return _gaugeRow(lit, (_) => color);
+    return _gaugeRow(lit, (_) => stale ? _staleColor(color) : color);
   }
 }
 
@@ -4082,13 +4146,14 @@ Color _tempGradient(double frac) {
 
 class _TempGauge extends StatelessWidget {
   const _TempGauge({required this.value, required this.min,
-      required this.max, this.marker});
+      required this.max, this.marker, this.stale = false});
   final double value; final double min; final double max;
   final double? marker;
+  final bool stale;
   @override Widget build(BuildContext context) {
     final frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
     final lit = (frac * 14).round().clamp(0, 14);
-    return _gaugeRow(lit, (i) => _tempGradient((i + 0.5) / 14),
+    return _gaugeRow(lit, (i) => stale ? _staleColor(_tempGradient((i + 0.5) / 14)) : _tempGradient((i + 0.5) / 14),
         markerFrac: marker == null ? null
             : ((marker! - min) / (max - min)).clamp(0.0, 1.0));
   }
